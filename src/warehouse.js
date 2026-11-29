@@ -3448,11 +3448,17 @@ class Warehouse {
   }
 
   findContainerBlocks (radius) {
+    // count 上限要远大于实际桶数：小上限会让 findBlocks 提前收手，
+    // 大仓库只登记到一半（2026-11-29 案：4096 上限把 8000+ 桶掐成一半）。
+    const count = 200000
     const positions = this.bot.findBlocks({
       matching: block => block && this.chestNames.has(block.name),
       maxDistance: radius,
-      count: 4096
+      count
     })
+    if (positions.length >= count) {
+      console.warn(`[warehouse] sync enumeration hit count cap ${count}; result likely truncated`)
+    }
     return positions
       .map(pos => this.bot.blockAt(pos))
       .filter(Boolean)
@@ -3498,7 +3504,7 @@ class Warehouse {
         estimate += 2 * half + 1
       }
     }
-    if (estimate > 150000) {
+    if (estimate > 600000) {
       console.warn(`[warehouse] union scan too large (${estimate} cells, ${centers.length} spots), fallback to sphere search`)
       return null
     }
@@ -3536,7 +3542,7 @@ class Warehouse {
     const y = Math.floor(pos.y)
     const startZ = Math.floor(pos.z)
     const radiusSq = radius * radius
-    const maxSpots = 20000
+    const maxSpots = 60000
     const seen = new Set([`${startX},${startZ}`])
     const spots = []
     if (this.canStandAt(startX, y, startZ)) spots.push({ x: startX, y, z: startZ })
