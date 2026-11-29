@@ -2159,12 +2159,15 @@ class CloudStoreWebServer {
     const usedPhysicalSlots = Number(this.db.db.prepare('SELECT COUNT(*) AS count FROM chest_slots WHERE amount > 0').get().count || 0)
     const slotsPerChest = Number(this.config.warehouse?.containerSlots || 27)
     const totalPhysicalSlots = chestCount * slotsPerChest
+    const allocatedSlots = rows.reduce((sum, row) => row.ownerUuid === this.config.momoOwner ? sum : sum + Number(row.quotaSlots || 0), 0)
     return {
       ok: true,
       overall: {
         chestCount,
         usedSlots: usedPhysicalSlots,
         totalSlots: totalPhysicalSlots,
+        allocatedSlots,
+        overAllocated: allocatedSlots > totalPhysicalSlots,
         usagePercent: totalPhysicalSlots > 0 ? Math.round(usedPhysicalSlots / totalPhysicalSlots * 1000) / 10 : 0
       },
       rows
@@ -2521,12 +2524,36 @@ class CloudStoreWebServer {
     return { ok: true, message: result.changed ? `已删除全局别名：${result.alias}。` : '没有找到这条全局别名。' }
   }
 
+  adminQuotaOwnerUuids () {
+    const owners = new Set()
+    for (const row of this.db.db.prepare('SELECT DISTINCT owner_uuid AS ownerUuid FROM balances').all()) {
+      if (row.ownerUuid) owners.add(row.ownerUuid)
+    }
+    for (const row of this.db.listPersonalWarehouses()) owners.add(row.ownerUuid)
+    for (const row of this.db.db.prepare('SELECT name_lower AS nameLower FROM custom_warehouses').all()) owners.add(`vault:${row.nameLower}`)
+    return [...owners]
+  }
+
+  adminQuotaCapacityCheck (ownerUuid, quotaSlots) {
+    const slotsPerChest = Number(this.config.warehouse?.containerSlots || 27)
+    const chestCount = Number(this.db.db.prepare('SELECT COUNT(*) AS count FROM chests').get().count || 0)
+    const capacity = chestCount * slotsPerChest
+    const othersSum = this.adminQuotaOwnerUuids()
+      .filter(uuid => uuid !== ownerUuid && uuid !== this.config.momoOwner)
+      .reduce((sum, uuid) => sum + Number(this.quotaEntitlement(uuid).quotaSlots || 0), 0)
+    const oldOwn = Number(this.quotaEntitlement(ownerUuid).quotaSlots || 0)
+    if (quotaSlots > oldOwn && quotaSlots + othersSum > capacity) {
+      throw new Error(`各仓额度总和会变成 ${(quotaSlots + othersSum).toLocaleString('zh-CN')} 格，超过仓库总容量 ${capacity.toLocaleString('zh-CN')} 格。请先调低其他仓库的额度。`)
+    }
+  }
+
   apiAdminQuotaSave (session, body) {
     const user = this.requireAdmin(session)
     const ownerUuid = this.resolveAdminOwnerArgument(body.ownerUuid || body.ownerText || '')
     const quotaSlots = Number.parseInt(body.quotaSlots, 10)
     if (!ownerUuid) throw new Error('缺少仓库。')
     if (!Number.isInteger(quotaSlots) || quotaSlots < 0 || quotaSlots > 1000000) throw new Error('额度必须是 0 到 1000000 的整数。')
+    if (ownerUuid !== this.config.momoOwner) this.adminQuotaCapacityCheck(ownerUuid, quotaSlots)
     this.db.setQuotaSlots(ownerUuid, quotaSlots)
     this.db.addTransaction('web_admin_quota_save', 'ok', ownerUuid, this.db.ownerLabel(ownerUuid), [], `admin=${user.username}; quota_slots=${quotaSlots}`)
     return { ok: true, message: `已把 ${this.db.ownerLabel(ownerUuid)} 的额度设置为 ${quotaSlots} 格。` }
@@ -6207,7 +6234,9 @@ const HTML = `<!doctype html>
 
     async function loadAdminQuotas() {
       const data = await api('/api/admin/quotas', { q: $('adminQuotaQ').value });
-      renderStats('adminQuotaOverall', { '木桶数量': data.overall?.chestCount || 0, '已用物理格数': data.overall?.usedSlots || 0, '总物理格数': data.overall?.totalSlots || 0, '整体使用率 %': data.overall?.usagePercent || 0 });
+      const quotaStats = { '木桶数量': data.overall?.chestCount || 0, '已用物理格数': data.overall?.usedSlots || 0, '总物理格数': data.overall?.totalSlots || 0, '已分配额度总和': data.overall?.allocatedSlots || 0, '整体使用率 %': data.overall?.usagePercent || 0 };
+      if (data.overall?.overAllocated) quotaStats['超出容量格数'] = (data.overall.allocatedSlots || 0) - (data.overall.totalSlots || 0);
+      renderStats('adminQuotaOverall', quotaStats);
       renderTable('adminQuotaTable', ['仓库', '使用情况', '额度模式', '额度', '操作'], (data.rows || []).map(row =>
         '<tr data-owner="' + esc(row.ownerUuid) + '"><td>' + esc(row.label) + '<div class="muted">' + esc(row.ownerUuid) + '</div></td><td>' + num(row.usedSlots) + ' / ' + num(row.quotaSlots) + ' 格<div class="usage-track"><div class="usage-fill" style="width:' + Math.min(100, Number(row.usagePercent || 0)) + '%"></div></div><div class="muted">' + esc(row.usagePercent) + '%</div></td><td>' + (row.quotaMode === 'custom' ? '自定义额度' : '套餐额度') + '</td><td><input class="compact-input" type="number" min="0" value="' + esc(row.quotaSlots) + '" data-quota-value></td><td><button data-quota-save>设为自定义</button>' + (row.quotaMode === 'custom' ? '<button data-admin-quota-restore="' + esc(row.ownerUuid) + '">恢复套餐</button>' : '') + '</td></tr>'
       ), '没有仓库额度。');
