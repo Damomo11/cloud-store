@@ -603,16 +603,28 @@ class Warehouse {
       const dz = Number(chest.z) - Number(origin.z)
       return (dx * dx) + (dy * dy) + (dz * dz)
     }
-    const best = candidatePool
-      .sort((a, b) => {
-        if (options.craftBatch) {
+    let best
+    if (options.craftBatch) {
+      best = candidatePool
+        .sort((a, b) => {
           const sameCapacity = b.sameItemFree - a.sameItemFree
           if (sameCapacity) return sameCapacity
           const distance = distanceSquared(a) - distanceSquared(b)
           if (distance) return distance
-        }
-        return b.score - a.score || b.sameItemFree - a.sameItemFree || b.emptySlots - a.emptySlots || a.chestId.localeCompare(b.chestId)
-      })[0] || null
+          return a.chestId.localeCompare(b.chestId)
+        })[0] || null
+    } else {
+      // 容量优先；差距小（≤8 格）的桶里选最近的，省跑路
+      candidatePool.sort((a, b) => b.score - a.score || b.sameItemFree - a.sameItemFree || b.emptySlots - a.emptySlots || a.chestId.localeCompare(b.chestId))
+      const top = candidatePool[0]
+      if (top) {
+        const nearGroup = candidatePool.filter(chest => top.score - chest.score <= 8)
+        nearGroup.sort((a, b) => distanceSquared(a) - distanceSquared(b) || b.score - a.score || a.chestId.localeCompare(b.chestId))
+        best = nearGroup[0]
+      } else {
+        best = null
+      }
+    }
     if (best) {
       this.debug(`deposit candidate ${this.describeChest(best)} sameFree=${best.sameItemFree} emptySlots=${best.emptySlots}`)
     }
