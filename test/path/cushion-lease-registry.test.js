@@ -89,6 +89,51 @@ test('coordinates are isolated by dimension and expired leases can be reclaimed'
   assert.equal(replacement.ownerId, 'bot-d')
 })
 
+test('owner cleanup frees only that bot coordinates for a competing bot', () => {
+  const registry = new CushionLeaseRegistry({ ttlMs: 5000 })
+  const shared = registry.tryAcquire({
+    ownerId: 'bot-a',
+    dimension: 'overworld',
+    x: 6,
+    y: 64,
+    z: 0
+  })
+  const botBLease = registry.tryAcquire({
+    ownerId: 'bot-b',
+    dimension: 'overworld',
+    x: 5,
+    y: 64,
+    z: 1
+  })
+
+  assert.ok(shared)
+  assert.ok(botBLease)
+  assert.equal(registry.tryAcquire({
+    ownerId: 'bot-b',
+    dimension: 'overworld',
+    x: 6,
+    y: 64,
+    z: 0
+  }), null)
+  assert.equal(registry.releaseOwner('bot-a'), 1)
+  assert.equal(registry.tryAcquire({
+    ownerId: 'bot-b',
+    dimension: 'overworld',
+    x: 5,
+    y: 64,
+    z: 1
+  }), botBLease)
+  const reclaimed = registry.tryAcquire({
+    ownerId: 'bot-b',
+    dimension: 'overworld',
+    x: 6,
+    y: 64,
+    z: 0
+  })
+  assert.ok(reclaimed)
+  assert.equal(reclaimed.ownerId, 'bot-b')
+})
+
 test('invalid coordinates are rejected before a lease is registered', () => {
   const registry = new CushionLeaseRegistry()
 

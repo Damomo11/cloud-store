@@ -3,6 +3,10 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const { createControllerFixture } = require('./cushion-travel-fixtures')
+const {
+  CushionLeaseRegistry,
+  cushionLeaseKey
+} = require('../../src/path/cushion-lease-registry')
 
 test('a confirmed cushion hop cancels old path control, clicks once, and Shift-dismounts', async () => {
   const f = createControllerFixture()
@@ -211,4 +215,91 @@ test('a route with no distance-improving cushion sends no clicks', async () => {
   assert.equal(result.outcome, 'exhausted')
   assert.equal(result.reason, 'NO_CANDIDATE')
   assert.equal(f.clicks(), 0)
+})
+
+test('two controllers choose different cushions when the first lease is active', async () => {
+  const registry = new CushionLeaseRegistry({ ttlMs: 5000 })
+  const first = createControllerFixture({ registry, mountTimeoutMs: 30, lateMountGraceMs: 5 })
+  const second = createControllerFixture({ registry, botId: 'BotB' })
+  for (const fixture of [first, second]) {
+    fixture.bot.entities = {
+      1: { id: 1, name: 'cushion', position: { x: 6, y: 64, z: 0 } },
+      2: { id: 2, name: 'cushion', position: { x: 5, y: 64, z: 1 } }
+    }
+  }
+  let firstUsed
+  first.bot.useOn = entity => { firstUsed = entity }
+  const secondDefaultUseOn = second.bot.useOn
+  let secondUsed
+  second.bot.useOn = entity => {
+    secondUsed = entity
+    secondDefaultUseOn(entity)
+  }
+
+  const firstRoute = first.controller.approach({ target: { x: 12, y: 64, z: 0 } })
+  await new Promise(resolve => setImmediate(resolve))
+  const secondRoute = second.controller.approach({ target: { x: 12, y: 64, z: 0 } })
+  const secondResult = await secondRoute
+  await firstRoute
+
+  assert.notEqual(firstUsed.id, secondUsed.id)
+  assert.equal(secondResult.outcome, 'exhausted')
+  assert.equal(registry.leases.size, 0)
+})
+
+test('a controller sends no clicks when the only local cushion is leased', async () => {
+  const registry = new CushionLeaseRegistry({ ttlMs: 5000 })
+  const first = createControllerFixture({ registry, mountTimeoutMs: 30, lateMountGraceMs: 5 })
+  const second = createControllerFixture({ registry, botId: 'BotB' })
+  const shared = { id: 1, name: 'cushion', position: { x: 6, y: 64, z: 0 } }
+  first.bot.entities = { 1: shared }
+  second.bot.entities = { 1: { ...shared } }
+  first.bot.useOn = () => {}
+
+  const firstRoute = first.controller.approach({ target: { x: 12, y: 64, z: 0 } })
+  await new Promise(resolve => setImmediate(resolve))
+  const secondResult = await second.controller.approach({ target: { x: 12, y: 64, z: 0 } })
+  await firstRoute
+
+  assert.equal(secondResult.outcome, 'exhausted')
+  assert.equal(secondResult.clicks, 0)
+  assert.equal(second.bot.vehicle, null)
+  assert.equal(registry.leases.size, 0)
+})
+
+test('a controller skips a lease lost after planning before its click', async () => {
+  const registry = new CushionLeaseRegistry({ ttlMs: 5000 })
+  const first = createControllerFixture({ registry, mountTimeoutMs: 5, lateMountGraceMs: 5 })
+  const second = createControllerFixture({ registry, botId: 'BotB', mountTimeoutMs: 30, lateMountGraceMs: 5 })
+  const shared = { id: 1, name: 'cushion', position: { x: 6, y: 64, z: 0 } }
+  const alternate = { id: 2, name: 'cushion', position: { x: 5, y: 64, z: 1 } }
+  first.bot.entities = { 1: shared, 2: alternate }
+  second.bot.entities = { 1: { ...shared } }
+  let releaseLookAt
+  const lookAtPaused = new Promise(resolve => { releaseLookAt = resolve })
+  first.bot.lookAt = async () => lookAtPaused
+  let firstUsed
+  first.bot.useOn = entity => { firstUsed = entity }
+  let secondUsed
+  let resolveSecondClick
+  const secondClicked = new Promise(resolve => { resolveSecondClick = resolve })
+  second.bot.useOn = entity => {
+    secondUsed = entity
+    resolveSecondClick()
+  }
+
+  const firstRoute = first.controller.approach({ target: { x: 12, y: 64, z: 0 } })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(registry.releaseOwner('bota'), 1)
+
+  const secondRoute = second.controller.approach({ target: { x: 12, y: 64, z: 0 } })
+  await secondClicked
+  releaseLookAt()
+
+  await firstRoute
+  await secondRoute
+
+  assert.equal(secondUsed.id, 1)
+  assert.equal(firstUsed.id, 2)
+  assert.equal(registry.leases.size, 0)
 })
