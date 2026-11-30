@@ -5,6 +5,7 @@ const assert = require('node:assert/strict')
 const StoreDb = require('../../src/db')
 const ItemCatalog = require('../../src/itemCatalog')
 const { CraftController } = require('../../src/craft/controller')
+const { planToCraftCommand } = require('../../src/craft')
 const { DEFAULT_CONFIG } = require('../../src/config')
 const { attachRecoverySnapshots } = require('./recovery-snapshot-fixture')
 
@@ -92,6 +93,129 @@ function fixture () {
     close: () => db.close()
   }
 }
+
+function targetChestReconciledError (f, recordedItem) {
+  const extra = f.controller.catalog.fromPrismarineItem(f.make('dirt', 2))
+  return Object.assign(new Error('target barrel record refreshed'), {
+    uncertainTransfer: true,
+    targetChestReconciled: true,
+    recoveryChestDiff: {
+      chestId: '0,64,0',
+      chest: { chestId: '0,64,0', x: 0, y: 64, z: 0, blockName: 'barrel' },
+      missing: [recordedItem],
+      extra: [extra],
+      addedToMomo: [extra],
+      removedFromMomo: [],
+      unresolved: []
+    }
+  })
+}
+
+function seedResumableCraft (f, id) {
+  const plank = f.seed('alice', 'oak_planks', 2)
+  const owner = { uuid: 'alice', username: 'Alice', scope: 'personal' }
+  const planned = planToCraftCommand({
+    item: 'stick', quantity: 4, available: f.controller.availableStock(owner.uuid), config: f.config, forceCraft: true
+  })
+  const allocations = f.controller.allocate(planned.command.inventoryUses, f.controller.availableItems(owner.uuid))
+  f.controller.ledger.begin({
+    id,
+    botId: 'bot-a',
+    owner,
+    actor: 'Alice',
+    target: planned.command.target,
+    allocations,
+    data: {
+      held: [],
+      pending: null,
+      physicalTotals: f.controller.physicalTotals(),
+      progress: { stepIndex: 0, nextTrigger: 0 },
+      plan: planned.command
+    }
+  })
+  return { plank, id }
+}
+
+test('target barrel reconciliation finishes a failed craft without recovery or a locked reservation', async () => {
+  const f = fixture()
+  try {
+    const plank = f.seed('alice', 'oak_planks', 2)
+    const error = targetChestReconciledError(f, plank)
+    const events = []
+    let operationId
+    let recoveryCalls = 0
+    f.controller.debugCraft = (event, details) => {
+      events.push({ event, ...details })
+      if (event === 'controller.operation_started') operationId = details.operationId
+    }
+    f.controller.recover = async () => {
+      recoveryCalls++
+      throw new Error('recovery must not start')
+    }
+    f.warehouse.withdrawAllocationsLocked = async () => { throw error }
+
+    await assert.rejects(f.controller.run(f.request()), cause => cause === error)
+
+    assert.equal(recoveryCalls, 0)
+    assert.equal(f.deposits(), 0)
+    assert.equal(f.controller.ledger.pending('bot-a').length, 0)
+    assert.equal(f.controller.ledger.get(operationId).state, 'failed')
+    assert.equal(f.controller.ledger.listCraftReservations(operationId).length, 0)
+    assert.doesNotThrow(() => f.db.assertNoPendingCraft('', 'bot-a'))
+    const phaseFailure = events.find(event => event.event === 'controller.phase_failure')
+    assert.equal(phaseFailure.targetChestReconciled, true)
+    assert.deepEqual(phaseFailure.recoveryChestDiff.chest, error.recoveryChestDiff.chest)
+    const terminal = events.find(event => event.event === 'controller.target_chest_reconciled_terminal')
+    assert.equal(terminal.operationId, operationId)
+    assert.equal(terminal.reservationReleased, true)
+    assert.deepEqual(terminal.unresolved, [])
+  } finally { f.close() }
+})
+
+test('target barrel reconciliation ends a resumed craft without creating another recovery journal', async () => {
+  const f = fixture()
+  try {
+    const id = 'craft:target-chest-terminal'
+    const { plank } = seedResumableCraft(f, id)
+    const events = []
+    f.controller.debugCraft = (event, details) => events.push({ event, ...details })
+    f.warehouse.withdrawAllocationsLocked = async () => { throw targetChestReconciledError(f, plank) }
+
+    await assert.rejects(f.controller.resume(id), /target barrel record refreshed/)
+
+    assert.equal(f.controller.ledger.pending('bot-a').length, 0)
+    assert.equal(f.controller.ledger.get(id).state, 'failed')
+    assert.equal(f.controller.ledger.listCraftReservations(id).length, 0)
+    assert.ok(events.some(event => event.event === 'controller.target_chest_reconciled_terminal' &&
+      event.operationId === id && event.reservationReleased === true))
+  } finally { f.close() }
+})
+
+test('resumed target barrel reconciliation survives a cancellation race', async () => {
+  const f = fixture()
+  try {
+    const id = 'craft:target-chest-cancel-race'
+    const { plank } = seedResumableCraft(f, id)
+    const events = []
+    f.controller.debugCraft = (event, details) => events.push({ event, ...details })
+    f.warehouse.withdrawAllocationsLocked = async () => {
+      f.controller.cancel('resume cancellation race')
+      throw targetChestReconciledError(f, plank)
+    }
+
+    await assert.rejects(f.controller.resume(id), error => {
+      assert.equal(error.message, 'resume cancellation race')
+      assert.equal(error.cancelled, true)
+      return true
+    })
+
+    assert.equal(f.controller.ledger.pending('bot-a').length, 0)
+    assert.equal(f.controller.ledger.get(id).state, 'failed')
+    assert.equal(f.controller.ledger.listCraftReservations(id).length, 0)
+    assert.ok(events.some(event => event.event === 'controller.target_chest_reconciled_terminal' &&
+      event.operationId === id && event.reservationReleased === true))
+  } finally { f.close() }
+})
 
 test('ordinary partial failure keeps pending evidence until recovery settles a failed return', async () => {
   const f = fixture()

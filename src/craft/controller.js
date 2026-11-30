@@ -167,6 +167,18 @@ class CraftController {
     } catch (cause) {
       this.debug('controller.phase_failure', {
         ...details, phase, elapsedMs: performance.now() - startedAt, message: cause?.message || String(cause),
+        ...(cause?.targetChestReconciled ? { targetChestReconciled: true } : {}),
+        ...(cause?.recoveryChestDiff ? {
+          recoveryChestDiff: {
+            chestId: cause.recoveryChestDiff.chestId,
+            chest: cause.recoveryChestDiff.chest || null,
+            missing: this.summarizeItems(Array.isArray(cause.recoveryChestDiff.missing) ? cause.recoveryChestDiff.missing : []),
+            extra: this.summarizeItems(Array.isArray(cause.recoveryChestDiff.extra) ? cause.recoveryChestDiff.extra : []),
+            addedToMomo: this.summarizeItems(Array.isArray(cause.recoveryChestDiff.addedToMomo) ? cause.recoveryChestDiff.addedToMomo : []),
+            removedFromMomo: this.summarizeItems(Array.isArray(cause.recoveryChestDiff.removedFromMomo) ? cause.recoveryChestDiff.removedFromMomo : []),
+            unresolved: this.summarizeItems(Array.isArray(cause.recoveryChestDiff.unresolved) ? cause.recoveryChestDiff.unresolved : [])
+          }
+        } : {}),
         ...(cause?.containerSnapshot ? { containerSnapshot: cause.containerSnapshot } : {})
       })
       throw cause
@@ -197,6 +209,43 @@ class CraftController {
   hasInventoryResidue () {
     return Boolean(this.inventory().length || this.bot.currentWindow || this.bot.inventory.selectedItem ||
       this.bot.inventory.slots?.slice(0, 5).some(Boolean))
+  }
+
+  targetChestReconciliation (error) {
+    const diff = error?.recoveryChestDiff
+    if (!error?.targetChestReconciled || !diff || typeof diff !== 'object' ||
+      typeof diff.chestId !== 'string' || !diff.chestId ||
+      !['missing', 'extra', 'addedToMomo', 'removedFromMomo', 'unresolved'].every(key => Array.isArray(diff[key]))) {
+      return null
+    }
+    return diff
+  }
+
+  canFinishAfterTargetChestReconciliation (operation, error) {
+    return Boolean(this.targetChestReconciliation(error) &&
+      operation?.botId === this.botId && !['completed', 'complete', 'failed'].includes(operation?.state) &&
+      operation?.phase === 'withdrawing' && operation.data?.pending === null &&
+      !operation.data?.held?.length && !this.hasInventoryResidue())
+  }
+
+  finishAfterTargetChestReconciliation (operation, error) {
+    const diff = this.targetChestReconciliation(error)
+    if (!diff) throw new Error('目标木桶定点对账收尾缺少完整证据。')
+    const failed = this.ledger.finish(operation.id, 'failed',
+      `${error.message}；目标木桶已定点对账，本次原料未取出，预留已释放。`)
+    this.debug('controller.target_chest_reconciled_terminal', {
+      operationId: operation.id,
+      chestId: diff.chestId,
+      chest: diff.chest || null,
+      missing: this.summarizeItems(diff.missing),
+      extra: this.summarizeItems(diff.extra),
+      addedToMomo: this.summarizeItems(diff.addedToMomo),
+      removedFromMomo: this.summarizeItems(diff.removedFromMomo),
+      unresolved: this.summarizeItems(diff.unresolved),
+      reservationReleased: this.ledger.listCraftReservations(operation.id).length === 0,
+      decision: '目标桶槽位与账目已在同一事务内对账，当前订单安全失败并立即释放预留'
+    })
+    return failed
   }
 
   residueDescription () {
@@ -706,7 +755,9 @@ class CraftController {
           // Only a provably unchanged transfer can be cleaned up automatically.
           // A prepared craft may already have consumed items: retain its journal.
           try {
-            if (operation.phase === 'withdrawing' && !interrupted && !error.uncertainTransfer &&
+            if (this.canFinishAfterTargetChestReconciliation(operation, error)) {
+              operation = this.finishAfterTargetChestReconciliation(operation, error)
+            } else if (operation.phase === 'withdrawing' && !interrupted && !error.uncertainTransfer &&
               same(this.physicalTotals(), operation.data.physicalTotals)) {
               operation = this.ledger.checkpoint(id, 'storing', { ...operation.data, held: this.inventory(), pending: null, physicalTotals: this.physicalTotals() })
               operation = await this.store(operation, check)
@@ -916,10 +967,15 @@ class CraftController {
         return { status: 'complete', operationId: id, target: operation.target }
       })
     } catch (error) {
+      const reconciledTarget = this.targetChestReconciliation(error)
       if (lease.abort.signal.aborted) {
         const reason = lease.abort.signal.reason
         if (reason instanceof Error) reason.cancelled = true
         error = reason instanceof Error ? reason : Object.assign(new Error(String(reason || error.message)), { cancelled: true })
+        if (reconciledTarget) {
+          error.targetChestReconciled = true
+          error.recoveryChestDiff = reconciledTarget
+        }
       }
       // Resume has already passed recovery's evidence checks, but navigation,
       // withdrawal, preview or the final return can still fail transiently.
@@ -929,11 +985,15 @@ class CraftController {
       const current = this.ledger.get(id)
       if (current && !['completed', 'complete', 'failed'].includes(current.state)) {
         try {
-          this.ledger.markRecovery(id, error.message, {
-            ...current.data,
-            recoveryPhase: current.data.recoveryPhase || current.phase,
-            held: this.inventory()
-          })
+          if (this.canFinishAfterTargetChestReconciliation(current, error)) {
+            this.finishAfterTargetChestReconciliation(current, error)
+          } else {
+            this.ledger.markRecovery(id, error.message, {
+              ...current.data,
+              recoveryPhase: current.data.recoveryPhase || current.phase,
+              held: this.inventory()
+            })
+          }
         } catch (journalError) {
           this.debug('controller.resume_recovery_journal_failure', {
             operationId: id,
