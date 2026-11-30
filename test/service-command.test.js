@@ -125,6 +125,48 @@ test('non-admin craft debug commands are silently ignored', () => {
   assert.deepEqual(fixture.sent, [])
 })
 
+test('cushion movement mode defaults to path and private toggles update one bot immediately', () => {
+  const fixture = createService()
+  const warehouseCalls = []
+  fixture.service.warehouse = {
+    setCushionMovementEnabled: enabled => warehouseCalls.push(enabled)
+  }
+
+  assert.equal(fixture.service.cushionMovementEnabled, false)
+  fixture.service.handleIncoming('Admin', '调试 坐垫移动 开', 'whisper', { channel: 'private' })
+  assert.equal(fixture.service.cushionMovementEnabled, true)
+  assert.deepEqual(warehouseCalls, [true])
+
+  fixture.service.handleIncoming('Admin', '!调试 坐垫移动 关', 'messagestr:private', { channel: 'private' })
+  assert.equal(fixture.service.cushionMovementEnabled, false)
+  assert.deepEqual(warehouseCalls, [true, false])
+  assert.ok(fixture.sent.some(message => /BotA.*坐垫移动模式已开启/.test(message)))
+  assert.ok(fixture.sent.some(message => /BotA.*坐垫移动模式已关闭/.test(message)))
+})
+
+test('non-admin cushion mode commands have no state or warehouse side effect', () => {
+  const fixture = createService({ admin: false })
+  let warehouseCalls = 0
+  fixture.service.warehouse = {
+    setCushionMovementEnabled: () => { warehouseCalls++ }
+  }
+
+  fixture.service.handleIncoming('Admin', '!调试 坐垫移动 开', 'whisper', { channel: 'private' })
+
+  assert.equal(fixture.service.cushionMovementEnabled, false)
+  assert.equal(warehouseCalls, 0)
+  assert.deepEqual(fixture.sent, [])
+})
+
+test('invalid cushion mode syntax is rejected without changing mode', () => {
+  const fixture = createService()
+
+  fixture.service.handleIncoming('Admin', '!调试 坐垫移动', 'whisper', { channel: 'private' })
+
+  assert.equal(fixture.service.cushionMovementEnabled, false)
+  assert.match(fixture.sent.join(' '), /坐垫移动 开\/关/)
+})
+
 function createBotGroup (options = {}) {
   const pool = new BotTaskPool(DEFAULT_CONFIG)
   const fixtures = ['BotA', 'BotB', 'BotC'].map(name => {
@@ -246,6 +288,49 @@ test('formatted private system chat affects only its recipient and dedupes whisp
   assert.deepEqual(group.fixtures.map(fixture => fixture.service.craftDebugEnabled), [false, true, false])
   assert.equal(group.replies().length, 1)
 })
+
+test('public cushion mode toggles every ready bot once without clearing active tasks', () => {
+  const group = createBotGroup()
+  const active = { type: 'craft', username: 'Admin' }
+  for (const fixture of group.fixtures) {
+    fixture.service.active = active
+    fixture.service.warehouse = {
+      setCushionMovementEnabled: enabled => {
+        assert.equal(enabled, true)
+      }
+    }
+  }
+  group.fixtures[2].service.ready = false
+
+  for (const source of ['chat', 'messagestr', 'packet:player_chat']) {
+    group.fixtures[0].service.handleIncoming('Admin', '!调试 坐垫移动 开', source, { channel: 'public' })
+  }
+
+  assert.deepEqual(
+    group.fixtures.map(fixture => fixture.service.cushionMovementEnabled),
+    [true, true, false]
+  )
+  assert.ok(group.fixtures.slice(0, 2).every(fixture => fixture.service.active === active))
+  assert.equal(group.replies().length, 1)
+  assert.match(group.replies()[0], /2 个机器人.*坐垫移动模式已开启/)
+})
+
+test('one cushion mode failure does not stop the remaining bots', () => {
+  const group = createBotGroup()
+  group.fixtures[1].service.warehouse = {
+    setCushionMovementEnabled: () => { throw new Error('mode unavailable') }
+  }
+
+  group.fixtures[0].service.handleIncoming('Admin', '!调试 坐垫移动 开', 'chat', { channel: 'public' })
+
+  assert.deepEqual(
+    group.fixtures.map(fixture => fixture.service.cushionMovementEnabled),
+    [true, false, true]
+  )
+  assert.match(group.replies()[0], /2 个机器人.*坐垫移动模式已开启/)
+  assert.match(group.replies()[0], /BotB.*mode unavailable/)
+})
+
 test('admin task fuse stops every worker, drains safely, and keeps recovery records', async () => {
   const group = createBotGroup()
   let release

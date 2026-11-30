@@ -10,6 +10,7 @@ const REPAIR_BOTTLE_AMOUNT = 64
 const REPAIR_MAX_DISTANCE = 4
 const WHOLE_SHULKER_WITHDRAW_THRESHOLD = 1728
 const CRAFT_DEBUG_COMMAND = /^!调试\s+合成日志\s+(开|关)$/
+const CUSHION_TRAVEL_COMMAND = /^!调试\s+坐垫移动\s+(开|关)$/
 const TASK_FUSE_COMMAND = /^!调试\s+任务熔断$/
 const CUSHION_DEBUG_COMMAND = /^!调试\s+检测坐垫$/
 const CUSHION_DEBUG_RADIUS = 6
@@ -144,6 +145,7 @@ class CloudStoreService {
     this.emergencyRescueActive = false
     this.seenMessages = new Map()
     this.craftDebugEnabled = false
+    this.cushionMovementEnabled = false
     this.craftDebugWriter = line => console.log(line)
     this.cushionDebugWriter = line => console.log(line)
     this.webAuth = null
@@ -720,6 +722,30 @@ class CloudStoreService {
       responder.msg(username, message)
       return
     }
+    if (CUSHION_TRAVEL_COMMAND.test(text)) {
+      const enabled = text.endsWith('开')
+      const state = enabled ? '开启' : '关闭'
+      const workers = [...new Set([this, ...this.taskPool.workers])]
+        .filter(worker => !worker.connectionInvalidated && (worker === this || worker.ready))
+      const completed = []
+      const failed = []
+      for (const worker of workers) {
+        const name = worker.bot.username || worker.botId
+        try {
+          worker.setCushionMovementEnabled(enabled)
+          completed.push(name)
+        } catch (error) {
+          failed.push(`${name}：${error.message || error}`)
+        }
+      }
+      const responder = workers.find(worker => !worker.connectionInvalidated)
+      if (!responder) return
+      const summary = completed.length
+        ? `${completed.length} 个机器人（${completed.join('、')}）的坐垫移动模式已${state}，重启后恢复默认寻路。`
+        : '坐垫移动模式开关未完成。'
+      responder.msg(username, summary + (failed.length ? ` 未完成：${failed.join('；')}。` : ''))
+      return
+    }
     if (TASK_FUSE_COMMAND.test(text)) {
       const result = this.taskPool.beginFuse('admin task fuse')
       this.msg(username, `任务熔断已触发：已清空 ${result.cancelledQueued} 个排队任务，并请求停止 ${result.stopRequested} 个运行任务；恢复记录未删除，任务排空后自动恢复派发。`)
@@ -759,6 +785,12 @@ class CloudStoreService {
     const command = String(text || '').trim()
 
     if (CUSHION_DEBUG_COMMAND.test(command)) return this.handleCushionDebugCommand(username, { reply })
+    const cushionTravelMatch = command.match(CUSHION_TRAVEL_COMMAND)
+    if (cushionTravelMatch) {
+      const enabled = this.setCushionMovementEnabled(cushionTravelMatch[1] === '开')
+      if (reply) this.msg(username, this.formatCushionMovementReply(enabled))
+      return true
+    }
 
     if (TASK_FUSE_COMMAND.test(command)) {
       if (typeof this.taskPool?.beginFuse !== 'function') {
@@ -772,7 +804,7 @@ class CloudStoreService {
 
     const match = command.match(CRAFT_DEBUG_COMMAND)
     if (!match) {
-      if (reply) this.msg(username, '格式：!调试 合成日志 开/关、!调试 任务熔断 或 !调试 检测坐垫')
+      if (reply) this.msg(username, '格式：!调试 合成日志 开/关、!调试 坐垫移动 开/关、!调试 任务熔断 或 !调试 检测坐垫')
       return false
     }
 
@@ -780,6 +812,17 @@ class CloudStoreService {
     const state = this.craftDebugEnabled ? '开启' : '关闭'
     if (reply) this.msg(username, `机器人 ${this.bot.username || this.botId} 的合成日志已${state}，重启后自动关闭。`)
     return true
+  }
+
+  setCushionMovementEnabled (enabled) {
+    const next = Boolean(enabled)
+    this.warehouse?.setCushionMovementEnabled?.(next)
+    this.cushionMovementEnabled = next
+    return next
+  }
+
+  formatCushionMovementReply (enabled) {
+    return `机器人 ${this.bot.username || this.botId} 的坐垫移动模式已${enabled ? '开启' : '关闭'}，重启后恢复默认寻路。`
   }
 
   handleCushionDebugCommand (username, { reply = true } = {}) {
