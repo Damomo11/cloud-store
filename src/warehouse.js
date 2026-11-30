@@ -1342,6 +1342,7 @@ class Warehouse {
             }
             const chestDiff = {
               chestId: chest.chestId,
+              chest: { chestId: chest.chestId, x: chest.x, y: chest.y, z: chest.z, blockName: chest.blockName },
               missing: itemDelta(recordedItems, attempt.snapshot.chestSlots),
               extra: itemDelta(attempt.snapshot.chestSlots, recordedItems)
             }

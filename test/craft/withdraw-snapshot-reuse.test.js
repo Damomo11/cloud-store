@@ -141,6 +141,7 @@ test('craft batch refreshes only the stable target barrel record when the ledger
     }], { requireServerEvidence: true, operationId: 'craft:test' }), error => {
       assert.equal(error.uncertainTransfer, true)
       assert.equal(error.recoveryChestDiff.chestId, 'source')
+      assert.deepEqual(error.recoveryChestDiff.chest, { chestId: 'source', x: 0, y: 64, z: 0, blockName: 'barrel' })
       assert.deepEqual(error.recoveryChestDiff.missing.map(item => [item.itemId, item.amount]), [['minecraft:stone', 4]])
       assert.deepEqual(error.recoveryChestDiff.extra.map(item => [item.itemId, item.amount]), [['minecraft:dirt', 2]])
       assert.deepEqual(error.recoveryChestDiff.addedToMomo.map(item => [item.itemId, item.amount]), [['minecraft:dirt', 2]])
