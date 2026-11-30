@@ -4120,11 +4120,11 @@ class Warehouse {
         arrivalRadius: 2
       })
       if (this.bot.vehicle) {
-        const error = new Error('cushion vehicle remained attached; inventory movement is blocked')
+        const error = new Error('cushion vehicle remained attached; residual path is blocked')
         error.code = 'CUSHION_DISMOUNT_FAILED'
         throw error
       }
-      if (distanceBetween(this.bot.entity.position, { x, y, z }) <= 2) return result
+      if (result?.outcome === 'arrived') return result
     }
     return this.gotoNearWithPathfinder(x, y, z)
   }
