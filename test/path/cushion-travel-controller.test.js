@@ -71,6 +71,33 @@ test('abort wakes an in-flight mount wait and still performs bounded cleanup', a
   assert.deepEqual(f.pathfinderCalls, [['cancelNow', 'cushion-travel']])
 })
 
+test('abort is idempotent, preserves the first reason, and wakes one mount wait', async () => {
+  const f = createControllerFixture({
+    mountTimeoutMs: 200,
+    lateMountGraceMs: 200
+  })
+  let abortResults
+  let observedReason
+  f.bot.useOn = () => {
+    setTimeout(() => {
+      const first = f.controller.abort('first reason')
+      observedReason = f.controller.active?.cancelledReason
+      const second = f.controller.abort('second reason')
+      abortResults = [first, second]
+    }, 5)
+  }
+
+  const result = await f.controller.approach({
+    target: { x: 14, y: 64, z: 0 },
+    maxHops: 1
+  })
+
+  assert.deepEqual(abortResults, [true, true])
+  assert.equal(observedReason, 'first reason')
+  assert.equal(result.reason, 'CANCELLED')
+  assert.equal(f.bot.vehicle, null)
+})
+
 test('a disabled controller returns without acquiring pathfinder control', async () => {
   const f = createControllerFixture({ enabled: false })
 
