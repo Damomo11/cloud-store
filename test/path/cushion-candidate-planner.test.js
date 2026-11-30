@@ -141,3 +141,23 @@ test('helpers normalize names, distances, zero radius, and invalid positions saf
     dimension: 'overworld'
   }), null)
 })
+
+test('refreshed duplicate local entities select one stable coordinate candidate', () => {
+  const refreshed = { id: 7, name: 'cushion', position: { x: 4, y: 64, z: 0 } }
+  const entities = {
+    7: refreshed,
+    9: { id: 9, name: 'cushion', position: { x: 4, y: 64, z: 0 } },
+    11: { id: 11, name: 'cushion', position: { x: 8, y: 64, z: 0 } }
+  }
+
+  const chosen = planCushionHop({
+    entities,
+    current: { x: 0, y: 64, z: 0 },
+    target: { x: 14, y: 64, z: 0 },
+    dimension: 'overworld'
+  })
+
+  assert.equal(chosen.entity, refreshed)
+  assert.equal(chosen.entity.id, 7)
+  assert.equal(chosen.key, 'overworld|4.00|64.00|0.00')
+})
