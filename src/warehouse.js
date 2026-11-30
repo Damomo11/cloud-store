@@ -926,6 +926,7 @@ class Warehouse {
       const slots = this.db.listSlotsForItemKey(allocation.itemKey)
       let chestGroups = this.groupSlotsForWithdrawal(slots)
       if (packingSources) chestGroups = chestGroups.filter(group => packingSources.has(group.chestId))
+      chestGroups = this.orderChestGroupsForWithdrawal(chestGroups, allocation.amount)
       this.debug(`withdraw plan ${itemInfo.displayName || allocation.itemKey} need=${allocation.amount} chests=${chestGroups.map(group => `${group.chestId}:${group.recordedAmount}`).join(' | ') || 'none'}`)
 
       // 账本有量但一个槽位记录都没有（物品被人工移动/记录漂移）：登记库存异常，
@@ -963,7 +964,7 @@ class Warehouse {
           slots: group.slots.map(row => row.slot)
         })),
         decision: chestGroups.length
-          ? `要取 ${allocation.amount} 个，按账本记录依次开 ${chestGroups.length} 个木桶`
+          ? `要取 ${allocation.amount} 个，按“整桶够量的最近桶优先，其余量÷距离择优”依次开 ${chestGroups.length} 个木桶`
           : '账本有库存但没有任何木桶位置记录'
       })
 
@@ -1577,7 +1578,7 @@ class Warehouse {
     // 会回退到其他"账本有、木桶也有记录"的同内容盒子，避免账实漂移直接导致取货失败。
     const extractFromSource = async (sourceKey, sourceItem) => {
       const slots = this.db.listSlotsForItemKey(sourceKey)
-      const chestGroups = this.groupSlotsForWithdrawal(slots)
+      const chestGroups = this.orderChestGroupsForWithdrawal(this.groupSlotsForWithdrawal(slots), remaining)
 
       this.debug(`shulker extract ${targetItem.displayName || allocation.itemKey} need=${remaining} boxes=${boxesRemaining} source=${sourceItem.displayName || sourceKey}`)
       this.trace('locate', 'shulker_box_locate', {
@@ -1590,7 +1591,7 @@ class Warehouse {
           slots: group.slots.map(row => row.slot)
         })),
         decision: chestGroups.length
-          ? `账本显示源盒放在 ${chestGroups.length} 个木桶，依次去取盒`
+          ? `账本显示源盒放在 ${chestGroups.length} 个木桶，按“整桶够量的最近桶优先，其余量÷距离择优”依次去取盒`
           : '账本显示有源盒，但没有任何木桶位置记录（盒子可能被人工移动）'
       })
 
@@ -2566,6 +2567,29 @@ class Warehouse {
         slots: group.slots.sort((a, b) => b.amount - a.amount || a.slot - b.slot)
       }))
       .sort((a, b) => b.recordedAmount - a.recordedAmount || a.chestId.localeCompare(b.chestId))
+  }
+
+  // 取货开桶顺序：兼顾距离与账面量。
+  // 1) 有“整桶记录量 ≥ 剩余需求”的桶时，其中最近的排最前（一趟拿够，少开桶）；
+  // 2) 其余桶按 记录量 ÷ (1 + 距离) 择优：近且货多的先去，远而货少的垫后；
+  // 3) 拿不到位置或只有一个桶时维持原序。
+  orderChestGroupsForWithdrawal (groups, remainingNeed) {
+    if (!Array.isArray(groups) || groups.length <= 1) return groups
+    const pos = this.bot?.entity?.position || this.homePosition
+    if (!pos) return groups
+    const dist = group => {
+      const slot = group.slots[0]
+      if (!slot || !Number.isFinite(slot.x) || !Number.isFinite(slot.z)) return 0
+      return Math.hypot(slot.x + 0.5 - pos.x, (slot.y || pos.y) - pos.y, slot.z + 0.5 - pos.z)
+    }
+    const need = Number(remainingNeed) > 0 ? Number(remainingNeed) : Infinity
+    const byId = (a, b) => a.chestId.localeCompare(b.chestId)
+    const enough = groups.filter(group => Number(group.recordedAmount) >= need)
+    const rest = groups.filter(group => Number(group.recordedAmount) < need)
+    enough.sort((a, b) => dist(a) - dist(b) || byId(a, b))
+    rest.sort((a, b) =>
+      (b.recordedAmount / (1 + dist(b))) - (a.recordedAmount / (1 + dist(a))) || byId(a, b))
+    return [...enough, ...rest]
   }
 
   async tryWithdrawExactFrom (container, itemKey, amount, preferredSlots = [], options = {}) {
