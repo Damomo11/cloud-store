@@ -91,3 +91,35 @@ test('task fuse rejects tasks enqueued while there is no active worker', async (
   assert.equal(await fuse.drained, undefined)
   assert.equal(pool.fused, false)
 })
+
+test('unregistering a bot releases only that owner cushion leases', () => {
+  const pool = new BotTaskPool()
+  const first = createWorker('bot-1')
+  const second = createWorker('bot-2')
+  first.botId = 'bot-1'
+  second.botId = 'bot-2'
+  pool.register(first)
+  pool.register(second)
+
+  const firstLease = pool.cushionLeaseRegistry.tryAcquire({
+    ownerId: 'bot-1',
+    dimension: 'overworld',
+    x: 1,
+    y: 64,
+    z: 0
+  })
+  const secondLease = pool.cushionLeaseRegistry.tryAcquire({
+    ownerId: 'bot-2',
+    dimension: 'overworld',
+    x: 2,
+    y: 64,
+    z: 0
+  })
+  assert.ok(firstLease)
+  assert.ok(secondLease)
+
+  pool.unregister(first)
+
+  assert.equal(pool.cushionLeaseRegistry.release(firstLease), false)
+  assert.equal(pool.cushionLeaseRegistry.renew(secondLease), true)
+})
