@@ -1331,7 +1331,55 @@ class Warehouse {
         if (!matched(attempt)) {
           attempt.snapshot.evidence?.dispose?.()
           this.closeContainerQuietly(attempt.snapshot.container)
-          const error = new Error('合成取料开箱时服务端实物与背包记录不一致，等待人工核对。')
+          if (attempt.chestMatches && attempt.playerMatches && attempt.cleanWindow && !attempt.recordedMatches) {
+            const recordedItems = recorded.map(row => ({ ...this.db.getItemByKey(row.itemKey), ...row }))
+            const itemDelta = (left, right) => {
+              const rightTotals = new Map(this.mergeItems(right).map(item => [item.itemKey, item.amount]))
+              return this.mergeItems(this.mergeItems(left).map(item => ({
+                ...item,
+                amount: Math.max(0, item.amount - Number(rightTotals.get(item.itemKey) || 0))
+              }))).filter(item => item.amount > 0)
+            }
+            const chestDiff = {
+              chestId: chest.chestId,
+              missing: itemDelta(recordedItems, attempt.snapshot.chestSlots),
+              extra: itemDelta(attempt.snapshot.chestSlots, recordedItems)
+            }
+            let reconciliation
+            try {
+              reconciliation = this.db.reconcileCraftChestRead({
+                chestId: chest.chestId,
+                actualSlots: attempt.snapshot.chestSlots,
+                recordedTotals: this.mergeItems(recordedItems),
+                actualTotals: this.mergeItems(attempt.snapshot.chestSlots),
+                allowedOperationId: options.operationId
+              })
+              this.noteChestMutation(chest.chestId)
+            } catch (error) {
+              error.uncertainTransfer = true
+              throw error
+            }
+            this.trace('record', 'craft_chest_record_refresh', {
+              chest: this.describeChest(chest),
+              missing: chestDiff.missing,
+              extra: chestDiff.extra,
+              addedToMomo: reconciliation.addedToMomo,
+              removedFromMomo: reconciliation.removedFromMomo,
+              unresolved: reconciliation.unresolved,
+              decision: '连续重读后服务端与当前窗口一致，仅对账并刷新该目标木桶记录'
+            })
+            const error = new Error('合成取料目标木桶记录已按稳定重读刷新，本轮停止并进入恢复对账。')
+            error.uncertainTransfer = true
+            error.targetChestReconciled = true
+            error.recoveryChestDiff = {
+              ...chestDiff,
+              addedToMomo: reconciliation.addedToMomo,
+              removedFromMomo: reconciliation.removedFromMomo,
+              unresolved: reconciliation.unresolved
+            }
+            throw error
+          }
+          const error = new Error('合成取料开桶时服务端实物与背包记录不一致，等待人工核对。')
           error.uncertainTransfer = true
           throw error
         }

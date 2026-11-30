@@ -3755,6 +3755,18 @@ class StoreDb {
     })
   }
 
+  reconcileCraftChestRead ({ chestId, actualSlots, recordedTotals, actualTotals, allowedOperationId = '' }) {
+    const operationId = String(allowedOperationId || '')
+    if (!operationId || !Array.isArray(actualSlots) || !Array.isArray(recordedTotals) || !Array.isArray(actualTotals)) {
+      throw new Error('合成取料目标木桶定点对账缺少完整证据。')
+    }
+    const context = this.transactionContext.getStore() || {}
+    return this.transactionContext.run({ ...context, craftOperationId: operationId }, () => this.transaction(() => {
+      this.replaceChestSlots(chestId, actualSlots)
+      return this.reconcileTotalsToMomoAllowed(actualTotals, recordedTotals)
+    }))
+  }
+
   listSlotsForItemKey (itemKey) {
     return this.db.prepare(`
       SELECT cs.chest_id AS chestId, cs.slot, cs.amount,
