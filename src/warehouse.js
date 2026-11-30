@@ -4116,7 +4116,7 @@ class Warehouse {
     if (this.cushionMovementEnabled) {
       const result = await this.ensureCushionTravel().approach({
         target: { x, y, z },
-        maxHops: 1,
+        maxHops: this.config.travel?.cushion?.maxHops ?? 128,
         arrivalRadius: 2
       })
       if (this.bot.vehicle) {

@@ -101,6 +101,7 @@ const DEFAULT_CONFIG = {
       leaseTtlMs: 5000,
       clickIntervalMs: 200,
       mountTimeoutMs: 1500,
+      landingTimeoutMs: 500,
       lateMountGraceMs: 1000,
       dismountTimeoutMs: 800,
       dismountAttempts: 2,
