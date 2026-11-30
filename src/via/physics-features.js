@@ -21,7 +21,6 @@ let installed = false
 
 function installPhysics26 () {
   if (installed) return
-  installed = true
 
   const features = require(require.resolve('prismarine-physics/lib/features.json'))
 
@@ -41,6 +40,8 @@ function installPhysics26 () {
     const has121 = features.some(f => f.name === 'proportionalLiquidGravity' && f.versions.includes('26.3'))
     if (!has121) throw new Error('[via] prismarine-physics features.json 结构异常，26.x 特性补不上')
   }
+
+  installed = true
 }
 
 module.exports = { installPhysics26 }
