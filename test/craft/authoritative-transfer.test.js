@@ -309,6 +309,24 @@ test('controller store marks ready after a matching server deposit snapshot', as
   } finally { f.close() }
 })
 
+test('controller store ignores unrelated storage changes after the exact craft return', async () => {
+  const f = fixture({ modern: true })
+  try {
+    const heldRow = f.catalog.fromPrismarineItem(f.bot.inventory.items()[0])
+    const unrelated = { chestId: '99,64,0', x: 99, y: 64, z: 0, blockName: 'barrel' }
+    f.db.upsertChest(unrelated)
+    const verify = f.warehouse.verifyCraftContainer.bind(f.warehouse)
+    f.warehouse.verifyCraftContainer = async chest => {
+      await verify(chest)
+      f.db.replaceChestSlots(unrelated.chestId, [{ ...heldRow, slot: 0, amount: 2 }])
+    }
+    const { controller, operation } = storingOperation(f)
+
+    assert.equal((await controller.store(operation)).phase, 'ready')
+    assert.deepEqual(f.bot.inventory.items(), [])
+  } finally { f.close() }
+})
+
 test('controller logs incomplete server click evidence for the pending return barrel', async () => {
   const f = fixture({ modern: true, transferMode: 'missing' })
   const events = []

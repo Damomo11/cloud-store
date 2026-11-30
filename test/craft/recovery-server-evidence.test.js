@@ -79,10 +79,11 @@ function fixture (options = {}) {
     depositAllPossible: async options => {
       deposits++
       depositOptions = options
+      const deposited = catalog.aggregatePrismarineItems(inventory)
       stored.push(...inventory)
       inventory = []
       refresh()
-      return { deposited: stored, leftover: [], stopReason: '' }
+      return { deposited, leftover: [], stopReason: '' }
     }
   }
   const controller = new CraftController({ bot, db, catalog, config, warehouse, ledger, executor: { isBusy: () => false, cancel: () => {} }, botId: 'bot-a', debugCraft: options.debugCraft })

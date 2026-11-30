@@ -24,6 +24,14 @@ function same (left, right) {
   return a.size === b.size && [...a].every(([key, amount]) => b.get(key) === amount)
 }
 
+function difference (left, right) {
+  const remaining = new Map(merge(right).map(item => [item.itemKey, item.amount]))
+  return merge(merge(left).map(item => ({
+    ...item,
+    amount: Math.max(0, item.amount - (remaining.get(item.itemKey) || 0))
+  })).filter(item => item.amount > 0))
+}
+
 function assertWithdrawnInputs (actual, expected, withdrawal) {
   if (same(actual, expected)) return
   if (withdrawal?.missing?.some(item => item.inventoryFull && item.amount > 0)) {
@@ -969,20 +977,21 @@ class CraftController {
       })
       const baseline = this.physicalTotals()
       operation = this.ledger.checkpoint(operation.id, 'storing', { ...operation.data, held: before, physicalTotals: baseline })
-      const { deposited, operation: verified } = await this.depositReturn(operation, check)
+      const { deposited: depositResult, operation: verified } = await this.depositReturn(operation, check)
       operation = verified
       check()
-      if (!same(this.physicalTotals(), baseline)) throw new Error('合成回库实物总量校验失败。')
+      const deposited = depositResult?.deposited || []
       const held = this.inventory()
+      if (!same(deposited, difference(before, held))) throw new Error('合成回库确认明细与背包减少不一致。')
       operation = this.ledger.checkpoint(operation.id, 'storing', { ...operation.data, held, physicalTotals: baseline })
       if (held.length) throw new Error('仓库空间不足，合成物品保留在机器人背包并等待恢复。')
       this.assertCleanInventory()
       check()
       this.debug('controller.return_complete', {
         operationId: operation.id,
-        deposited: this.summarizeItems(deposited?.deposited || before),
+        deposited: this.summarizeItems(deposited),
         remaining: this.summarizeItems(held),
-        physicalTotalsConfirmed: true
+        depositConservationConfirmed: true
       })
       return this.ledger.checkpoint(operation.id, 'ready', { ...operation.data, held: [], pending: null })
     })

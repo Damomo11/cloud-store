@@ -88,6 +88,7 @@ function fixture () {
     },
     depositAllPossible: async () => {
       depositCalls++
+      const deposited = catalog.aggregatePrismarineItems(inventory)
       for (const item of inventory) {
         const key = catalog.fromPrismarineItem(item).itemKey
         if (!stored.has(key)) stored.set(key, make(item.name, 0))
@@ -95,7 +96,7 @@ function fixture () {
       }
       inventory = []
       refresh()
-      return { stopReason: '' }
+      return { deposited, stopReason: '' }
     },
     openContainerAt: async () => {
       const container = { id: 7, type: 'minecraft:generic_9x3', inventoryStart: 27, inventoryEnd: 63 }
@@ -1050,7 +1051,11 @@ test('cursor residue after an otherwise complete deposit keeps the craft journal
   try {
     f.seed('alice', 'oak_planks', 2)
     const deposit = f.warehouse.depositAllPossible
-    f.warehouse.depositAllPossible = async () => { await deposit(); f.bot.inventory.selectedItem = f.make('stick', 1) }
+    f.warehouse.depositAllPossible = async () => {
+      const result = await deposit()
+      f.bot.inventory.selectedItem = f.make('stick', 1)
+      return result
+    }
     const controller = new CraftController({ ...f, botId: 'bot-a' })
     await assert.rejects(controller.run({ actor: 'Alice', owner: { uuid: 'alice' }, item: 'stick', quantity: 4 }), /残留/)
     assert.equal(controller.ledger.pending().length, 1)
@@ -1073,6 +1078,7 @@ test('partial return resumes from server snapshots without crediting settled pro
       f.stored.set(key, f.make('stick', 2))
       f.setInventory([f.make('stick', 2)])
       f.refresh()
+      return { deposited: [{ ...f.catalog.fromPrismarineItem(item), amount: 2 }], stopReason: '' }
     }
     const controller = new CraftController({ ...f, botId: 'bot-a' })
     await assert.rejects(controller.run({ actor: 'Alice', owner: { uuid: 'alice' }, item: 'stick', quantity: 4 }), /空间不足/)

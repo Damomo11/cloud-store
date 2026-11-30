@@ -54,6 +54,7 @@ function preflightFixture () {
   }
 
   function storeAll () {
+    const deposited = catalog.aggregatePrismarineItems(inventory)
     for (const item of inventory) {
       const key = catalog.fromPrismarineItem(item).itemKey
       if (!stored.has(key)) stored.set(key, make(item.name, 0))
@@ -62,7 +63,7 @@ function preflightFixture () {
     inventory = []
     bot.inventory.slots.fill(null)
     refresh()
-    return { deposited: [...stored.values()].filter(v => v.count > 0).map(v => ({ ...catalog.fromPrismarineItem(v), amount: v.count })), leftover: [] }
+    return { deposited, leftover: [] }
   }
 
   const warehouse = Object.assign(new Warehouse(bot, db, catalog, config, new AsyncMutex()), {

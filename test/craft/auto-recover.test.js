@@ -51,6 +51,7 @@ function fixture () {
     },
     depositAllPossible: async () => {
       deposits++
+      const deposited = catalog.aggregatePrismarineItems(inventory)
       for (const item of inventory) {
         const key = catalog.fromPrismarineItem(item).itemKey
         if (!stored.has(key)) stored.set(key, make(item.name, 0))
@@ -58,7 +59,7 @@ function fixture () {
       }
       inventory = []
       refresh()
-      return { stopReason: '' }
+      return { deposited, stopReason: '' }
     },
     refreshChestSnapshot: () => refresh(),
     closeContainerQuietly: () => {}
