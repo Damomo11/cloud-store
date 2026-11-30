@@ -27,6 +27,13 @@ function finitePosition (position) {
     Number.isFinite(Number(position.z))
 }
 
+function samePosition (left, right) {
+  return finitePosition(left) && finitePosition(right) &&
+    Number(left.x) === Number(right.x) &&
+    Number(left.y) === Number(right.y) &&
+    Number(left.z) === Number(right.z)
+}
+
 function cushionError (code, message, cause = null) {
   const error = new Error(message, cause ? { cause } : undefined)
   error.code = code
@@ -82,8 +89,10 @@ class CushionTravelController {
     if (!finitePosition(target)) throw new TypeError('cushion travel target must contain finite coordinates')
     const cleanTarget = copyPosition(target)
     const start = copyPosition(this.bot.entity?.position)
+    const dimension = this.dimension()
+    const startedAt = this.now()
     if (!this.isEnabled()) {
-      return this.makeResult({
+      const result = this.makeResult({
         outcome: 'disabled',
         reason: 'CUSHION_MODE_DISABLED',
         start,
@@ -91,6 +100,21 @@ class CushionTravelController {
         hops: 0,
         clicks: 0
       })
+      this.logRoute({
+        timestamp: new Date().toISOString(),
+        botId: this.botId,
+        dimension,
+        target: cleanTarget,
+        start,
+        end: result.end,
+        hops: result.hops,
+        clicks: result.clicks,
+        elapsedMs: this.now() - startedAt,
+        outcome: result.outcome,
+        fallbackPath: !this.bot.vehicle && result.outcome !== 'arrived',
+        reason: result.reason
+      })
+      return result
     }
     if (this.active) throw new Error('cushion travel is already active for this bot')
 
@@ -152,15 +176,18 @@ class CushionTravelController {
         reason,
         message: error?.message || String(error)
       })
-    } finally {
-      try {
-        await this.cleanup(state)
-      } catch (error) {
-        throw error
-      }
     }
 
-    return this.makeResult({
+    let cleanupError = null
+    try {
+      await this.cleanup(state)
+    } catch (error) {
+      cleanupError = error
+      outcome = 'exhausted'
+      reason = error?.code || 'CUSHION_CLEANUP_ERROR'
+    }
+
+    const result = this.makeResult({
       outcome,
       reason,
       start,
@@ -168,6 +195,22 @@ class CushionTravelController {
       hops: state.hops,
       clicks: state.clicks
     })
+    this.logRoute({
+      timestamp: new Date().toISOString(),
+      botId: this.botId,
+      dimension,
+      target: cleanTarget,
+      start,
+      end: result.end,
+      hops: result.hops,
+      clicks: result.clicks,
+      elapsedMs: this.now() - startedAt,
+      outcome: result.outcome,
+      fallbackPath: !cleanupError && !this.bot.vehicle && result.outcome !== 'arrived',
+      reason: result.reason
+    })
+    if (cleanupError) throw cleanupError
+    return result
   }
 
   makeResult ({ outcome, reason, start, end, hops, clicks }) {
@@ -197,7 +240,7 @@ class CushionTravelController {
   planCandidate (target, state) {
     const dimension = this.dimension()
     while (true) {
-      const candidate = planCushionHop({
+      const planned = planCushionHop({
         entities: this.bot.entities,
         current: this.bot.entity?.position,
         target,
@@ -211,17 +254,27 @@ class CushionTravelController {
           return !lease || lease.ownerId === this.botId
         }
       })
-      if (!candidate) return null
+      if (!planned) return null
+      const candidate = {
+        ...planned,
+        dimension,
+        entityId: Number(planned.entity.id),
+        position: copyPosition(planned.position)
+      }
+
+      // Capture and validate the entity snapshot before reserving its coordinate.
+      this.validateCandidate(candidate)
       const lease = this.leaseRegistry.tryAcquire({
         ownerId: this.botId,
-        dimension,
+        dimension: candidate.dimension,
         x: candidate.position.x,
         y: candidate.position.y,
         z: candidate.position.z
       })
       if (lease) {
+        candidate.lease = lease
         state.leases.set(candidate.key, lease)
-        return { ...candidate, lease }
+        return candidate
       }
       state.visited.add(candidate.key)
     }
@@ -230,21 +283,17 @@ class CushionTravelController {
   async performHop (candidate, state) {
     let wait = null
     try {
-      if (!await this.validateCandidate(candidate)) {
-        return { ok: false, reason: 'CUSHION_ENTITY_CHANGED' }
-      }
+      this.validateCandidate(candidate)
       if (typeof this.bot.lookAt === 'function') {
-        const position = candidate.entity.position
+        const position = candidate.position
         await this.bot.lookAt({ x: position.x, y: position.y + 0.125, z: position.z }, true)
       }
-      if (!await this.validateCandidate(candidate)) {
-        return { ok: false, reason: 'CUSHION_ENTITY_CHANGED' }
-      }
+      this.validateCandidate(candidate)
       if (this.checkpoint()) return { ok: false, reason: 'CANCELLED' }
 
       const lease = this.leaseRegistry.tryAcquire({
         ownerId: this.botId,
-        dimension: this.dimension(),
+        dimension: candidate.dimension,
         x: candidate.position.x,
         y: candidate.position.y,
         z: candidate.position.z
@@ -263,7 +312,8 @@ class CushionTravelController {
       }
 
       await this.pacer.run(() => {
-        wait = this.createMountWait(Number(candidate.entity.id), this.mountTimeoutMs, state)
+        this.validateCandidate(candidate)
+        wait = this.createMountWait(candidate.entityId, this.mountTimeoutMs, state)
         state.clicks++
         this.bot.useOn(candidate.entity)
       })
@@ -314,25 +364,33 @@ class CushionTravelController {
     const deadline = this.now() + this.landingTimeoutMs
     while (this.now() < deadline) {
       if (this.checkpoint()) return false
-      if (Number(this.bot.vehicle?.id) !== Number(candidate.entity.id)) return false
-      if (distanceBetween(this.bot.entity?.position, candidate.entity.position) <= 1.75) return true
+      if (Number(this.bot.vehicle?.id) !== candidate.entityId) return false
+      if (distanceBetween(this.bot.entity?.position, candidate.position) <= 1.75) return true
       await this.sleep(Math.min(20, Math.max(1, deadline - this.now())))
     }
-    return Number(this.bot.vehicle?.id) === Number(candidate.entity.id) &&
-      distanceBetween(this.bot.entity?.position, candidate.entity.position) <= 1.75
+    return Number(this.bot.vehicle?.id) === candidate.entityId &&
+      distanceBetween(this.bot.entity?.position, candidate.position) <= 1.75
   }
 
-  async validateCandidate (candidate) {
+  validateCandidate (candidate) {
     const entity = candidate?.entity
-    const live = entity && this.bot.entities?.[entity.id]
-    if (!live || live !== entity || normalizeCushionName(live.name) !== 'cushion') {
+    const expectedId = Number(candidate?.entityId)
+    const live = Number.isInteger(expectedId) && this.bot.entities?.[expectedId]
+    if (!live || live !== entity || Number(live.id) !== expectedId || normalizeCushionName(live.name) !== 'cushion') {
       throw cushionError('CUSHION_ENTITY_CHANGED', 'cushion entity changed before click')
     }
+    const currentDimension = this.dimension()
+    if (candidate.dimension !== currentDimension) {
+      throw cushionError('CUSHION_ENTITY_CHANGED', 'cushion travel dimension changed before click')
+    }
     const declaredDimension = live.dimension ?? live.dimensionName
-    if (declaredDimension && declaredDimension !== this.dimension()) {
+    if (declaredDimension && declaredDimension !== candidate.dimension) {
       throw cushionError('CUSHION_ENTITY_CHANGED', 'cushion dimension changed before click')
     }
-    if (!finitePosition(live.position) || !finitePosition(this.bot.entity?.position)) {
+    if (!samePosition(live.position, candidate.position) || !finitePosition(this.bot.entity?.position)) {
+      throw cushionError('CUSHION_ENTITY_CHANGED', 'cushion entity snapshot changed before click')
+    }
+    if (!finitePosition(this.bot.entity?.position)) {
       throw cushionError('CUSHION_ENTITY_CHANGED', 'cushion or bot position is unavailable')
     }
     if (distanceBetween(this.bot.entity.position, live.position) > 6) {
@@ -464,6 +522,10 @@ class CushionTravelController {
 
   safeLog (record) {
     try { this.logger(record) } catch {}
+  }
+
+  logRoute (record) {
+    try { this.logger(`[cushion-travel] ${JSON.stringify(record)}`) } catch {}
   }
 }
 

@@ -14,7 +14,7 @@ const { planCraftChestRoute } = require('./craft/withdraw-route')
 const { ServuxClient } = require('./servux')
 
 class Warehouse {
-  constructor (bot, db, catalog, config, warehouseMutex = null, warehouseState = null, cushionLeaseRegistry = null) {
+  constructor (bot, db, catalog, config, warehouseMutex = null, warehouseState = null, cushionLeaseRegistry = null, cushionLogWriter = null) {
     this.bot = bot
     this.db = db
     this.catalog = catalog
@@ -26,6 +26,7 @@ class Warehouse {
     })
     this.cushionMovementEnabled = false
     this.cushionTravel = null
+    this.cushionLogWriter = typeof cushionLogWriter === 'function' ? cushionLogWriter : line => console.log(line)
     // 桶级租约：存桶段允许多只 bot 并行（各存各的桶）。租约登记在共享
     // warehouseState 上，选桶（锁内）时跳过他 bot 正在存的桶，杜绝撞桶。
     if (!this.warehouseState.barrelLeases) this.warehouseState.barrelLeases = new Map()
@@ -3836,7 +3837,8 @@ class Warehouse {
         botId: this.botId,
         config: this.config,
         leaseRegistry: this.cushionLeaseRegistry,
-        isEnabled: () => this.cushionMovementEnabled
+        isEnabled: () => this.cushionMovementEnabled,
+        logger: line => this.cushionLogWriter(line)
       })
     }
     return this.cushionTravel

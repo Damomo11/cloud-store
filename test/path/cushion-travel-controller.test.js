@@ -4,8 +4,7 @@ const test = require('node:test')
 const assert = require('node:assert/strict')
 const { createControllerFixture } = require('./cushion-travel-fixtures')
 const {
-  CushionLeaseRegistry,
-  cushionLeaseKey
+  CushionLeaseRegistry
 } = require('../../src/path/cushion-lease-registry')
 
 test('a confirmed cushion hop cancels old path control, clicks once, and Shift-dismounts', async () => {
@@ -27,6 +26,68 @@ test('a confirmed cushion hop cancels old path control, clicks once, and Shift-d
   assert.deepEqual(f.pathfinderCalls, [['cancelNow', 'cushion-travel']])
   assert.ok(f.controls.some(([state, enabled]) => state === 'sneak' && enabled === true))
   assert.ok(f.controls.some(([state, enabled]) => state === 'sneak' && enabled === false))
+})
+
+test('a completed route emits one structured summary with the confirmed landing', async () => {
+  const f = createControllerFixture()
+
+  const result = await f.controller.approach({
+    target: { x: 14, y: 64, z: 0 },
+    maxHops: 128
+  })
+
+  const summaries = f.logs.filter(line => typeof line === 'string' && line.startsWith('[cushion-travel] '))
+  assert.equal(summaries.length, 1)
+  const record = JSON.parse(summaries[0].slice('[cushion-travel] '.length))
+  assert.equal(record.botId, 'bota')
+  assert.equal(record.dimension, 'overworld')
+  assert.deepEqual(record.target, { x: 14, y: 64, z: 0 })
+  assert.deepEqual(record.start, { x: 0, y: 64, z: 0 })
+  assert.deepEqual(record.end, { x: 12, y: 64, z: 0 })
+  assert.equal(record.hops, result.hops)
+  assert.equal(record.clicks, result.clicks)
+  assert.equal(record.outcome, 'arrived')
+  assert.equal(record.fallbackPath, false)
+  assert.equal(record.reason, '')
+  assert.equal(typeof record.timestamp, 'string')
+  assert.equal(typeof record.elapsedMs, 'number')
+})
+
+test('a dismount failure logs before propagating and never enables fallback', async () => {
+  const f = createControllerFixture({ dismountTimeoutMs: 5 })
+  f.bot.useOn = entity => {
+    f.bot.vehicle = entity
+    f.bot.entity.position = { ...entity.position }
+    f.bot.emit('mount')
+  }
+  f.bot.setControlState = () => {}
+
+  await assert.rejects(
+    f.controller.approach({ target: { x: 14, y: 64, z: 0 } }),
+    error => error.code === 'CUSHION_DISMOUNT_FAILED'
+  )
+
+  const summaries = f.logs.filter(line => typeof line === 'string' && line.startsWith('[cushion-travel] '))
+  assert.equal(summaries.length, 1)
+  const record = JSON.parse(summaries[0].slice('[cushion-travel] '.length))
+  assert.equal(record.outcome, 'exhausted')
+  assert.equal(record.reason, 'CUSHION_DISMOUNT_FAILED')
+  assert.equal(record.fallbackPath, false)
+})
+
+test('a logger failure cannot suppress a route result or cleanup', async () => {
+  const f = createControllerFixture()
+  f.controller.logger = () => { throw new Error('log sink failed') }
+
+  const result = await f.controller.approach({
+    target: { x: 14, y: 64, z: 0 },
+    maxHops: 1
+  })
+
+  assert.equal(result.outcome, 'exhausted')
+  assert.equal(result.dismounted, true)
+  assert.equal(f.bot.vehicle, null)
+  assert.equal(f.registry.leases.size, 0)
 })
 
 test('a missing mount response times out through the late window and releases the lease', async () => {
@@ -111,6 +172,11 @@ test('a disabled controller returns without acquiring pathfinder control', async
   assert.equal(result.clicks, 0)
   assert.equal(f.clicks(), 0)
   assert.deepEqual(f.pathfinderCalls, [])
+  const summaries = f.logs.filter(line => typeof line === 'string' && line.startsWith('[cushion-travel] '))
+  assert.equal(summaries.length, 1)
+  const record = JSON.parse(summaries[0].slice('[cushion-travel] '.length))
+  assert.equal(record.outcome, 'disabled')
+  assert.equal(record.fallbackPath, true)
 })
 
 test('no local candidate produces no click and no lease', async () => {
@@ -364,10 +430,13 @@ test('a leased closer final cushion is skipped in favor of a farther available c
   assert.equal(result.dismounted, true)
 })
 
-test('same entity id at a new coordinate is rejected before use', async () => {
+test('a refreshed cushion entity is rejected before use', async () => {
   const f = createControllerFixture()
   f.bot.lookAt = async () => {
-    f.bot.entities[1].position.x = 8
+    f.bot.entities[1] = {
+      ...f.bot.entities[1],
+      position: { ...f.bot.entities[1].position, x: 5 }
+    }
   }
   let clicks = 0
   f.bot.useOn = () => { clicks++ }
@@ -378,6 +447,74 @@ test('same entity id at a new coordinate is rejected before use', async () => {
   assert.equal(result.outcome, 'exhausted')
   assert.equal(result.reason, 'CUSHION_ENTITY_CHANGED')
   assert.equal(f.registry.leases.size, 0)
+})
+
+test('a cushion coordinate mutation within interaction radius is rejected before clicking', async () => {
+  const f = createControllerFixture()
+  f.bot.lookAt = async () => {
+    f.bot.entities[1].position.x = 5
+  }
+  let clicks = 0
+  f.bot.useOn = () => { clicks++ }
+
+  const result = await f.controller.approach({ target: { x: 14, y: 64, z: 0 }, maxHops: 1 })
+
+  assert.equal(clicks, 0)
+  assert.equal(result.reason, 'CUSHION_ENTITY_CHANGED')
+  assert.equal(f.registry.leases.size, 0)
+})
+
+test('an in-place cushion id mutation is rejected before clicking', async () => {
+  const f = createControllerFixture()
+  f.bot.lookAt = async () => {
+    const entity = f.bot.entities[1]
+    entity.id = 99
+  }
+  let clicks = 0
+  f.bot.useOn = () => { clicks++ }
+
+  const result = await f.controller.approach({ target: { x: 14, y: 64, z: 0 }, maxHops: 1 })
+
+  assert.equal(clicks, 0)
+  assert.equal(result.reason, 'CUSHION_ENTITY_CHANGED')
+  assert.equal(f.registry.leases.size, 0)
+})
+
+test('a cushion mutated during the pacer wait is rejected before clicking and releases its leases', async () => {
+  const clock = { value: 0 }
+  let mutated = false
+  let f
+  f = createControllerFixture({
+    now: () => clock.value,
+    sleep: async ms => {
+      clock.value += ms
+      if (ms >= 200 && !mutated) {
+        mutated = true
+        f.bot.entities[2].position.x = 7
+      }
+    }
+  })
+  f.bot.entities = {
+    1: { id: 1, name: 'cushion', position: { x: 4, y: 64, z: 0 } },
+    2: { id: 2, name: 'cushion', position: { x: 8, y: 64, z: 0 } },
+    3: { id: 3, name: 'cushion', position: { x: 14, y: 64, z: 0 } }
+  }
+  let clicks = 0
+  f.bot.useOn = entity => {
+    clicks++
+    f.bot.vehicle = entity
+    f.bot.entity.position = { ...entity.position }
+    f.bot.emit('mount')
+  }
+
+  const result = await f.controller.approach({ target: { x: 20, y: 64, z: 0 }, maxHops: 3 })
+
+  assert.equal(mutated, true)
+  assert.equal(clicks, 1)
+  assert.equal(result.reason, 'CUSHION_ENTITY_CHANGED')
+  assert.equal(f.registry.leases.size, 0)
+  assert.equal(f.bot.vehicle, null)
+  assert.equal(f.controller.active, null)
 })
 
 test('a late mount is Shift-removed before fallback pathfinding begins', async () => {
@@ -411,19 +548,25 @@ test('duplicate mount events cannot acquire a second lease', async () => {
     renewals++
     return renew(lease)
   }
+  let releaseMountEvents
+  let clickStartedResolve
+  const clickStarted = new Promise(resolve => { clickStartedResolve = resolve })
+  const mountEvents = new Promise(resolve => { releaseMountEvents = resolve })
   f.bot.useOn = entity => {
     clicks++
+    clickStartedResolve()
     f.bot.vehicle = entity
-    setTimeout(() => {
+    mountEvents.then(() => {
       f.bot.emit('mount')
-      setTimeout(() => f.bot.emit('mount'), 1)
-      setTimeout(() => {
-        f.bot.entity.position = { ...entity.position }
-      }, 5)
-    }, 0)
+      f.bot.emit('mount')
+      f.bot.entity.position = { ...entity.position }
+    })
   }
 
-  const result = await f.controller.approach({ target: { x: 14, y: 64, z: 0 }, maxHops: 1 })
+  const route = f.controller.approach({ target: { x: 14, y: 64, z: 0 }, maxHops: 1 })
+  await clickStarted
+  releaseMountEvents()
+  const result = await route
 
   assert.equal(result.hops, 1)
   assert.equal(clicks, 1)
