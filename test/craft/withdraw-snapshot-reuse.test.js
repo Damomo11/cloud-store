@@ -59,7 +59,7 @@ function fixture ({ mutateRevision = false, sendContent = true, rejectTransfer =
     bot._client.emit('open_window', { windowId: server.id, inventoryType: server.type, windowTitle: 'Barrel' })
     emitContent()
     const opened = bot.currentWindow
-    afterOpen?.(bot)
+    afterOpen?.(bot, openCalls)
     return opened
   }
   return {
@@ -88,6 +88,37 @@ async function runBatch (options, verify) {
 
 test('craft batch reuses confirmed content with real clicks and inventory mirrored only on close', async () => {
   await runBatch({}, f => assert.equal(f.openCalls, 1))
+})
+
+test('craft batch rereads the same barrel once after a transient local window mismatch', async () => {
+  await runBatch({
+    afterOpen: (bot, openCount) => {
+      if (openCount !== 1) return
+      const Item = require('prismarine-item')(bot.registry)
+      bot.currentWindow.updateSlot(0, new Item(bot.registry.itemsByName.dirt.id, 1))
+    }
+  }, f => assert.equal(f.openCalls, 2))
+})
+
+test('craft batch stops after one reread when the target barrel window is still inconsistent', async () => {
+  const f = fixture({
+    afterOpen: bot => {
+      const Item = require('prismarine-item')(bot.registry)
+      bot.currentWindow.updateSlot(0, new Item(bot.registry.itemsByName.dirt.id, 1))
+    }
+  })
+  try {
+    await assert.rejects(f.warehouse.withdrawCraftBatchAllocationsLocked([{
+      itemKey: f.stoneKey,
+      amount: 4,
+      displayName: '石头'
+    }], { requireServerEvidence: true }), error => error.uncertainTransfer === true)
+    assert.equal(f.openCalls, 2)
+    assert.deepEqual(f.bot.inventory.items(), [])
+    assert.equal(f.db.listChestSlots().find(row => row.slot === 0).amount, 12)
+    assert.equal(f.bot.currentWindow, null)
+    assert.deepEqual(f.listenerCounts(), f.initialListeners)
+  } finally { f.db.close() }
 })
 
 test('craft batch accepts the live player slots when bot inventory still has an old mirror', async () => {
