@@ -350,6 +350,20 @@ test('public cushion debug scans every ready bot, deduplicates coordinates, and 
   })
 })
 
+test('a cushion debug log writer failure does not suppress the final reply', () => {
+  const fixture = createService()
+  fixture.service.bot.entity = { position: { x: 0, y: 64, z: 0 } }
+  fixture.service.bot.entities = {
+    1: { id: 1, name: 'cushion', position: { x: 1, y: 64, z: 0 } }
+  }
+  fixture.service.cushionDebugWriter = () => { throw new Error('log unavailable') }
+
+  fixture.service.handleIncoming('Admin', '!调试 检测坐垫', 'whisper', { channel: 'private' })
+
+  assert.match(fixture.sent.join(' '), /1 个坐垫/)
+  assert.match(fixture.sent.join(' '), /1,64,0/)
+})
+
 test('non-admin cushion debug is ignored without scanning or replying', () => {
   const fixture = createService({ admin: false })
   let scans = 0

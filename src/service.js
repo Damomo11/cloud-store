@@ -868,11 +868,16 @@ class CloudStoreService {
   }
 
   writeCushionDebugLog (record) {
-    this.cushionDebugWriter(`[cushion-debug] ${JSON.stringify({
+    const line = `[cushion-debug] ${JSON.stringify({
       timestamp: new Date().toISOString(),
       radius: CUSHION_DEBUG_RADIUS,
       ...record
-    })}`)
+    })}`
+    try {
+      this.cushionDebugWriter(line)
+    } catch (error) {
+      console.warn(`[cushion-debug] failed to write diagnostic log: ${error?.message || error}`)
+    }
   }
 
   cancelActiveTask (reason = 'admin task fuse') {
