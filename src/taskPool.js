@@ -1,3 +1,5 @@
+const { CushionLeaseRegistry } = require('./path/cushion-lease-registry')
+
 class AsyncMutex {
   constructor () {
     this.tail = Promise.resolve()
@@ -31,6 +33,9 @@ class BotTaskPool {
     this.drainWaiters = new Set()
     this.packingDrainWaiters = new Set()
     this.packingRecoveryLeases = new Set()
+    this.cushionLeaseRegistry = new CushionLeaseRegistry({
+      ttlMs: config.travel?.cushion?.leaseTtlMs
+    })
     this.warehouseMutex = new AsyncMutex()
     this.warehouseState = { revision: 0, chestRevisions: new Map() }
   }
@@ -41,6 +46,8 @@ class BotTaskPool {
   }
 
   unregister (service) {
+    const ownerId = String(service?.botId || '').trim().toLowerCase()
+    if (ownerId) this.cushionLeaseRegistry.releaseOwner(ownerId)
     this.workers.delete(service)
     this.dispatch()
   }

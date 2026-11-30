@@ -96,6 +96,18 @@ const DEFAULT_CONFIG = {
     // 只有裸跑（无任何守护、进程退出后没人重启）才需要置 true。
     hotReloadSpawnSuccessor: false
   },
+  travel: {
+    cushion: {
+      leaseTtlMs: 5000,
+      clickIntervalMs: 200,
+      mountTimeoutMs: 1500,
+      lateMountGraceMs: 1000,
+      dismountTimeoutMs: 800,
+      dismountAttempts: 2,
+      maxHops: 128,
+      progressEpsilon: 0.05
+    }
+  },
   debug: true,
   debugChat: true,
   debugRawChat: false,
