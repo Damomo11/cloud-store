@@ -1291,27 +1291,52 @@ class Warehouse {
       let evidence
       let transferAttempted = false
       try {
-        let snapshot
-        try { snapshot = await openServerContainer(this, chest, this.catalog, this.bot, { keepEvidence: true, validateOffhand: true }) } catch (error) {
-          error.uncertainTransfer = true
-          throw error
-        }
-        container = snapshot.container
-        evidence = snapshot.evidence
         const recorded = this.db.listChestSlots().filter(row => row.chestId === chest.chestId && Number.isInteger(row.slot))
           .map(row => ({ slot: row.slot, itemKey: row.itemKey, amount: Number(row.amount) }))
-        const localChest = this.containerContentItems(container).map(item => ({
-          ...this.catalog.fromPrismarineItem(item), slot: item.slot, amount: item.count
-        }))
-        const windowPlayer = this.catalog.aggregatePrismarineItems(container.items())
-        if (!this.sameCraftChestSlots(snapshot.chestSlots, recorded) || !this.sameCraftChestSlots(snapshot.chestSlots, localChest) ||
-          !this.sameCraftItems(snapshot.playerItems, windowPlayer) ||
-          container.selectedItem || this.bot.currentWindow !== container) {
-          this.closeContainerQuietly(container)
+        const openAttempt = async () => {
+          let snapshot
+          try {
+            snapshot = await openServerContainer(this, chest, this.catalog, this.bot, { keepEvidence: true, validateOffhand: true })
+          } catch (error) {
+            error.uncertainTransfer = true
+            throw error
+          }
+          const localChest = this.containerContentItems(snapshot.container).map(item => ({
+            ...this.catalog.fromPrismarineItem(item), slot: item.slot, amount: item.count
+          }))
+          const windowPlayer = this.catalog.aggregatePrismarineItems(snapshot.container.items())
+          return {
+            snapshot,
+            recordedMatches: this.sameCraftChestSlots(snapshot.chestSlots, recorded),
+            chestMatches: this.sameCraftChestSlots(snapshot.chestSlots, localChest),
+            playerMatches: this.sameCraftItems(snapshot.playerItems, windowPlayer),
+            cleanWindow: !snapshot.container.selectedItem && this.bot.currentWindow === snapshot.container
+          }
+        }
+        let attempt = await openAttempt()
+        const matched = value => value.recordedMatches && value.chestMatches && value.playerMatches && value.cleanWindow
+        if (!matched(attempt)) {
+          this.trace('open', 'craft_container_reread', {
+            chest: this.describeChest(chest),
+            recordedMatches: attempt.recordedMatches,
+            chestMatches: attempt.chestMatches,
+            playerMatches: attempt.playerMatches,
+            cleanWindow: attempt.cleanWindow,
+            decision: '首次开桶快照未完全一致，关闭后重读同一个目标木桶一次'
+          })
+          attempt.snapshot.evidence?.dispose?.()
+          this.closeContainerQuietly(attempt.snapshot.container)
+          attempt = await openAttempt()
+        }
+        if (!matched(attempt)) {
+          attempt.snapshot.evidence?.dispose?.()
+          this.closeContainerQuietly(attempt.snapshot.container)
           const error = new Error('合成取料开箱时服务端实物与背包记录不一致，等待人工核对。')
           error.uncertainTransfer = true
           throw error
         }
+        container = attempt.snapshot.container
+        evidence = attempt.snapshot.evidence
 
         for (const entry of routeGroup.entries) {
           if (entry.remaining <= 0) continue
