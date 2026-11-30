@@ -256,6 +256,52 @@ test('abort wakes an in-flight mount wait and still performs bounded cleanup', a
   assert.deepEqual(f.pathfinderCalls, [['cancelNow', 'cushion-travel']])
 })
 
+test('abort during click pacing prevents the pending click and releases resources', async () => {
+  let f
+  f = createControllerFixture({
+    sleep: async ms => {
+      if (ms >= 200) f.controller.abort('task fuse')
+    }
+  })
+
+  const result = await f.controller.approach({
+    target: { x: 14, y: 64, z: 0 },
+    maxHops: 3
+  })
+
+  assert.equal(result.outcome, 'exhausted')
+  assert.equal(result.reason, 'CANCELLED')
+  assert.equal(result.hops, 1)
+  assert.equal(result.clicks, 1)
+  assert.equal(f.clicks(), 1)
+  assert.equal(f.bot.vehicle, null)
+  assert.equal(f.registry.leases.size, 0)
+  assert.equal(f.controller.active, null)
+})
+
+test('disabling cushion mode during click pacing prevents the pending click', async () => {
+  let f
+  f = createControllerFixture({
+    sleep: async ms => {
+      if (ms >= 200) f.setEnabled(false)
+    }
+  })
+
+  const result = await f.controller.approach({
+    target: { x: 14, y: 64, z: 0 },
+    maxHops: 3
+  })
+
+  assert.equal(result.outcome, 'exhausted')
+  assert.equal(result.reason, 'CANCELLED')
+  assert.equal(result.hops, 1)
+  assert.equal(result.clicks, 1)
+  assert.equal(f.clicks(), 1)
+  assert.equal(f.bot.vehicle, null)
+  assert.equal(f.registry.leases.size, 0)
+  assert.equal(f.controller.active, null)
+})
+
 test('abort is idempotent, preserves the first reason, and wakes one mount wait', async () => {
   const f = createControllerFixture({
     mountTimeoutMs: 200,
