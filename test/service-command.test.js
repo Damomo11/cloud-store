@@ -167,6 +167,88 @@ test('invalid cushion mode syntax is rejected without changing mode', () => {
   assert.match(fixture.sent.join(' '), /坐垫移动 开\/关/)
 })
 
+test('death aborts cushion travel for only the receiving bot and preserves other bot state', () => {
+  const group = createBotGroup()
+  const reasons = group.fixtures.map(() => [])
+  group.fixtures.forEach((fixture, index) => {
+    fixture.service.warehouse = { abortCushionTravel: reason => reasons[index].push(reason) }
+    fixture.service.bot.clearControlStates = () => {}
+    fixture.service.active = { type: 'withdraw', username: 'Admin', cancelled: false }
+  })
+
+  group.fixtures[1].service.handleDeath()
+
+  assert.deepEqual(reasons, [[], ['机器人死亡，坐垫移动已停止。'], []])
+  assert.equal(group.fixtures[0].service.active.cancelled, false)
+  assert.equal(group.fixtures[2].service.active.cancelled, false)
+  assert.equal(group.fixtures[1].service.active.cancelled, true)
+})
+
+test('connection invalidation aborts cushion travel before warehouse invalidation', () => {
+  const fixture = createService()
+  const calls = []
+  fixture.service.warehouse = {
+    abortCushionTravel: reason => calls.push(['abort', reason]),
+    invalidateConnection: reason => calls.push(['invalidate', reason])
+  }
+
+  fixture.service.invalidateConnection('hot reload restart')
+
+  assert.deepEqual(calls, [
+    ['abort', 'hot reload restart'],
+    ['invalidate', 'hot reload restart']
+  ])
+})
+
+test('active task cancellation aborts cushion travel and keeps existing cleanup', () => {
+  const fixture = createService()
+  const calls = []
+  fixture.service.warehouse = { abortCushionTravel: reason => calls.push(['abort', reason]) }
+  fixture.service.active = { type: 'withdraw', cancelled: false }
+  fixture.service.craftController = { cancel: reason => calls.push(['craft', reason]) }
+  fixture.service.packingController = { cancel: reason => calls.push(['packing', reason]) }
+  fixture.service.bot.pathfinder = { stop: () => calls.push(['path', 'stop']) }
+  fixture.service.bot.clearControlStates = () => calls.push(['controls', 'clear'])
+
+  assert.equal(fixture.service.cancelActiveTask('fuse reason'), true)
+  assert.equal(fixture.service.active.cancelled, true)
+  assert.deepEqual(calls, [
+    ['abort', 'fuse reason'],
+    ['craft', 'fuse reason'],
+    ['packing', 'fuse reason'],
+    ['path', 'stop'],
+    ['controls', 'clear']
+  ])
+})
+
+test('cushion abort failure does not prevent remaining task cleanup', () => {
+  const fixture = createService()
+  const calls = []
+  fixture.service.warehouse = { abortCushionTravel: () => { throw new Error('cushion unavailable') } }
+  fixture.service.active = { type: 'withdraw', cancelled: false }
+  fixture.service.craftController = { cancel: reason => calls.push(['craft', reason]) }
+  fixture.service.packingController = { cancel: reason => calls.push(['packing', reason]) }
+  fixture.service.bot.pathfinder = { stop: () => calls.push(['path', 'stop']) }
+  fixture.service.bot.clearControlStates = () => calls.push(['controls', 'clear'])
+
+  assert.equal(fixture.service.cancelActiveTask('fuse reason'), true)
+  assert.deepEqual(calls, [
+    ['craft', 'fuse reason'],
+    ['packing', 'fuse reason'],
+    ['path', 'stop'],
+    ['controls', 'clear']
+  ])
+})
+
+test('direct task cancellation aborts cushion travel even without an active task', () => {
+  const fixture = createService()
+  const reasons = []
+  fixture.service.warehouse = { abortCushionTravel: reason => reasons.push(reason) }
+
+  assert.equal(fixture.service.cancelActiveTask('idle fuse'), false)
+  assert.deepEqual(reasons, ['idle fuse'])
+})
+
 function createBotGroup (options = {}) {
   const pool = new BotTaskPool(DEFAULT_CONFIG)
   const fixtures = ['BotA', 'BotB', 'BotC'].map(name => {

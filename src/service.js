@@ -163,7 +163,16 @@ class CloudStoreService {
     this.catalog = nextCatalog
   }
 
+  abortCushionTravel (reason = 'cancelled') {
+    try {
+      this.warehouse?.abortCushionTravel?.(reason)
+    } catch (error) {
+      console.warn(`[cushion-travel] failed to abort for ${this.botId}: ${error?.message || error}`)
+    }
+  }
+
   invalidateConnection (reason = 'connection invalidated') {
+    this.abortCushionTravel(reason)
     this.connectionInvalidated = true
     this.ready = false
     this.active && (this.active.cancelled = true)
@@ -240,6 +249,7 @@ class CloudStoreService {
 
   handleDeath () {
     console.warn(`[death] bot died. active=${this.active ? `${this.active.type}:${this.active.username}:${this.active.phase || ''}` : 'none'}`)
+    this.abortCushionTravel('机器人死亡，坐垫移动已停止。')
     if (this.active) {
       this.active.dead = true
       this.active.cancelled = true
@@ -924,6 +934,7 @@ class CloudStoreService {
   }
 
   cancelActiveTask (reason = 'admin task fuse') {
+    this.abortCushionTravel(reason)
     if (!this.active) return false
     this.active.cancelled = true
     this.craftController?.cancel(reason)
