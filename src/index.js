@@ -3,11 +3,14 @@ const path = require('node:path')
 const crypto = require('node:crypto')
 // via 模块：26.3 伪版本注入（mod 式自动生效，不需要 config 开关）。
 // 必须先于 mineflayer 的 require——mineflayer/lib/loader.js 加载时解构版本表，晚了放行不进去。
-// 注入后 minecraft-protocol 的 autoVersion ping 到 777 会自动选 26.3；连 1.21.x 服时
-// 协商结果不变，注入的字典闲置无害。data/via/26.3 缺失时降级走 1.21.11 老路。
+// 注入成功后强制以 26.3（协议号 777）连接；注入失败时连接和初始物品目录都回退 1.21.11，
+// 并跳过 26.3 专用运行钩子。
+const { applyRuntimeCatalogVersion, resolveViaRuntime } = require('./via/runtime-mode')
+let viaReady = false
 try {
   require('./via').activate()
-  console.log('[via] 26.3 伪版本已注入，连接版本将自动协商')
+  viaReady = true
+  console.log('[via] 26.3 伪版本已注入，连接版本将使用 26.3')
 } catch (error) {
   console.log('[via] 注入失败，回退 1.21.11 直连：', error.message)
 }
@@ -39,14 +42,13 @@ const { installConsoleLogBuffer } = require('./consoleLogBuffer')
 const { watchPackLanguage } = require('./packLang')
 
 function createBot (config, onMsaCode) {
+  const runtime = viaRuntime
   const options = {
     host: config.server.host,
     port: config.server.port,
     username: config.server.username,
     auth: 'microsoft',
-    // 强制声明 26.3：via 注入字典后直接以 26.3（协议号 777）握手，不走 ping 协商。
-    // config.server.version 仅作 catalog 初始字典，不再锁定连接版本。
-    version: '26.3',
+    version: runtime.connectionVersion,
     locale: config.server.locale || 'zh_CN',
     disableChatSigning: true,
     logErrors: false,
@@ -59,9 +61,11 @@ function createBot (config, onMsaCode) {
 
   const bot = mineflayer.createBot(options)
 
-  // 26.3 的 sync_entity_position 没有 26.1 的速度字段，mineflayer 处理器会 NaN；
-  // 在 mineflayer 处理器之后注册修复监听（详见 via/sync-compat.js）
-  require('./via/sync-compat').installRepairSync(bot)
+  if (runtime.viaCompat) {
+    // 26.3 的 sync_entity_position 没有 26.1 的速度字段，mineflayer 处理器会 NaN；
+    // 在 mineflayer 处理器之后注册修复监听（详见 via/sync-compat.js）
+    require('./via/sync-compat').installRepairSync(bot)
+  }
 
   // 1.21.6+ 需在 configuration 阶段声明 servux 通道（详见 servux.js 注释）
   hookEarlyChannelRegister(bot)
@@ -127,16 +131,20 @@ function isSocketDisconnectError (error) {
 }
 
 const config = loadConfig(path.resolve(process.cwd(), 'config.json'), { autoUpdate: true })
+const viaRuntime = resolveViaRuntime({
+  viaReady,
+  configuredVersion: config.server.version
+})
 installConsoleLogBuffer({ limit: config.web?.consoleLogLimit })
 configureTraceLog(config.traceLog)
 // 每个进程只在第一只 bot 上线时检查，旧进程重连时不能认领新进程的完成提醒。
 let hotReloadNotifyChecked = false
 const db = new StoreDb(path.resolve(process.cwd(), 'data', 'cloud-store.sqlite'), config)
 const subscriptions = new SubscriptionManager(db, config)
-const catalog = createCatalogForVersion(config.server.version)
+const catalog = createCatalogForVersion(viaRuntime.catalogVersion)
 attachCatalog(catalog)
 // 当前生效的物品字典版本；bot 登录按协商版本自适应（见 createBot 里的 login 钩子）
-let currentCatalogVersion = config.server.version
+let currentCatalogVersion = viaRuntime.catalogVersion
 
 const configuredAccounts = (Array.isArray(config.bots) && config.bots.length ? config.bots : [config.server])
   .map((account, index) => ({
@@ -158,7 +166,7 @@ if (!existingAccounts.length) {
 const accounts = db.listBotAccounts()
 if (!accounts.length) throw new Error('没有配置微软机器人账号，请在 config.json 的 server.username 或 bots[] 中填写账号。')
 console.log(`Configured ${accounts.length} Microsoft OAuth2 bot account(s)`)
-console.log(`Minecraft version: ${config.server.version}, auth: microsoft`)
+console.log(`Minecraft version: ${viaRuntime.connectionVersion}, catalog: ${viaRuntime.catalogVersion}, auth: microsoft`)
 
 let shuttingDown = false
 const taskPool = new BotTaskPool(config)
@@ -170,7 +178,8 @@ const botManager = {
   setEnabled: setManagedAccountEnabled,
   remove: removeManagedAccount
 }
-const webServer = new CloudStoreWebServer(db, config, currentService, () => botManager, subscriptions)
+const webConfig = applyRuntimeCatalogVersion(config, viaRuntime)
+const webServer = new CloudStoreWebServer(db, webConfig, currentService, () => botManager, subscriptions)
 webServer.start()
 
 for (const state of states.values()) {
@@ -297,16 +306,16 @@ function launchBot (state) {
     console.log(`[reconnect:${state.account.botName}] attempt ${state.reconnectAttempt}`)
   }
 
-  const activeVersion = config.server.version
+  const runtime = viaRuntime
+  const activeVersion = runtime.connectionVersion
 
-  const launchConfig = {
+  const launchConfig = applyRuntimeCatalogVersion({
     ...config,
     server: {
       ...config.server,
-      ...state.account,
-      version: activeVersion
+      ...state.account
     }
-  }
+  }, runtime)
 
   let bot
   bot = createBot(launchConfig, code => {
@@ -338,7 +347,7 @@ function launchBot (state) {
   // createBot 内的 login 处理器只更新 db——不替换的话 servux 的数字 id 转换、指纹
   // 归一化仍按启动时的 1.21.11 目录计算（2026-11 部署实测：26.3 会话里 hay_block
   // 被转成 1.21.11 的 504 → 同一只潜影盒两条路径指纹不同 → 幽灵条目/取出失败）。
-  let warehouseCatalogVersion = config.server.version
+  let warehouseCatalogVersion = launchConfig.server.version
   bot.once('login', () => {
     const negotiated = bot.registry?.version?.minecraftVersion
     if (!negotiated || negotiated === warehouseCatalogVersion) return
@@ -486,31 +495,33 @@ function launchBot (state) {
     if (lastDisconnectReason) console.warn(`[client] connection closed: ${lastDisconnectReason}`)
   })
 
-  // 调试：协议解析炸（PartialReadError）时把 wire 原始 hex 打到终端实时日志
-  // 背景：FullPacketParser._transform 对 partialReadError 只 console.log + cb() 吞包，
-  // client 层 'error' 事件收不到（#149 钩子因此失效）。
-  // 改法：monkey-patch deserializer.parsePacketBuffer，catch 时打印 wire hex 再原样抛回。
-  // 坑：重连会重建 bot._client 与 deserializer，一次性 patch 会丢（d89bc56 在重连后哑火）；
-  // 故挂 spawn 每次安装，幂等标记 __viaDumpPatched 在实例上，新实例会被重新 patch。
-  const installViaDumpHook = () => {
-    const deserializer = bot._client?.deserializer
-    if (!deserializer || typeof deserializer.parsePacketBuffer !== 'function' || deserializer.__viaDumpPatched) return
-    const origParse = deserializer.parsePacketBuffer.bind(deserializer)
-    deserializer.__viaDumpPatched = true
-    deserializer.parsePacketBuffer = (buffer) => {
-      try {
-        return origParse(buffer)
-      } catch (e) {
-        if (e?.partialReadError && buffer?.length) {
-          console.log(`[via] 解析炸 wire hex（len=${buffer.length}）: ${buffer.toString('hex').replace(/(..)/g, '$1 ').trim()}`)
+  if (runtime.viaCompat) {
+    // 调试：协议解析炸（PartialReadError）时把 wire 原始 hex 打到终端实时日志
+    // 背景：FullPacketParser._transform 对 partialReadError 只 console.log + cb() 吞包，
+    // client 层 'error' 事件收不到（#149 钩子因此失效）。
+    // 改法：monkey-patch deserializer.parsePacketBuffer，catch 时打印 wire hex 再原样抛回。
+    // 坑：重连会重建 bot._client 与 deserializer，一次性 patch 会丢（d89bc56 在重连后哑火）；
+    // 故挂 spawn 每次安装，幂等标记 __viaDumpPatched 在实例上，新实例会被重新 patch。
+    const installViaDumpHook = () => {
+      const deserializer = bot._client?.deserializer
+      if (!deserializer || typeof deserializer.parsePacketBuffer !== 'function' || deserializer.__viaDumpPatched) return
+      const origParse = deserializer.parsePacketBuffer.bind(deserializer)
+      deserializer.__viaDumpPatched = true
+      deserializer.parsePacketBuffer = (buffer) => {
+        try {
+          return origParse(buffer)
+        } catch (e) {
+          if (e?.partialReadError && buffer?.length) {
+            console.log(`[via] 解析炸 wire hex（len=${buffer.length}）: ${buffer.toString('hex').replace(/(..)/g, '$1 ').trim()}`)
+          }
+          throw e
         }
-        throw e
       }
+      console.log('[via] dump 钩子已安装（deserializer 已 patch）')
     }
-    console.log('[via] dump 钩子已安装（deserializer 已 patch）')
+    installViaDumpHook()
+    bot.on('spawn', installViaDumpHook)
   }
-  installViaDumpHook()
-  bot.on('spawn', installViaDumpHook)
 
   bot.on('kicked', reason => {
     clearInterval(loginWatchdog)
