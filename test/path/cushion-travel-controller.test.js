@@ -303,3 +303,36 @@ test('a controller skips a lease lost after planning before its click', async ()
   assert.equal(firstUsed.id, 2)
   assert.equal(registry.leases.size, 0)
 })
+
+test('a leased closer final cushion is skipped in favor of a farther available cushion', async () => {
+  const registry = new CushionLeaseRegistry({ ttlMs: 5000 })
+  const f = createControllerFixture({ registry })
+  f.bot.entity.position = { x: 8, y: 64, z: 0 }
+  const closer = { id: 1, name: 'cushion', position: { x: 12, y: 64, z: 0 } }
+  const farther = { id: 2, name: 'cushion', position: { x: 10, y: 64, z: 0 } }
+  f.bot.entities = { [closer.id]: closer, [farther.id]: farther }
+  registry.tryAcquire({
+    ownerId: 'BotB',
+    dimension: 'overworld',
+    x: closer.position.x,
+    y: closer.position.y,
+    z: closer.position.z
+  })
+  let used
+  f.bot.useOn = entity => {
+    used = entity
+    f.bot.vehicle = entity
+    f.bot.entity.position = { ...entity.position }
+    f.bot.emit('mount')
+  }
+
+  const result = await f.controller.approach({
+    target: { x: 14, y: 64, z: 0 },
+    maxHops: 1
+  })
+
+  assert.equal(used.id, farther.id)
+  assert.equal(result.outcome, 'exhausted')
+  assert.equal(result.reason, 'HOP_LIMIT')
+  assert.equal(result.dismounted, true)
+})

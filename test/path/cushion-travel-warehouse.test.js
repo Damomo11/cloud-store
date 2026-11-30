@@ -15,14 +15,16 @@ function createFixture (cushionLeaseRegistry = null) {
     useOn: () => {}
   }
   const pathCalls = []
+  let pathStartPosition = null
   const warehouse = new Warehouse(bot, {}, {}, config, null, null, cushionLeaseRegistry)
   warehouse.setupMovements = () => {}
   warehouse.getStandPositionsAround = () => [{ x: 11, y: 64, z: 0 }]
   warehouse.gotoGoalWithRecovery = async goal => {
+    pathStartPosition = { ...bot.entity.position }
     pathCalls.push({ x: goal.x, y: goal.y, z: goal.z })
   }
   bot.pathfinder = {}
-  return { bot, config, pathCalls, warehouse }
+  return { bot, config, pathCalls, get pathStartPosition () { return pathStartPosition }, warehouse }
 }
 
 test('path mode keeps the original gotoNear stand and pathfinder flow', async () => {
@@ -47,7 +49,7 @@ test('cushion mode attempts one confirmed hop then uses pathfinder from the real
   f.warehouse.cushionTravel = {
     approach: async options => {
       calls.push(options)
-      f.bot.entity.position = { x: 4, y: 64, z: 0 }
+      f.bot.entity.position = { x: 4, y: 65, z: 0 }
       return { outcome: 'exhausted', dismounted: true }
     },
     abort: () => {}
@@ -61,6 +63,75 @@ test('cushion mode attempts one confirmed hop then uses pathfinder from the real
     arrivalRadius: 2
   }])
   assert.deepEqual(f.pathCalls, [{ x: 11, y: 64, z: 0 }])
+  assert.deepEqual(f.pathStartPosition, { x: 4, y: 65, z: 0 })
+})
+
+test('exhausted route within the arrival radius still runs residual pathfinder', async () => {
+  const f = createFixture()
+  f.warehouse.setCushionMovementEnabled(true)
+  f.warehouse.cushionTravel = {
+    approach: async () => {
+      f.bot.entity.position = { x: 10, y: 65, z: 0 }
+      return { outcome: 'exhausted', dismounted: true }
+    },
+    abort: () => {}
+  }
+
+  await f.warehouse.gotoNear(10, 64, 0)
+
+  assert.deepEqual(f.pathCalls, [{ x: 11, y: 64, z: 0 }])
+  assert.deepEqual(f.pathStartPosition, { x: 10, y: 65, z: 0 })
+})
+
+test('cancelled route within the arrival radius still runs residual pathfinder', async () => {
+  const f = createFixture()
+  f.warehouse.setCushionMovementEnabled(true)
+  f.warehouse.cushionTravel = {
+    approach: async () => {
+      f.bot.entity.position = { x: 10, y: 65, z: 0 }
+      return { outcome: 'cancelled', dismounted: true }
+    },
+    abort: () => {}
+  }
+
+  await f.warehouse.gotoNear(10, 64, 0)
+
+  assert.deepEqual(f.pathCalls, [{ x: 11, y: 64, z: 0 }])
+  assert.deepEqual(f.pathStartPosition, { x: 10, y: 65, z: 0 })
+})
+
+test('a null cushion result still runs residual pathfinder from the actual position', async () => {
+  const f = createFixture()
+  f.warehouse.setCushionMovementEnabled(true)
+  f.warehouse.cushionTravel = {
+    approach: async () => {
+      f.bot.entity.position = { x: 7, y: 65, z: 0 }
+      return null
+    },
+    abort: () => {}
+  }
+
+  await f.warehouse.gotoNear(10, 64, 0)
+
+  assert.deepEqual(f.pathCalls, [{ x: 11, y: 64, z: 0 }])
+  assert.deepEqual(f.pathStartPosition, { x: 7, y: 65, z: 0 })
+})
+
+test('an undefined cushion result still runs residual pathfinder from the actual position', async () => {
+  const f = createFixture()
+  f.warehouse.setCushionMovementEnabled(true)
+  f.warehouse.cushionTravel = {
+    approach: async () => {
+      f.bot.entity.position = { x: 6, y: 65, z: 0 }
+      return undefined
+    },
+    abort: () => {}
+  }
+
+  await f.warehouse.gotoNear(10, 64, 0)
+
+  assert.deepEqual(f.pathCalls, [{ x: 11, y: 64, z: 0 }])
+  assert.deepEqual(f.pathStartPosition, { x: 6, y: 65, z: 0 })
 })
 
 test('cushion arrival skips pathfinder only after the controller returns dismounted', async () => {
@@ -86,6 +157,24 @@ test('a remaining cushion vehicle blocks fallback pathfinder', async () => {
     approach: async () => {
       f.bot.vehicle = { id: 1, name: 'cushion' }
       return { outcome: 'exhausted', dismounted: false }
+    },
+    abort: () => {}
+  }
+
+  await assert.rejects(
+    f.warehouse.gotoNear(10, 64, 0),
+    error => error.code === 'CUSHION_DISMOUNT_FAILED'
+  )
+  assert.deepEqual(f.pathCalls, [])
+})
+
+test('an arrived route with a remaining cushion vehicle never starts inventory path movement', async () => {
+  const f = createFixture()
+  f.warehouse.setCushionMovementEnabled(true)
+  f.warehouse.cushionTravel = {
+    approach: async () => {
+      f.bot.vehicle = { id: 1, name: 'cushion' }
+      return { outcome: 'arrived', dismounted: false }
     },
     abort: () => {}
   }
