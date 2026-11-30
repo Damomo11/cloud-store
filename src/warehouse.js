@@ -272,6 +272,7 @@ class Warehouse {
     let emptyAttempts = 0
     let fullAttempts = 0
     let stopReason = ''
+    const deposited = []
     const craftVisited = options.craftBatch ? new Set() : null
     let craftRoutePosition = options.craftBatch
       ? (this.bot.entity?.position || this.homePosition || null)
@@ -344,6 +345,7 @@ class Warehouse {
             if (batch.moved > 0) {
               progress = true
               movedInChest += batch.moved
+              deposited.push(...(batch.deposited || []))
               this.debug(`deposited ${batch.moved} items in one parallel batch into ${this.describeChest(chest)}`)
             } else if (batch.attempted > 0) {
               for (const item of items) {
@@ -351,6 +353,7 @@ class Warehouse {
                 if (moved > 0) {
                   progress = true
                   movedInChest += moved
+                  deposited.push({ ...this.catalog.fromPrismarineItem(item), amount: moved })
                   this.debug(`deposited ${moved} ${item.name} into ${this.describeChest(chest)}`)
                 }
                 await sleep(this.config.timing.containerSettleMs)
@@ -381,6 +384,7 @@ class Warehouse {
             if (moved > 0) {
               progress = true
               movedInChest += moved
+              deposited.push({ ...this.catalog.fromPrismarineItem(item), amount: moved })
               this.debug(`deposited ${moved} ${item.name} into ${this.describeChest(chest)}`)
               this.trace('deposit', 'deposit_item', {
                 chest: this.describeChest(chest),
@@ -439,7 +443,7 @@ class Warehouse {
       }
     }
 
-    return { stopReason }
+    return { stopReason, deposited: this.mergeItems(deposited) }
   }
 
   async verifyCraftContainer (chest) {
@@ -737,7 +741,7 @@ class Warehouse {
       }
       clickables.push({ item, windowSlot, sourceCount: Math.max(0, Number(sourceWindowItem.count || item.count || 0)) })
     }
-    if (!clickables.length) return { moved: 0, attempted: 0 }
+    if (!clickables.length) return { moved: 0, attempted: 0, deposited: [] }
 
     const confirmTimeoutMs = Math.max(
       Number(this.config.timing?.containerSettleMs || 0),
@@ -767,11 +771,15 @@ class Warehouse {
       await sleep(50)
     }
     let moved = 0
+    const deposited = []
     for (const clickable of clickables) {
-      if (!container.slots?.[clickable.windowSlot]) moved += clickable.sourceCount
+      if (!container.slots?.[clickable.windowSlot]) {
+        moved += clickable.sourceCount
+        deposited.push({ ...this.catalog.fromPrismarineItem(clickable.item), amount: clickable.sourceCount })
+      }
       else this.debug(`deposit batch slot ${clickable.item.name}@${clickable.windowSlot} unconfirmed, left in inventory`)
     }
-    return { moved, attempted: clickables.length }
+    return { moved, attempted: clickables.length, deposited }
   }
 
   inventoryCountByItemKey (itemKey) {

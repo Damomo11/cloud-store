@@ -150,6 +150,15 @@ test('strict deposit confirms a fresh server container and player snapshot', asy
   } finally { f.close() }
 })
 
+test('strict deposit reports the exact items confirmed into storage', async () => {
+  const f = fixture({ modern: true })
+  try {
+    const expected = { ...f.catalog.fromPrismarineItem(f.bot.inventory.items()[0]), amount: 4 }
+    const result = await f.warehouse.depositAllPossible({ requireServerEvidence: true, craftBatch: true })
+    assert.deepEqual(result.deposited, [expected])
+  } finally { f.close() }
+})
+
 test('modern strict deposit confirms its shift without a fixed settle delay and still reopens the barrel', async () => {
   const f = fixture({ modern: true })
   const originalClick = f.bot.clickWindow
