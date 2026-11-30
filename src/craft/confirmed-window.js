@@ -15,6 +15,7 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
   const registry = bot.registry || catalog.mcData
   const Item = require('prismarine-item')(registry)
   const emptyClickCursor = registry.version['>=']('1.21.5') ? null : Item.toNotch(null)
+  const modernSlots = registry.supportFeature('itemsWithComponents')
   const copy = (value, count = value?.count) => {
     if (!value || !count) return null
     const result = new Item(value.type, count, value.metadata, value.nbt)
@@ -49,17 +50,38 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
     return value
   }
   const windowId = packet => packet.windowId ?? packet.containerId
-  const incrementalListeners = (window, snapshot, invalidate, ignoredWindowSlots = new Set()) => {
+  const emptySlot = () => modernSlots ? { itemCount: 0 } : { present: false }
+  const validRawSlot = raw => !!raw && typeof raw === 'object' && !Array.isArray(raw) &&
+    (modernSlots
+      ? Number.isSafeInteger(raw.itemCount) && raw.itemCount >= 0 && (raw.itemCount !== 0 || isEmptySlot(raw))
+      : typeof raw.present === 'boolean')
+  const emptyOffhandSlot = raw => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
+    if (isEmptySlot(raw)) return true
+    if (!modernSlots) return raw.present === false && Object.keys(raw).length === 1
+    return raw.itemCount === 0 &&
+      Object.keys(raw).every(key => ['itemCount', 'components', 'removeComponents'].includes(key)) &&
+      (raw.components === undefined || (Array.isArray(raw.components) && raw.components.length === 0)) &&
+      (raw.removeComponents === undefined || (Array.isArray(raw.removeComponents) && raw.removeComponents.length === 0))
+  }
+  // Vanilla container menus omit the offhand from their own slot array and
+  // notify it through window 0 separately. Retain its pre-click protocol value.
+  const captureOffhand = () => {
+    const slots = bot.inventory?.slots
+    if (!Array.isArray(slots) || slots.length <= 45) return { known: false, raw: null, mismatch: false }
+    return { known: true, raw: slots[45] ? Item.toNotch(slots[45]) : emptySlot(), mismatch: false }
+  }
+  const matchesOffhand = (offhand, raw) => offhand.known &&
+    (emptyOffhandSlot(raw) ? emptyOffhandSlot(offhand.raw) :
+      validRawSlot(raw) && isDeepStrictEqual(raw, offhand.raw))
+  const incrementalListeners = (window, snapshot, invalidate, ignoredWindowSlots = new Set(), offhand = null) => {
     // A repeated value does not supersede a complete server snapshot. Changed,
     // malformed or unrepresented values still require a fresh full response.
     const compare = (raw, select, context) => {
       const current = snapshot()
       if (!current) return
       try {
-        if (!raw || typeof raw !== 'object' || Array.isArray(raw) ||
-          (registry.supportFeature('itemsWithComponents')
-            ? !Number.isSafeInteger(raw.itemCount) || raw.itemCount < 0 || (raw.itemCount === 0 && !isEmptySlot(raw))
-            : typeof raw.present !== 'boolean')) throw new Error('invalid slot')
+        if (!validRawSlot(raw)) throw new Error('invalid slot')
         const expected = select(current)
         if (expected === undefined) {
           invalidate('unrepresented_delta', context)
@@ -79,10 +101,27 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
     // Direct inventory packets use vanilla Inventory indices, unlike menu slots.
     const inventorySlot = slot => !Number.isInteger(slot) || slot < 0 || slot > 40 ? -1
       : slot < 9 ? slot + 36 : slot < 36 ? slot : slot < 40 ? 44 - slot : 45
+    const compareOffhand = (raw, context) => {
+      if (!offhand) return false
+      if (!matchesOffhand(offhand, raw)) {
+        offhand.mismatch = true
+        const reason = !offhand.known
+          ? 'offhand_baseline_unavailable'
+          : validRawSlot(raw) ? 'offhand_mismatch' : 'invalid_offhand_delta'
+        invalidate(reason, context)
+      }
+      return true
+    }
     const compareSlot = (raw, slot, context) => compare(raw, current =>
       Number.isInteger(slot) && slot >= 0 && slot < current.rawSlots.length ? current.rawSlots[slot] : undefined, context)
     const onSlot = (packet, event) => {
       const id = windowId(packet)
+      const context = { event, windowId: id, slot: packet.slot }
+      if (offhand && ((id === 0 && packet.slot === 45) ||
+          ((id === -2 || id === 254) && inventorySlot(packet.slot) === 45))) {
+        compareOffhand(packet.item, context)
+        return
+      }
       if (id === -1 || id === 255) {
         if (packet.slot !== -1) invalidate('legacy_cursor_slot', { event, windowId: id, slot: packet.slot })
         else compare(packet.item, current => current.rawCarried, { event, windowId: id, slot: -1 })
@@ -102,9 +141,12 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
       ['container_set_slot', packet => onSlot(packet, 'container_set_slot')],
       ['set_cursor_item', packet => onCursor(packet, 'set_cursor_item')],
       ['container_set_cursor_item', packet => onCursor(packet, 'container_set_cursor_item')],
-      ['set_player_inventory', packet => compareSlot(packet.contents, playerSlot(inventorySlot(packet.slotId)), {
-        event: 'set_player_inventory', windowId: 0, slot: packet.slotId
-      })]
+      ['set_player_inventory', packet => {
+        const slot = inventorySlot(packet.slotId)
+        const context = { event: 'set_player_inventory', windowId: 0, slot: packet.slotId }
+        if (offhand && slot === 45) compareOffhand(packet.contents, context)
+        else compareSlot(packet.contents, playerSlot(slot), context)
+      }]
     ]
   }
 
@@ -159,6 +201,7 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
     let resyncRequestCount = 0
     let resyncRequestedMs = null
     let resyncError = null
+    const offhand = window === bot.inventory ? null : captureOffhand()
     const diagnostics = () => {
       let lastMismatch = null
       if (lastRejected) {
@@ -173,7 +216,8 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
       return { windowId: window.id, slot, mouseButton, mode, timeoutMs,
         elapsedMs: performance.now() - startedAt, firstResponseMs, confirmationMs,
         responseCount, incompleteResponseCount, rejectedResponseCount, lastMismatch,
-        invalidationCount, lastInvalidation, resyncRequestCount, resyncRequestedMs }
+        invalidationCount, lastInvalidation, resyncRequestCount, resyncRequestedMs,
+        offhandBaselineAvailable: !!offhand?.known, offhandMismatch: !!offhand?.mismatch }
     }
     let confirmed = null
     let decodeError = null
@@ -204,9 +248,13 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
     }
     const onContent = packet => {
       if (windowId(packet) !== window.id) {
+        const raw = packet.items ?? packet.slots
+        if (offhand && windowId(packet) === 0 && Array.isArray(raw) && raw.length > 45 &&
+            !matchesOffhand(offhand, raw[45])) offhand.mismatch = true
         if (windowId(packet) === 0 && confirmed && (options.allowPacking || bot.currentWindow !== window ||
             !registry.supportFeature('itemsWithComponents') ||
-            !repeatsPlayerState(packet, confirmed.rawSlots, confirmed.rawCarried, window))) {
+            !repeatsPlayerState(packet, confirmed.rawSlots, confirmed.rawCarried, window,
+              offhand?.known ? offhand.raw : null))) {
           invalidate('player_refresh_mismatch', { windowId: 0, stateId: packet.stateId })
         }
         return
@@ -228,7 +276,7 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
         const matches = mode === 1
           ? accept(slots, carried)
           : equal(cursor, carried) && expected.every((value, index) => index === 0 || equal(value, slots[index]))
-        if (matches) {
+        if (matches && (!offhand || !offhand.mismatch)) {
           confirmed = { slots, carried, stateId: packet.stateId,
             rawSlots: deserialize(serialize(raw)), rawCarried: deserialize(serialize(packet.carriedItem)) }
           confirmationMs ??= performance.now() - startedAt
@@ -247,7 +295,7 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
       // slot 0. The result slot remains strict for every other click and is
       // validated separately after the whole wave is staged.
       ...incrementalListeners(window, () => confirmed, invalidate,
-        mode === 0 && slot !== 0 && window.type === 'minecraft:crafting' ? new Set([0]) : new Set())
+        mode === 0 && slot !== 0 && window.type === 'minecraft:crafting' ? new Set([0]) : new Set(), offhand)
     ]
     for (const [name, listener] of listeners) bot._client.on(name, listener)
     const expires = Date.now() + timeoutMs
@@ -308,6 +356,7 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
     let confirmed = false
     let snapshot = null
     let timer
+    const offhand = window === bot.inventory ? null : captureOffhand()
     const invalidate = () => { confirmed = false; snapshot = null }
     const finish = accepted => {
       if (finished) return
@@ -323,13 +372,14 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
       responseCount++
       const slots = packet.items ?? packet.slots
       if (!Array.isArray(slots) || slots.length !== bot.inventory.slots.length || !Object.hasOwn(packet, 'carriedItem')) return
+      if (offhand && slots.length > 45 && !matchesOffhand(offhand, slots[45])) offhand.mismatch = true
       try {
         const decoded = slots.map(decode)
         const carried = decode(packet.carriedItem)
         decoded.forEach((value, slot) => bot.inventory.updateSlot(slot, copy(value)))
         window.selectedItem = copy(carried)
         bot.inventory.selectedItem = copy(carried)
-        confirmed = !carried && !decoded.slice(0, 5).some(Boolean)
+        confirmed = (!offhand || !offhand.mismatch) && !carried && !decoded.slice(0, 5).some(Boolean)
         if (confirmed) snapshot = { rawSlots: deserialize(serialize(slots)), rawCarried: deserialize(serialize(packet.carriedItem)) }
         // Keep observing the rest of this response burst before resolving.
         if (confirmed) queueMicrotask(() => { if (confirmed) finish(true) })
@@ -337,7 +387,7 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
     }
     const listeners = [
       ['window_items', content], ['container_set_content', content],
-      ...incrementalListeners(bot.inventory, () => snapshot, invalidate)
+      ...incrementalListeners(bot.inventory, () => snapshot, invalidate, new Set(), offhand)
     ]
     for (const [name, listener] of listeners) bot._client.on(name, listener)
     timer = setTimeout(() => finish(false), Math.max(1, Number(config?.craft?.confirmTimeoutMs) || 5000))
