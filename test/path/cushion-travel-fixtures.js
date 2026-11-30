@@ -27,6 +27,7 @@ function createControllerFixture (options = {}) {
   const registry = providedRegistry || new CushionLeaseRegistry({
     ttlMs: config.travel.cushion.leaseTtlMs
   })
+  let enabledValue = Boolean(enabled)
   const bot = new EventEmitter()
   bot.username = botId
   bot.game = { dimension: 'overworld' }
@@ -72,7 +73,7 @@ function createControllerFixture (options = {}) {
     botId: String(bot.username).toLowerCase(),
     config,
     leaseRegistry: registry,
-    isEnabled: () => enabled,
+    isEnabled: () => enabledValue,
     isDebugEnabled: () => debugEnabledValue,
     logger: line => logs.push(line),
     debugLogger: debugLogger || (line => debugLogs.push(line)),
@@ -90,6 +91,7 @@ function createControllerFixture (options = {}) {
     logs,
     pathfinderCalls,
     registry,
+    setEnabled: enabledState => { enabledValue = Boolean(enabledState) },
     setDebugEnabled: enabledState => { debugEnabledValue = Boolean(enabledState) }
   }
 }

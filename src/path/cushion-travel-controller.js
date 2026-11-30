@@ -506,6 +506,10 @@ class CushionTravelController {
       const pacerStartedAt = this.now()
       this.debug(state, 'pacer_start', { hop: hopNumber, key: candidate.key })
       await this.pacer.run(() => {
+        if (this.checkpoint()) {
+          this.debug(state, 'hop_cancelled', { stage: 'before_click', candidate: candidateSummary })
+          throw cushionError('CANCELLED', 'cushion travel cancelled before click')
+        }
         try {
           this.validateCandidate(candidate)
         } catch (error) {
