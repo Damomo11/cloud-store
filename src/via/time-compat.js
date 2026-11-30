@@ -49,11 +49,11 @@ function injectTimeCompat (bot) {
 
 function installTimeCompat () {
   if (installed) return
-  installed = true
 
   const timePath = require.resolve('mineflayer/lib/plugins/time.js')
   require(timePath) // 先让真实模块进缓存
   require.cache[timePath].exports = injectTimeCompat
+  installed = true
 }
 
 module.exports = { installTimeCompat }

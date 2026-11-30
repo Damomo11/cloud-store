@@ -126,7 +126,6 @@ let installed = false
 
 function installChunk26 () {
   if (installed) return
-  installed = true
   const chunkPath = require.resolve('prismarine-chunk')
   if (!require.cache[chunkPath]) require(chunkPath) // 确保 cache 存在
   const chunkMod = require.cache[chunkPath]
@@ -144,6 +143,7 @@ function installChunk26 () {
   }
   Object.assign(loader26, origLoader) // 保留 BlobEntry/BlobType 等附加导出
   chunkMod.exports = loader26
+  installed = true
 }
 
 module.exports = { installChunk26 }

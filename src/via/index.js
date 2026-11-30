@@ -22,16 +22,16 @@ let activated = false
 
 function activate () {
   if (activated) return
-  activated = true
 
   const dataIndex = requireMcDataIndex()
-  if (dataIndex.pc['26.3']) return // 已注入过（例如热重载）
-
   const base261 = dataIndex.pc['26.1']
   if (!base261) throw new Error('[via] minecraft-data 里没有 26.1 基础数据，无法构建 26.3 伪版本')
 
-  const built = require('./build').build263(base261)
-  dataIndex.pc['26.3'] = built
+  // 只有完整初始化成功后才设置完成标记。中途任一步失败时保留可重试状态；
+  // 即使伪版本已先注入，下一次调用仍会补齐其余补丁。
+  if (!dataIndex.pc['26.3']) {
+    dataIndex.pc['26.3'] = require('./build').build263(base261)
+  }
 
   // prismarine-chunk 注册 26.x 区块实现（26.1 起 section 多一个 fluidCount SHORT）
   require('./chunk-26').installChunk26()
@@ -53,6 +53,8 @@ function activate () {
     // mineflayer 还没装/路径变化：抛错早失败，避免带着没放行的边界上线
     throw new Error('[via] 无法 patch mineflayer 版本表：' + e.message)
   }
+
+  activated = true
 }
 
 module.exports = { activate }
