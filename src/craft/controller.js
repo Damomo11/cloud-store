@@ -982,7 +982,17 @@ class CraftController {
       check()
       const deposited = depositResult?.deposited || []
       const held = this.inventory()
-      if (!same(deposited, difference(before, held))) throw new Error('合成回库确认明细与背包减少不一致。')
+      const removed = difference(before, held)
+      if (!same(deposited, removed)) {
+        this.debug('controller.return_conservation_failure', {
+          operationId: operation.id,
+          backpackRemoved: this.summarizeItems(removed),
+          depositConfirmed: this.summarizeItems(deposited),
+          missingConfirmation: this.summarizeItems(difference(removed, deposited)),
+          unexpectedConfirmation: this.summarizeItems(difference(deposited, removed))
+        })
+        throw new Error('合成回库确认明细与背包减少不一致。')
+      }
       operation = this.ledger.checkpoint(operation.id, 'storing', { ...operation.data, held, physicalTotals: baseline })
       if (held.length) throw new Error('仓库空间不足，合成物品保留在机器人背包并等待恢复。')
       this.assertCleanInventory()

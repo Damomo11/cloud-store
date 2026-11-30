@@ -327,6 +327,28 @@ test('controller store ignores unrelated storage changes after the exact craft r
   } finally { f.close() }
 })
 
+test('controller reports the exact return item difference when server confirmation is short', async () => {
+  const f = fixture({ modern: true })
+  const events = []
+  try {
+    const deposit = f.warehouse.depositAllPossible.bind(f.warehouse)
+    f.warehouse.depositAllPossible = async options => {
+      const result = await deposit(options)
+      return { ...result, deposited: result.deposited.map(item => ({ ...item, amount: item.amount - 1 })) }
+    }
+    const { controller, operation } = storingOperation(f, (event, details) => events.push({ event, ...details }))
+
+    await assert.rejects(controller.store(operation), /确认明细与背包减少不一致/)
+    const failure = events.find(entry => entry.event === 'controller.return_conservation_failure')
+    assert.equal(failure.operationId, operation.id)
+    assert.deepEqual(failure.backpackRemoved.map(item => [item.itemId, item.amount]), [['minecraft:stick', 4]])
+    assert.deepEqual(failure.depositConfirmed.map(item => [item.itemId, item.amount]), [['minecraft:stick', 3]])
+    assert.deepEqual(failure.missingConfirmation.map(item => [item.itemId, item.amount]), [['minecraft:stick', 1]])
+    assert.deepEqual(failure.unexpectedConfirmation, [])
+    assert.match(failure.missingConfirmation[0].fingerprint, /^[0-9a-f]{6}$/)
+  } finally { f.close() }
+})
+
 test('controller logs incomplete server click evidence for the pending return barrel', async () => {
   const f = fixture({ modern: true, transferMode: 'missing' })
   const events = []
