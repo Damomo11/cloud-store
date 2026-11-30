@@ -4,8 +4,7 @@ const test = require('node:test')
 const assert = require('node:assert/strict')
 const { createControllerFixture } = require('./cushion-travel-fixtures')
 const {
-  CushionLeaseRegistry,
-  cushionLeaseKey
+  CushionLeaseRegistry
 } = require('../../src/path/cushion-lease-registry')
 
 test('a confirmed cushion hop cancels old path control, clicks once, and Shift-dismounts', async () => {
@@ -27,6 +26,68 @@ test('a confirmed cushion hop cancels old path control, clicks once, and Shift-d
   assert.deepEqual(f.pathfinderCalls, [['cancelNow', 'cushion-travel']])
   assert.ok(f.controls.some(([state, enabled]) => state === 'sneak' && enabled === true))
   assert.ok(f.controls.some(([state, enabled]) => state === 'sneak' && enabled === false))
+})
+
+test('a completed route emits one structured summary with the confirmed landing', async () => {
+  const f = createControllerFixture()
+
+  const result = await f.controller.approach({
+    target: { x: 14, y: 64, z: 0 },
+    maxHops: 128
+  })
+
+  const summaries = f.logs.filter(line => typeof line === 'string' && line.startsWith('[cushion-travel] '))
+  assert.equal(summaries.length, 1)
+  const record = JSON.parse(summaries[0].slice('[cushion-travel] '.length))
+  assert.equal(record.botId, 'bota')
+  assert.equal(record.dimension, 'overworld')
+  assert.deepEqual(record.target, { x: 14, y: 64, z: 0 })
+  assert.deepEqual(record.start, { x: 0, y: 64, z: 0 })
+  assert.deepEqual(record.end, { x: 12, y: 64, z: 0 })
+  assert.equal(record.hops, result.hops)
+  assert.equal(record.clicks, result.clicks)
+  assert.equal(record.outcome, 'arrived')
+  assert.equal(record.fallbackPath, false)
+  assert.equal(record.reason, '')
+  assert.equal(typeof record.timestamp, 'string')
+  assert.equal(typeof record.elapsedMs, 'number')
+})
+
+test('a dismount failure logs before propagating and never enables fallback', async () => {
+  const f = createControllerFixture({ dismountTimeoutMs: 5 })
+  f.bot.useOn = entity => {
+    f.bot.vehicle = entity
+    f.bot.entity.position = { ...entity.position }
+    f.bot.emit('mount')
+  }
+  f.bot.setControlState = () => {}
+
+  await assert.rejects(
+    f.controller.approach({ target: { x: 14, y: 64, z: 0 } }),
+    error => error.code === 'CUSHION_DISMOUNT_FAILED'
+  )
+
+  const summaries = f.logs.filter(line => typeof line === 'string' && line.startsWith('[cushion-travel] '))
+  assert.equal(summaries.length, 1)
+  const record = JSON.parse(summaries[0].slice('[cushion-travel] '.length))
+  assert.equal(record.outcome, 'exhausted')
+  assert.equal(record.reason, 'CUSHION_DISMOUNT_FAILED')
+  assert.equal(record.fallbackPath, false)
+})
+
+test('a logger failure cannot suppress a route result or cleanup', async () => {
+  const f = createControllerFixture()
+  f.controller.logger = () => { throw new Error('log sink failed') }
+
+  const result = await f.controller.approach({
+    target: { x: 14, y: 64, z: 0 },
+    maxHops: 1
+  })
+
+  assert.equal(result.outcome, 'exhausted')
+  assert.equal(result.dismounted, true)
+  assert.equal(f.bot.vehicle, null)
+  assert.equal(f.registry.leases.size, 0)
 })
 
 test('a missing mount response times out through the late window and releases the lease', async () => {
@@ -111,6 +172,11 @@ test('a disabled controller returns without acquiring pathfinder control', async
   assert.equal(result.clicks, 0)
   assert.equal(f.clicks(), 0)
   assert.deepEqual(f.pathfinderCalls, [])
+  const summaries = f.logs.filter(line => typeof line === 'string' && line.startsWith('[cushion-travel] '))
+  assert.equal(summaries.length, 1)
+  const record = JSON.parse(summaries[0].slice('[cushion-travel] '.length))
+  assert.equal(record.outcome, 'disabled')
+  assert.equal(record.fallbackPath, true)
 })
 
 test('no local candidate produces no click and no lease', async () => {
@@ -411,19 +477,25 @@ test('duplicate mount events cannot acquire a second lease', async () => {
     renewals++
     return renew(lease)
   }
+  let releaseMountEvents
+  let clickStartedResolve
+  const clickStarted = new Promise(resolve => { clickStartedResolve = resolve })
+  const mountEvents = new Promise(resolve => { releaseMountEvents = resolve })
   f.bot.useOn = entity => {
     clicks++
+    clickStartedResolve()
     f.bot.vehicle = entity
-    setTimeout(() => {
+    mountEvents.then(() => {
       f.bot.emit('mount')
-      setTimeout(() => f.bot.emit('mount'), 1)
-      setTimeout(() => {
-        f.bot.entity.position = { ...entity.position }
-      }, 5)
-    }, 0)
+      f.bot.emit('mount')
+      f.bot.entity.position = { ...entity.position }
+    })
   }
 
-  const result = await f.controller.approach({ target: { x: 14, y: 64, z: 0 }, maxHops: 1 })
+  const route = f.controller.approach({ target: { x: 14, y: 64, z: 0 }, maxHops: 1 })
+  await clickStarted
+  releaseMountEvents()
+  const result = await route
 
   assert.equal(result.hops, 1)
   assert.equal(clicks, 1)

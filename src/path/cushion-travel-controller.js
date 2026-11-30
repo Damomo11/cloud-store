@@ -82,8 +82,10 @@ class CushionTravelController {
     if (!finitePosition(target)) throw new TypeError('cushion travel target must contain finite coordinates')
     const cleanTarget = copyPosition(target)
     const start = copyPosition(this.bot.entity?.position)
+    const dimension = this.dimension()
+    const startedAt = this.now()
     if (!this.isEnabled()) {
-      return this.makeResult({
+      const result = this.makeResult({
         outcome: 'disabled',
         reason: 'CUSHION_MODE_DISABLED',
         start,
@@ -91,6 +93,21 @@ class CushionTravelController {
         hops: 0,
         clicks: 0
       })
+      this.logRoute({
+        timestamp: new Date().toISOString(),
+        botId: this.botId,
+        dimension,
+        target: cleanTarget,
+        start,
+        end: result.end,
+        hops: result.hops,
+        clicks: result.clicks,
+        elapsedMs: this.now() - startedAt,
+        outcome: result.outcome,
+        fallbackPath: !this.bot.vehicle && result.outcome !== 'arrived',
+        reason: result.reason
+      })
+      return result
     }
     if (this.active) throw new Error('cushion travel is already active for this bot')
 
@@ -152,15 +169,18 @@ class CushionTravelController {
         reason,
         message: error?.message || String(error)
       })
-    } finally {
-      try {
-        await this.cleanup(state)
-      } catch (error) {
-        throw error
-      }
     }
 
-    return this.makeResult({
+    let cleanupError = null
+    try {
+      await this.cleanup(state)
+    } catch (error) {
+      cleanupError = error
+      outcome = 'exhausted'
+      reason = error?.code || 'CUSHION_CLEANUP_ERROR'
+    }
+
+    const result = this.makeResult({
       outcome,
       reason,
       start,
@@ -168,6 +188,22 @@ class CushionTravelController {
       hops: state.hops,
       clicks: state.clicks
     })
+    this.logRoute({
+      timestamp: new Date().toISOString(),
+      botId: this.botId,
+      dimension,
+      target: cleanTarget,
+      start,
+      end: result.end,
+      hops: result.hops,
+      clicks: result.clicks,
+      elapsedMs: this.now() - startedAt,
+      outcome: result.outcome,
+      fallbackPath: !cleanupError && !this.bot.vehicle && result.outcome !== 'arrived',
+      reason: result.reason
+    })
+    if (cleanupError) throw cleanupError
+    return result
   }
 
   makeResult ({ outcome, reason, start, end, hops, clicks }) {
@@ -464,6 +500,10 @@ class CushionTravelController {
 
   safeLog (record) {
     try { this.logger(record) } catch {}
+  }
+
+  logRoute (record) {
+    try { this.logger(`[cushion-travel] ${JSON.stringify(record)}`) } catch {}
   }
 }
 
