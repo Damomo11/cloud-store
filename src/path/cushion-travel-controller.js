@@ -121,17 +121,23 @@ class CushionTravelController {
           reason = ''
           break
         }
-        const candidate = this.planCandidate(cleanTarget, state)
-        if (!candidate) {
-          reason = 'NO_CANDIDATE'
+        let transition
+        while (true) {
+          const candidate = this.planCandidate(cleanTarget, state)
+          if (!candidate) {
+            reason = 'NO_CANDIDATE'
+            break
+          }
+          state.visited.add(candidate.key)
+          transition = await this.performHop(candidate, state)
+          if (transition.retry) continue
+          if (!transition.ok) {
+            reason = transition.reason
+            break
+          }
           break
         }
-        state.visited.add(candidate.key)
-        const transition = await this.performHop(candidate, state)
-        if (!transition.ok) {
-          reason = transition.reason
-          break
-        }
+        if (!transition?.ok) break
         if (distanceBetween(this.bot.entity.position, cleanTarget) <= radius) {
           outcome = 'arrived'
           reason = ''
@@ -235,6 +241,26 @@ class CushionTravelController {
         return { ok: false, reason: 'CUSHION_ENTITY_CHANGED' }
       }
       if (this.checkpoint()) return { ok: false, reason: 'CANCELLED' }
+
+      const lease = this.leaseRegistry.tryAcquire({
+        ownerId: this.botId,
+        dimension: this.dimension(),
+        x: candidate.position.x,
+        y: candidate.position.y,
+        z: candidate.position.z
+      })
+      if (!lease) {
+        this.leaseRegistry.release(candidate.lease)
+        state.leases.delete(candidate.key)
+        state.visited.add(candidate.key)
+        return { ok: false, retry: true, reason: 'CUSHION_LEASE_LOST' }
+      }
+      if (lease !== candidate.lease) {
+        this.leaseRegistry.release(candidate.lease)
+        state.leases.delete(candidate.key)
+        state.leases.set(candidate.key, lease)
+        candidate.lease = lease
+      }
 
       await this.pacer.run(() => {
         wait = this.createMountWait(Number(candidate.entity.id), this.mountTimeoutMs, state)
