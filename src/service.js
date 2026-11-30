@@ -1375,6 +1375,23 @@ class CloudStoreService {
       this.msg(username, `${botName} 背包空空的，没有需要清理的物品。`)
       return
     }
+    // 清背包前先打开离 bot 最近的已登记容器一次：开箱会迫使服务器下发完整
+    // 容器+背包槽位状态，把幽灵物品（背包与服务器不同步的幻影）顶掉，
+    // 避免把幻影物品记进 momo 兜底账。
+    try {
+      const pos = this.bot.entity.position
+      const nearest = this.db.listChests()
+        .map(chest => ({ chest, dist: Math.hypot(chest.x + 0.5 - pos.x, (chest.y || pos.y) - pos.y, chest.z + 0.5 - pos.z) }))
+        .sort((a, b) => a.dist - b.dist)[0]
+      if (nearest) {
+        const container = await this.warehouse.openContainerAt(nearest.chest)
+        this.warehouse.closeContainerQuietly(container)
+        await sleep(500)
+        this.msg(username, `${botName} 已在最近容器同步背包（${Math.round(nearest.dist)} 格），幽灵物品已排掉。`)
+      }
+    } catch (error) {
+      this.msg(username, `${botName} 开最近容器同步失败（${error.message}），继续清背包；如有幻影物品以服务器实际为准。`)
+    }
     const result = await this.warehouse.depositInventoryForOwner(this.config.momoOwner, 'momo')
     if (result.deposited.length) {
       console.warn(`[clear-backpack:${this.botId}] ${botName} cleared: ${this.formatItemList(result.deposited)}`)
