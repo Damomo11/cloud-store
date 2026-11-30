@@ -6,7 +6,7 @@ const Warehouse = require('../../src/warehouse')
 const { DEFAULT_CONFIG } = require('../../src/config')
 const { CushionLeaseRegistry } = require('../../src/path/cushion-lease-registry')
 
-function createFixture (cushionLeaseRegistry = null) {
+function createFixture (cushionLeaseRegistry = null, debugLines = null) {
   const config = structuredClone(DEFAULT_CONFIG)
   const bot = {
     username: 'BotA',
@@ -16,7 +16,17 @@ function createFixture (cushionLeaseRegistry = null) {
   }
   const pathCalls = []
   let pathStartPosition = null
-  const warehouse = new Warehouse(bot, {}, {}, config, null, null, cushionLeaseRegistry)
+  const warehouse = new Warehouse(
+    bot,
+    {},
+    {},
+    config,
+    null,
+    null,
+    cushionLeaseRegistry,
+    null,
+    debugLines ? line => debugLines.push(line) : null
+  )
   warehouse.setupMovements = () => {}
   warehouse.getStandPositionsAround = () => [{ x: 11, y: 64, z: 0 }]
   warehouse.gotoGoalWithRecovery = async goal => {
@@ -42,9 +52,78 @@ test('path mode keeps the original gotoNear stand and pathfinder flow', async ()
   assert.deepEqual(f.pathCalls, [{ x: 11, y: 64, z: 0 }])
 })
 
+test('path mode stays silent by default even when the cushion logger exists', async () => {
+  const debugLines = []
+  const f = createFixture(null, debugLines)
+
+  await f.warehouse.gotoNear(10, 64, 0)
+
+  assert.equal(f.warehouse.cushionTravel, null)
+  assert.deepEqual(f.pathCalls, [{ x: 11, y: 64, z: 0 }])
+  assert.deepEqual(debugLines, [])
+})
+
+test('cushion debug logs explain path selection without creating a cushion controller', async () => {
+  const debugLines = []
+  const f = createFixture(null, debugLines)
+
+  f.warehouse.setCushionTravelDebugEnabled(true)
+  await f.warehouse.gotoNear(10, 64, 0)
+
+  assert.equal(f.warehouse.cushionTravel, null)
+  assert.deepEqual(f.pathCalls, [{ x: 11, y: 64, z: 0 }])
+  const records = debugLines.map(line => {
+    assert.match(line, /^\[cushion-travel-debug\] /)
+    return JSON.parse(line.slice('[cushion-travel-debug] '.length))
+  })
+  const selected = records.find(record => record.event === 'path_mode_selected')
+  assert.ok(selected)
+  assert.equal(selected.mode, 'path')
+  assert.deepEqual(selected.target, { x: 10, y: 64, z: 0 })
+  assert.equal(selected.cushionMovementEnabled, false)
+  assert.ok(records.some(record => record.event === 'path_start'))
+  assert.ok(records.some(record => record.event === 'path_candidate_attempt'))
+  assert.ok(records.some(record => record.event === 'path_finished' && record.outcome === 'success'))
+})
+
+test('a failing cushion debug writer cannot suppress default pathfinder movement', async () => {
+  const f = createFixture(null, [])
+  f.warehouse.cushionTravelDebugWriter = () => { throw new Error('debug sink unavailable') }
+  f.warehouse.setCushionTravelDebugEnabled(true)
+
+  await f.warehouse.gotoNear(10, 64, 0)
+
+  assert.equal(f.warehouse.cushionTravel, null)
+  assert.deepEqual(f.pathCalls, [{ x: 11, y: 64, z: 0 }])
+})
+
+test('path failures emit detailed diagnostic boundaries before propagating', async () => {
+  const debugLines = []
+  const f = createFixture(null, debugLines)
+  f.warehouse.cushionTravelDebugWriter = line => debugLines.push(line)
+  f.warehouse.gotoGoalWithRecovery = async () => {
+    const error = new Error('path unavailable')
+    error.code = 'PATH_UNAVAILABLE'
+    throw error
+  }
+  f.warehouse.setCushionTravelDebugEnabled(true)
+
+  await assert.rejects(
+    f.warehouse.gotoNear(10, 64, 0),
+    error => error.code === 'PATH_UNAVAILABLE'
+  )
+
+  const records = debugLines.map(line => JSON.parse(line.slice('[cushion-travel-debug] '.length)))
+  assert.ok(records.some(record => record.event === 'path_candidate_failed'))
+  assert.ok(records.some(record => record.event === 'path_fallback'))
+  assert.ok(records.some(record => record.event === 'path_error' && record.error.code === 'PATH_UNAVAILABLE'))
+})
+
 test('cushion mode attempts one confirmed hop then uses pathfinder from the real landing point', async () => {
-  const f = createFixture()
+  const debugLines = []
+  const f = createFixture(null, debugLines)
   f.warehouse.setCushionMovementEnabled(true)
+  f.warehouse.setCushionTravelDebugEnabled(true)
   const calls = []
   f.warehouse.cushionTravel = {
     approach: async options => {
@@ -57,13 +136,21 @@ test('cushion mode attempts one confirmed hop then uses pathfinder from the real
 
   await f.warehouse.gotoNear(10, 64, 0)
 
-  assert.deepEqual(calls, [{
+  assert.equal(calls.length, 1)
+  const { routeId, ...calledOptions } = calls[0]
+  assert.ok(routeId.startsWith(`${f.warehouse.botId}:warehouse:`))
+  assert.deepEqual(calledOptions, {
     target: { x: 10, y: 64, z: 0 },
     maxHops: f.config.travel.cushion.maxHops,
     arrivalRadius: 2
-  }])
+  })
   assert.deepEqual(f.pathCalls, [{ x: 11, y: 64, z: 0 }])
   assert.deepEqual(f.pathStartPosition, { x: 4, y: 65, z: 0 })
+  const records = debugLines.map(line => JSON.parse(line.slice('[cushion-travel-debug] '.length)))
+  assert.ok(records.every(record => record.routeId === routeId))
+  assert.ok(records.some(record => record.event === 'cushion_mode_request' && record.mode === 'cushion'))
+  assert.ok(records.some(record => record.event === 'cushion_route_result' && record.result.outcome === 'exhausted'))
+  assert.ok(records.some(record => record.event === 'path_mode_selected' && record.reason === 'CUSHION_ROUTE_INCOMPLETE'))
 })
 
 test('exhausted route within the arrival radius still runs residual pathfinder', async () => {

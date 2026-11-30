@@ -14,7 +14,7 @@ const { planCraftChestRoute } = require('./craft/withdraw-route')
 const { ServuxClient } = require('./servux')
 
 class Warehouse {
-  constructor (bot, db, catalog, config, warehouseMutex = null, warehouseState = null, cushionLeaseRegistry = null, cushionLogWriter = null) {
+  constructor (bot, db, catalog, config, warehouseMutex = null, warehouseState = null, cushionLeaseRegistry = null, cushionLogWriter = null, cushionTravelDebugWriter = null) {
     this.bot = bot
     this.db = db
     this.catalog = catalog
@@ -25,8 +25,13 @@ class Warehouse {
       ttlMs: config.travel?.cushion?.leaseTtlMs
     })
     this.cushionMovementEnabled = false
+    this.cushionTravelDebugEnabled = false
     this.cushionTravel = null
     this.cushionLogWriter = typeof cushionLogWriter === 'function' ? cushionLogWriter : line => console.log(line)
+    this.cushionTravelDebugWriter = typeof cushionTravelDebugWriter === 'function'
+      ? cushionTravelDebugWriter
+      : line => console.log(line)
+    this.cushionTravelDebugSequence = 0
     // 桶级租约：存桶段允许多只 bot 并行（各存各的桶）。租约登记在共享
     // warehouseState 上，选桶（锁内）时跳过他 bot 正在存的桶，杜绝撞桶。
     if (!this.warehouseState.barrelLeases) this.warehouseState.barrelLeases = new Map()
@@ -3838,10 +3843,52 @@ class Warehouse {
         config: this.config,
         leaseRegistry: this.cushionLeaseRegistry,
         isEnabled: () => this.cushionMovementEnabled,
-        logger: line => this.cushionLogWriter(line)
+        isDebugEnabled: () => this.cushionTravelDebugEnabled,
+        logger: line => this.cushionLogWriter(line),
+        debugLogger: line => this.cushionTravelDebugWriter(line)
       })
     }
     return this.cushionTravel
+  }
+
+  cushionTravelDebugActive () {
+    return Boolean(this.cushionTravelDebugEnabled)
+  }
+
+  writeCushionTravelDebug (event, context = {}, fields = {}) {
+    if (!this.cushionTravelDebugActive()) return
+    try {
+      const position = this.bot.entity?.position
+      const vehicle = this.bot.vehicle
+      let elapsedMs = null
+      if (Number.isFinite(Number(context.startedAt))) elapsedMs = Math.max(0, Date.now() - Number(context.startedAt))
+      const record = {
+        timestamp: new Date().toISOString(),
+        botId: this.botId,
+        routeId: context.routeId || null,
+        event,
+        elapsedMs,
+        dimension: String(this.bot.game?.dimension ?? this.bot.game?.dimensionName ?? 'unknown'),
+        position: position ? { x: Number(position.x), y: Number(position.y), z: Number(position.z) } : null,
+        vehicle: vehicle
+          ? {
+              id: Number.isFinite(Number(vehicle.id)) ? Number(vehicle.id) : null,
+              name: String(vehicle.name || ''),
+              position: vehicle.position
+                ? { x: Number(vehicle.position.x), y: Number(vehicle.position.y), z: Number(vehicle.position.z) }
+                : null
+            }
+          : null,
+        cushionMovementEnabled: Boolean(this.cushionMovementEnabled),
+        ...fields
+      }
+      this.cushionTravelDebugWriter(`[cushion-travel-debug] ${JSON.stringify(record)}`)
+    } catch {}
+  }
+
+  setCushionTravelDebugEnabled (enabled) {
+    this.cushionTravelDebugEnabled = Boolean(enabled)
+    return this.cushionTravelDebugEnabled
   }
 
   setCushionMovementEnabled (enabled) {
@@ -4115,39 +4162,162 @@ class Warehouse {
 
   async gotoNear (x, y, z) {
     if (!this.bot.pathfinder) return
+    let debugContext = { routeId: null, startedAt: null }
+    if (this.cushionTravelDebugActive()) {
+      const startedAt = Date.now()
+      this.cushionTravelDebugSequence++
+      debugContext = {
+        routeId: `${this.botId}:warehouse:${startedAt.toString(36)}:${this.cushionTravelDebugSequence}`,
+        startedAt
+      }
+    }
+    const target = { x, y, z }
+    this.writeCushionTravelDebug('goto_request', debugContext, {
+      mode: this.cushionMovementEnabled ? 'cushion' : 'path',
+      target,
+      pathfinderAvailable: true
+    })
     if (this.cushionMovementEnabled) {
-      const result = await this.ensureCushionTravel().approach({
-        target: { x, y, z },
+      const options = {
+        target,
         maxHops: this.config.travel?.cushion?.maxHops ?? 128,
-        arrivalRadius: 2
+        arrivalRadius: 2,
+        ...(debugContext.routeId ? { routeId: debugContext.routeId } : {})
+      }
+      this.writeCushionTravelDebug('cushion_mode_request', debugContext, {
+        mode: 'cushion',
+        target,
+        options
+      })
+      let result
+      try {
+        result = await this.ensureCushionTravel().approach(options)
+      } catch (error) {
+        this.writeCushionTravelDebug('cushion_route_error', debugContext, {
+          mode: 'cushion',
+          error: {
+            code: error?.code || null,
+            message: error?.message || String(error),
+            stack: typeof error?.stack === 'string' ? error.stack : null
+          }
+        })
+        throw error
+      }
+      this.writeCushionTravelDebug('cushion_route_result', debugContext, {
+        mode: 'cushion',
+        result,
+        dismounted: !this.bot.vehicle
       })
       if (this.bot.vehicle) {
         const error = new Error('cushion vehicle remained attached; residual path is blocked')
         error.code = 'CUSHION_DISMOUNT_FAILED'
+        this.writeCushionTravelDebug('cushion_fallback_blocked', debugContext, {
+          mode: 'cushion',
+          reason: error.code,
+          message: error.message
+        })
         throw error
       }
-      if (result?.outcome === 'arrived') return result
+      if (result?.outcome === 'arrived') {
+        this.writeCushionTravelDebug('cushion_route_complete', debugContext, {
+          mode: 'cushion',
+          outcome: result.outcome
+        })
+        return result
+      }
+      this.writeCushionTravelDebug('path_mode_selected', debugContext, {
+        mode: 'path',
+        target,
+        reason: result ? 'CUSHION_ROUTE_INCOMPLETE' : 'CUSHION_ROUTE_NULL',
+        cushionOutcome: result?.outcome || null
+      })
+    } else {
+      this.writeCushionTravelDebug('path_mode_selected', debugContext, {
+        mode: 'path',
+        target,
+        reason: 'CUSHION_MOVEMENT_DISABLED'
+      })
     }
-    return this.gotoNearWithPathfinder(x, y, z)
+    return this.gotoNearWithPathfinder(x, y, z, { debugContext, target })
   }
 
-  async gotoNearWithPathfinder (x, y, z) {
-    this.setupMovements()
-    const candidates = this.getStandPositionsAround(x, y, z)
+  async gotoNearWithPathfinder (x, y, z, debug = {}) {
+    const debugContext = debug.debugContext || { routeId: null, startedAt: null }
+    let candidates
+    try {
+      this.setupMovements()
+      candidates = this.getStandPositionsAround(x, y, z)
+    } catch (error) {
+      this.writeCushionTravelDebug('path_setup_error', debugContext, {
+        mode: 'path',
+        target: debug.target || { x, y, z },
+        error: {
+          code: error?.code || null,
+          message: error?.message || String(error),
+          stack: typeof error?.stack === 'string' ? error.stack : null
+        }
+      })
+      throw error
+    }
+    this.writeCushionTravelDebug('path_start', debugContext, {
+      mode: 'path',
+      target: debug.target || { x, y, z },
+      candidates: candidates.map(pos => ({ x: pos.x, y: pos.y, z: pos.z }))
+    })
     this.debug(`stand candidates for ${x},${y},${z}: ${candidates.map(pos => this.describeGridPosition(pos)).join(' | ') || 'none'}`)
 
     for (const pos of candidates) {
       try {
         this.debug(`path try stand ${this.describeGridPosition(pos)} for target ${x},${y},${z}`)
+        this.writeCushionTravelDebug('path_candidate_attempt', debugContext, {
+          mode: 'path',
+          candidate: { x: pos.x, y: pos.y, z: pos.z }
+        })
         await this.gotoGoalWithRecovery(new GoalBlock(pos.x, pos.y, pos.z), `stand ${this.describeGridPosition(pos)}`)
+        this.writeCushionTravelDebug('path_finished', debugContext, {
+          mode: 'path',
+          outcome: 'success',
+          candidate: { x: pos.x, y: pos.y, z: pos.z }
+        })
         return
       } catch (error) {
         this.debug(`path candidate failed ${this.describeGridPosition(pos)}: ${error.message}`)
+        this.writeCushionTravelDebug('path_candidate_failed', debugContext, {
+          mode: 'path',
+          candidate: { x: pos.x, y: pos.y, z: pos.z },
+          error: {
+            code: error?.code || null,
+            message: error?.message || String(error)
+          }
+        })
       }
     }
 
     this.debug(`path fallback GoalNear for ${x},${y},${z}`)
-    await this.gotoGoalWithRecovery(new GoalNear(x, y, z, 2), `near ${x},${y},${z}`)
+    this.writeCushionTravelDebug('path_fallback', debugContext, {
+      mode: 'path',
+      target: { x, y, z },
+      reason: 'NO_STAND_CANDIDATE_SUCCEEDED'
+    })
+    try {
+      await this.gotoGoalWithRecovery(new GoalNear(x, y, z, 2), `near ${x},${y},${z}`)
+    } catch (error) {
+      this.writeCushionTravelDebug('path_error', debugContext, {
+        mode: 'path',
+        target: { x, y, z },
+        error: {
+          code: error?.code || null,
+          message: error?.message || String(error),
+          stack: typeof error?.stack === 'string' ? error.stack : null
+        }
+      })
+      throw error
+    }
+    this.writeCushionTravelDebug('path_finished', debugContext, {
+      mode: 'path',
+      outcome: 'success',
+      fallback: true
+    })
   }
 
   setupMovements () {
