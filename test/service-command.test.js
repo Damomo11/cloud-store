@@ -125,6 +125,49 @@ test('non-admin craft debug commands are silently ignored', () => {
   assert.deepEqual(fixture.sent, [])
 })
 
+test('cushion travel logs default off and private toggles affect only the receiving bot', () => {
+  const fixture = createService()
+  const warehouseCalls = []
+  fixture.service.warehouse = {
+    setCushionTravelDebugEnabled: enabled => warehouseCalls.push(enabled)
+  }
+
+  assert.equal(fixture.service.cushionTravelDebugEnabled, false)
+  fixture.service.handleIncoming('Admin', '调试 坐垫日志 开', 'whisper', { channel: 'private' })
+  assert.equal(fixture.service.cushionTravelDebugEnabled, true)
+  assert.equal(fixture.service.cushionMovementEnabled, false)
+  assert.deepEqual(warehouseCalls, [true])
+
+  fixture.service.handleIncoming('Admin', '!调试 坐垫日志 关', 'messagestr:private', { channel: 'private' })
+  assert.equal(fixture.service.cushionTravelDebugEnabled, false)
+  assert.deepEqual(warehouseCalls, [true, false])
+  assert.ok(fixture.sent.some(message => /BotA.*坐垫日志已开启.*重启后自动关闭/.test(message)))
+  assert.ok(fixture.sent.some(message => /BotA.*坐垫日志已关闭.*重启后自动关闭/.test(message)))
+})
+
+test('non-admin cushion log commands are silently ignored', () => {
+  const fixture = createService({ admin: false })
+  let warehouseCalls = 0
+  fixture.service.warehouse = {
+    setCushionTravelDebugEnabled: () => { warehouseCalls++ }
+  }
+
+  fixture.service.handleIncoming('Admin', '!调试 坐垫日志 开', 'whisper', { channel: 'private' })
+
+  assert.equal(fixture.service.cushionTravelDebugEnabled, false)
+  assert.equal(warehouseCalls, 0)
+  assert.deepEqual(fixture.sent, [])
+})
+
+test('invalid cushion log syntax is rejected without changing debug state', () => {
+  const fixture = createService()
+
+  fixture.service.handleIncoming('Admin', '!调试 坐垫日志', 'whisper', { channel: 'private' })
+
+  assert.equal(fixture.service.cushionTravelDebugEnabled, false)
+  assert.match(fixture.sent.join(' '), /坐垫日志 开\/关/)
+})
+
 test('cushion movement mode defaults to path and private toggles update one bot immediately', () => {
   const fixture = createService()
   const warehouseCalls = []
@@ -411,6 +454,48 @@ test('one cushion mode failure does not stop the remaining bots', () => {
   )
   assert.match(group.replies()[0], /2 个机器人.*坐垫移动模式已开启/)
   assert.match(group.replies()[0], /BotB.*mode unavailable/)
+})
+
+test('public cushion log toggles every ready bot before sending one reply', () => {
+  const group = createBotGroup()
+  const active = { type: 'craft', username: 'Admin' }
+  for (const fixture of group.fixtures) {
+    fixture.service.active = active
+    fixture.service.warehouse = {
+      setCushionTravelDebugEnabled: enabled => {
+        assert.equal(enabled, true)
+      }
+    }
+  }
+  group.fixtures[2].service.ready = false
+
+  for (const source of ['chat', 'messagestr', 'packet:player_chat']) {
+    group.fixtures[0].service.handleIncoming('Admin', '!调试 坐垫日志 开', source, { channel: 'public' })
+  }
+
+  assert.deepEqual(
+    group.fixtures.map(fixture => fixture.service.cushionTravelDebugEnabled),
+    [true, true, false]
+  )
+  assert.ok(group.fixtures.slice(0, 2).every(fixture => fixture.service.active === active))
+  assert.equal(group.replies().length, 1)
+  assert.match(group.replies()[0], /2 个机器人.*坐垫日志已开启.*重启后自动关闭/)
+})
+
+test('one cushion log toggle failure does not stop the remaining bots', () => {
+  const group = createBotGroup()
+  group.fixtures[1].service.warehouse = {
+    setCushionTravelDebugEnabled: () => { throw new Error('logger unavailable') }
+  }
+
+  group.fixtures[0].service.handleIncoming('Admin', '!调试 坐垫日志 开', 'chat', { channel: 'public' })
+
+  assert.deepEqual(
+    group.fixtures.map(fixture => fixture.service.cushionTravelDebugEnabled),
+    [true, false, true]
+  )
+  assert.match(group.replies()[0], /2 个机器人.*坐垫日志已开启/)
+  assert.match(group.replies()[0], /BotB.*logger unavailable/)
 })
 
 test('admin task fuse stops every worker, drains safely, and keeps recovery records', async () => {

@@ -10,6 +10,8 @@ function createControllerFixture (options = {}) {
     registry: providedRegistry,
     botId = 'BotA',
     enabled = true,
+    debugEnabled = false,
+    debugLogger,
     now = Date.now,
     sleep,
     ...timing
@@ -63,13 +65,17 @@ function createControllerFixture (options = {}) {
     cancelNow: reason => pathfinderCalls.push(['cancelNow', reason])
   }
   const logs = []
+  const debugLogs = []
+  let debugEnabledValue = Boolean(debugEnabled)
   const controller = new CushionTravelController({
     bot,
     botId: String(bot.username).toLowerCase(),
     config,
     leaseRegistry: registry,
     isEnabled: () => enabled,
+    isDebugEnabled: () => debugEnabledValue,
     logger: line => logs.push(line),
+    debugLogger: debugLogger || (line => debugLogs.push(line)),
     now,
     ...(sleep ? { sleep } : {})
   })
@@ -79,10 +85,12 @@ function createControllerFixture (options = {}) {
     config,
     controller,
     controls,
+    debugLogs,
     dismountCalls: () => dismountCalls,
     logs,
     pathfinderCalls,
-    registry
+    registry,
+    setDebugEnabled: enabledState => { debugEnabledValue = Boolean(enabledState) }
   }
 }
 

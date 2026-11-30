@@ -7,7 +7,7 @@ const {
   planCushionHop
 } = require('./cushion-candidate-planner')
 const { CushionClickPacer } = require('./cushion-click-pacer')
-const { cushionLeaseKey } = require('./cushion-lease-registry')
+const { CushionTravelDiagnostics } = require('./cushion-travel-diagnostics')
 
 function finiteRange (value, fallback, min, max) {
   const number = Number(value)
@@ -47,7 +47,9 @@ class CushionTravelController {
     config = {},
     leaseRegistry,
     isEnabled = () => false,
+    isDebugEnabled = () => false,
     logger = () => {},
+    debugLogger = () => {},
     now = Date.now,
     sleep = defaultSleep
   } = {}) {
@@ -59,7 +61,9 @@ class CushionTravelController {
     this.config = config
     this.leaseRegistry = leaseRegistry
     this.isEnabled = isEnabled
+    this.isDebugEnabled = typeof isDebugEnabled === 'function' ? isDebugEnabled : () => false
     this.logger = typeof logger === 'function' ? logger : () => {}
+    this.debugLogger = typeof debugLogger === 'function' ? debugLogger : () => {}
     this.now = now
     this.sleep = sleep
     this.mountTimeoutMs = finiteRange(settings.mountTimeoutMs, 1500, 1, 60000)
@@ -75,22 +79,95 @@ class CushionTravelController {
       sleep
     })
     this.active = null
+    this.routeSequence = 0
+    this.diagnostics = new CushionTravelDiagnostics({
+      bot,
+      botId: this.botId,
+      leaseRegistry,
+      isEnabled: this.isDebugEnabled,
+      getActive: () => this.active,
+      writer: this.debugLogger,
+      now
+    })
   }
 
   dimension () {
     return String(this.bot.game?.dimension ?? this.bot.game?.dimensionName ?? 'unknown')
   }
 
-  approach ({ target, maxHops = this.maxHops, arrivalRadius = 2 } = {}) {
-    return this.runApproach({ target, maxHops, arrivalRadius })
+  debugActive () {
+    return this.diagnostics.active()
   }
 
-  async runApproach ({ target, maxHops, arrivalRadius }) {
+  vehicleSnapshot () {
+    return this.diagnostics.vehicleSnapshot()
+  }
+
+  localCushionSnapshot (visited = new Set(), target = null) {
+    return this.diagnostics.localCushionSnapshot({
+      visited,
+      target,
+      progressEpsilon: this.progressEpsilon
+    })
+  }
+
+  leaseSnapshot () {
+    return this.diagnostics.leaseSnapshot()
+  }
+
+  debug (context, event, fields = {}) {
+    this.diagnostics.log(context, event, fields)
+  }
+
+  debugError (context, event, error, fields = {}) {
+    this.diagnostics.error(context, event, error, fields)
+  }
+
+  safeElapsedSince (startedAt) {
+    return this.diagnostics.elapsedSince(startedAt)
+  }
+
+  describeCandidate (candidate) {
+    return this.diagnostics.describeCandidate(candidate)
+  }
+
+  approach ({ target, maxHops = this.maxHops, arrivalRadius = 2, routeId = null } = {}) {
+    return this.runApproach({ target, maxHops, arrivalRadius, routeId })
+  }
+
+  async runApproach ({ target, maxHops, arrivalRadius, routeId }) {
     if (!finitePosition(target)) throw new TypeError('cushion travel target must contain finite coordinates')
     const cleanTarget = copyPosition(target)
     const start = copyPosition(this.bot.entity?.position)
     const dimension = this.dimension()
     const startedAt = this.now()
+    this.routeSequence++
+    const context = {
+      routeId: String(routeId || `${this.botId}:${startedAt.toString(36)}:${this.routeSequence}`),
+      startedAt
+    }
+    this.debug(context, 'route_request', {
+      target: cleanTarget,
+      start,
+      dimension,
+      requestedMaxHops: maxHops,
+      requestedArrivalRadius: arrivalRadius,
+      settings: {
+        maxHops: this.maxHops,
+        mountTimeoutMs: this.mountTimeoutMs,
+        landingTimeoutMs: this.landingTimeoutMs,
+        lateMountGraceMs: this.lateMountGraceMs,
+        dismountTimeoutMs: this.dismountTimeoutMs,
+        dismountAttempts: this.dismountAttempts,
+        clickIntervalMs: this.pacer.intervalMs,
+        progressEpsilon: this.progressEpsilon
+      },
+      pathfinder: {
+        available: Boolean(this.bot.pathfinder),
+        cancelNow: typeof this.bot.pathfinder?.cancelNow === 'function',
+        stop: typeof this.bot.pathfinder?.stop === 'function'
+      }
+    })
     if (!this.isEnabled()) {
       const result = this.makeResult({
         outcome: 'disabled',
@@ -114,33 +191,60 @@ class CushionTravelController {
         fallbackPath: !this.bot.vehicle && result.outcome !== 'arrived',
         reason: result.reason
       })
+      this.debug(context, 'route_disabled', {
+        outcome: result.outcome,
+        reason: result.reason,
+        end: result.end
+      })
       return result
     }
-    if (this.active) throw new Error('cushion travel is already active for this bot')
+    if (this.active) {
+      this.debug(context, 'route_rejected', {
+        reason: 'CUSHION_ROUTE_ALREADY_ACTIVE',
+        activeRouteId: this.active.routeId || null
+      })
+      throw new Error('cushion travel is already active for this bot')
+    }
 
     const state = {
+      ...context,
       cancelledReason: '',
       clicks: 0,
       currentLease: null,
+      dimension,
       hops: 0,
       leases: new Map(),
+      radius: null,
+      target: cleanTarget,
       visited: new Set(),
       wakeWaiters: new Set()
     }
     this.active = state
     const radius = finiteRange(arrivalRadius, 2, 0, 6)
     const hopLimit = Math.floor(finiteRange(maxHops, this.maxHops, 1, 128))
+    state.radius = radius
     let outcome = 'exhausted'
     let reason = 'HOP_LIMIT'
 
     try {
+      this.debug(state, 'pathfinder_cancel_start')
       this.cancelPathfinder()
+      this.debug(state, 'pathfinder_cancel')
       for (let index = 0; index < hopLimit; index++) {
+        this.debug(state, 'route_loop', { loop: index + 1, hopLimit })
         if (this.checkpoint()) {
           reason = 'CANCELLED'
+          this.debug(state, 'route_cancelled', { loop: index + 1, reason })
           break
         }
-        if (distanceBetween(this.bot.entity.position, cleanTarget) <= radius) {
+        const distance = distanceBetween(this.bot.entity.position, cleanTarget)
+        this.debug(state, 'arrival_check', {
+          loop: index + 1,
+          distance: Number(distance.toFixed(4)),
+          radius,
+          arrived: distance <= radius
+        })
+        if (distance <= radius) {
           outcome = 'arrived'
           reason = ''
           break
@@ -162,7 +266,14 @@ class CushionTravelController {
           break
         }
         if (!transition?.ok) break
-        if (distanceBetween(this.bot.entity.position, cleanTarget) <= radius) {
+        const distanceAfterHop = distanceBetween(this.bot.entity.position, cleanTarget)
+        this.debug(state, 'post_hop_arrival_check', {
+          hop: state.hops,
+          distance: Number(distanceAfterHop.toFixed(4)),
+          radius,
+          arrived: distanceAfterHop <= radius
+        })
+        if (distanceAfterHop <= radius) {
           outcome = 'arrived'
           reason = ''
           break
@@ -176,9 +287,17 @@ class CushionTravelController {
         reason,
         message: error?.message || String(error)
       })
+      this.debugError(state, 'route_error', error, { reason })
     }
 
     let cleanupError = null
+    this.debug(state, 'cleanup_start', {
+      outcome,
+      reason,
+      hops: state.hops,
+      clicks: state.clicks,
+      leaseCount: state.leases.size
+    })
     try {
       await this.cleanup(state)
     } catch (error) {
@@ -209,6 +328,16 @@ class CushionTravelController {
       fallbackPath: !cleanupError && !this.bot.vehicle && result.outcome !== 'arrived',
       reason: result.reason
     })
+    this.debug(state, 'route_finish', {
+      outcome: result.outcome,
+      reason: result.reason,
+      end: result.end,
+      hops: result.hops,
+      clicks: result.clicks,
+      dismounted: result.dismounted,
+      fallbackPath: !cleanupError && !this.bot.vehicle && result.outcome !== 'arrived',
+      cleanupError: cleanupError ? cleanupError?.message || String(cleanupError) : null
+    })
     if (cleanupError) throw cleanupError
     return result
   }
@@ -233,6 +362,10 @@ class CushionTravelController {
   abort (reason = 'cancelled') {
     if (!this.active) return false
     if (!this.active.cancelledReason) this.active.cancelledReason = String(reason || 'cancelled')
+    this.debug(this.active, 'abort_requested', {
+      reason: this.active.cancelledReason,
+      wakeWaiters: this.active.wakeWaiters.size
+    })
     for (const wake of [...this.active.wakeWaiters]) wake()
     return true
   }
@@ -240,6 +373,14 @@ class CushionTravelController {
   planCandidate (target, state) {
     const dimension = this.dimension()
     while (true) {
+      this.debug(state, 'candidate_scan', {
+        target,
+        visitedCount: state.visited.size,
+        leaseCount: state.leases.size,
+        leases: [...state.leases.keys()],
+        localCushions: this.localCushionSnapshot(state.visited, target),
+        registryLeases: this.leaseSnapshot()
+      })
       const planned = planCushionHop({
         entities: this.bot.entities,
         current: this.bot.entity?.position,
@@ -254,7 +395,14 @@ class CushionTravelController {
           return !lease || lease.ownerId === this.botId
         }
       })
-      if (!planned) return null
+      if (!planned) {
+        this.debug(state, 'candidate_none', {
+          target,
+          visitedCount: state.visited.size,
+          leaseCount: state.leases.size
+        })
+        return null
+      }
       const candidate = {
         ...planned,
         dimension,
@@ -263,7 +411,14 @@ class CushionTravelController {
       }
 
       // Capture and validate the entity snapshot before reserving its coordinate.
-      this.validateCandidate(candidate)
+      try {
+        this.validateCandidate(candidate)
+      } catch (error) {
+        this.debugError(state, 'candidate_validation_failed', error, {
+          candidate: this.describeCandidate(candidate)
+        })
+        throw error
+      }
       const lease = this.leaseRegistry.tryAcquire({
         ownerId: this.botId,
         dimension: candidate.dimension,
@@ -274,22 +429,53 @@ class CushionTravelController {
       if (lease) {
         candidate.lease = lease
         state.leases.set(candidate.key, lease)
+        this.debug(state, 'candidate_selected', this.describeCandidate(candidate))
+        this.debug(state, 'lease_acquired', {
+          key: candidate.key,
+          ownerId: lease.ownerId,
+          expiresAt: lease.expiresAt ?? lease.expiresAtMs ?? null,
+          leaseCount: state.leases.size
+        })
         return candidate
       }
+      this.debug(state, 'candidate_lease_conflict', {
+        candidate: this.describeCandidate(candidate),
+        lease: this.leaseRegistry.leases.get(candidate.key) || null
+      })
       state.visited.add(candidate.key)
     }
   }
 
   async performHop (candidate, state) {
     let wait = null
+    const hopNumber = state.hops + 1
+    const candidateSummary = this.describeCandidate(candidate)
     try {
-      this.validateCandidate(candidate)
+      this.debug(state, 'hop_start', candidateSummary)
+      try {
+        this.validateCandidate(candidate)
+      } catch (error) {
+        this.debugError(state, 'validation_failed', error, { stage: 'before_look', candidate: candidateSummary })
+        throw error
+      }
+      this.debug(state, 'validation_passed', { stage: 'before_look', candidate: candidateSummary })
       if (typeof this.bot.lookAt === 'function') {
         const position = candidate.position
+        this.debug(state, 'look_start', { candidate: candidateSummary, lookAt: { x: position.x, y: position.y + 0.125, z: position.z } })
         await this.bot.lookAt({ x: position.x, y: position.y + 0.125, z: position.z }, true)
+        this.debug(state, 'look_end', { candidate: candidateSummary })
       }
-      this.validateCandidate(candidate)
-      if (this.checkpoint()) return { ok: false, reason: 'CANCELLED' }
+      try {
+        this.validateCandidate(candidate)
+      } catch (error) {
+        this.debugError(state, 'validation_failed', error, { stage: 'after_look', candidate: candidateSummary })
+        throw error
+      }
+      this.debug(state, 'validation_passed', { stage: 'after_look', candidate: candidateSummary })
+      if (this.checkpoint()) {
+        this.debug(state, 'hop_cancelled', { stage: 'after_look', candidate: candidateSummary })
+        return { ok: false, reason: 'CANCELLED' }
+      }
 
       const lease = this.leaseRegistry.tryAcquire({
         ownerId: this.botId,
@@ -302,38 +488,96 @@ class CushionTravelController {
         this.leaseRegistry.release(candidate.lease)
         state.leases.delete(candidate.key)
         state.visited.add(candidate.key)
+        this.debug(state, 'lease_lost', { stage: 'before_click', key: candidate.key, leaseCount: state.leases.size })
         return { ok: false, retry: true, reason: 'CUSHION_LEASE_LOST' }
       }
       if (lease !== candidate.lease) {
+        this.debug(state, 'lease_replaced', {
+          key: candidate.key,
+          previousOwnerId: candidate.lease?.ownerId || null,
+          ownerId: lease.ownerId
+        })
         this.leaseRegistry.release(candidate.lease)
         state.leases.delete(candidate.key)
         state.leases.set(candidate.key, lease)
         candidate.lease = lease
       }
 
+      const pacerStartedAt = this.now()
+      this.debug(state, 'pacer_start', { hop: hopNumber, key: candidate.key })
       await this.pacer.run(() => {
-        this.validateCandidate(candidate)
+        try {
+          this.validateCandidate(candidate)
+        } catch (error) {
+          this.debugError(state, 'validation_failed', error, { stage: 'before_click', candidate: candidateSummary })
+          throw error
+        }
+        this.debug(state, 'click_ready', {
+          hop: hopNumber,
+          key: candidate.key,
+          pacerWaitMs: this.safeElapsedSince(pacerStartedAt),
+          candidate: candidateSummary
+        })
         wait = this.createMountWait(candidate.entityId, this.mountTimeoutMs, state)
         state.clicks++
-        this.bot.useOn(candidate.entity)
+        try {
+          this.debug(state, 'mount_wait_start', {
+            hop: hopNumber,
+            key: candidate.key,
+            expectedEntityId: candidate.entityId,
+            timeoutMs: this.mountTimeoutMs
+          })
+          this.bot.useOn(candidate.entity)
+          this.debug(state, 'click_sent', {
+            hop: hopNumber,
+            key: candidate.key,
+            clickCount: state.clicks,
+            expectedEntityId: candidate.entityId
+          })
+        } catch (error) {
+          this.debugError(state, 'click_error', error, { hop: hopNumber, key: candidate.key })
+          throw error
+        }
+      })
+      this.debug(state, 'pacer_complete', {
+        hop: hopNumber,
+        key: candidate.key,
+        elapsedMsSincePacerStart: this.safeElapsedSince(pacerStartedAt)
       })
       if (!wait) throw new Error('cushion click did not start')
       const first = await wait.promise
       wait.cancel()
+      this.debug(state, 'mount_wait_result', { hop: hopNumber, result: first, key: candidate.key })
       if (first === 'cancelled') return { ok: false, reason: 'CANCELLED' }
-      if (first === 'mounted') return this.acceptMount(candidate, state)
+      if (first === 'mounted') {
+        this.debug(state, 'mount_confirmed', { hop: hopNumber, key: candidate.key, expectedEntityId: candidate.entityId })
+        return this.acceptMount(candidate, state)
+      }
       if (this.checkpoint()) return { ok: false, reason: 'CANCELLED' }
 
+      this.debug(state, 'late_mount_wait_start', {
+        hop: hopNumber,
+        key: candidate.key,
+        expectedEntityId: candidate.entityId,
+        timeoutMs: this.lateMountGraceMs
+      })
       const late = this.createMountWait(Number(candidate.entity.id), this.lateMountGraceMs, state)
       const lateResult = await late.promise
       late.cancel()
+      this.debug(state, 'late_mount_wait_result', { hop: hopNumber, result: lateResult, key: candidate.key })
       if (lateResult === 'cancelled') return { ok: false, reason: 'CANCELLED' }
       if (lateResult === 'mounted') {
+        this.debug(state, 'late_mount_confirmed', { hop: hopNumber, key: candidate.key })
         return { ok: false, reason: 'CUSHION_LATE_MOUNT' }
       }
       return { ok: false, reason: 'CUSHION_MOUNT_TIMEOUT' }
     } catch (error) {
       if (error?.code) this.safeLog({ event: 'hop_error', reason: error.code, message: error.message })
+      this.debugError(state, 'hop_error', error, {
+        hop: hopNumber,
+        candidate: candidateSummary,
+        clicks: state.clicks
+      })
       return { ok: false, reason: error?.code || 'CUSHION_ROUTE_ERROR' }
     } finally {
       wait?.cancel()
@@ -343,20 +587,55 @@ class CushionTravelController {
   async acceptMount (candidate, state) {
     const previous = state.currentLease
     state.currentLease = candidate.lease
+    this.debug(state, 'landing_wait_start', {
+      hop: state.hops + 1,
+      key: candidate.key,
+      expectedEntityId: candidate.entityId,
+      timeoutMs: this.landingTimeoutMs
+    })
     if (!await this.waitForLanding(candidate, state)) {
+      this.debug(state, 'landing_failed', {
+        hop: state.hops + 1,
+        key: candidate.key,
+        vehicle: this.vehicleSnapshot(),
+        position: finitePosition(this.bot.entity?.position) ? copyPosition(this.bot.entity.position) : null,
+        distance: finitePosition(this.bot.entity?.position) ? Number(distanceBetween(this.bot.entity.position, candidate.position).toFixed(4)) : null
+      })
       return {
         ok: false,
         reason: this.checkpoint() ? 'CANCELLED' : 'CUSHION_LANDING_TIMEOUT'
       }
     }
+    this.debug(state, 'landing_confirmed', {
+      hop: state.hops + 1,
+      key: candidate.key,
+      vehicle: this.vehicleSnapshot(),
+      position: finitePosition(this.bot.entity?.position) ? copyPosition(this.bot.entity.position) : null
+    })
     if (!this.leaseRegistry.renew(candidate.lease)) {
+      this.debug(state, 'lease_renew_failed', { hop: state.hops + 1, key: candidate.key })
       return { ok: false, reason: 'CUSHION_LEASE_LOST' }
     }
+    this.debug(state, 'lease_renewed', {
+      hop: state.hops + 1,
+      key: candidate.key,
+      expiresAt: candidate.lease.expiresAt ?? candidate.lease.expiresAtMs ?? null
+    })
     if (previous && previous !== candidate.lease) {
       this.leaseRegistry.release(previous)
       state.leases.delete(previous.key)
+      this.debug(state, 'lease_released', {
+        key: previous.key,
+        reason: 'replaced_by_new_hop',
+        leaseCount: state.leases.size
+      })
     }
     state.hops++
+    this.debug(state, 'hop_complete', {
+      hop: state.hops,
+      key: candidate.key,
+      distanceToTarget: Number(distanceBetween(this.bot.entity.position, state.target).toFixed(4))
+    })
     return { ok: true, reason: '' }
   }
 
@@ -449,9 +728,14 @@ class CushionTravelController {
   async cleanup (state) {
     let cleanupError = null
     const vehicle = this.bot.vehicle
+    this.debug(state, 'cleanup_vehicle_check', {
+      vehicle: this.vehicleSnapshot(),
+      leaseCount: state.leases.size
+    })
     if (vehicle) {
       if (normalizeCushionName(vehicle.name) !== 'cushion') {
         cleanupError = cushionError('CUSHION_DISMOUNT_FAILED', 'unexpected vehicle remained after cushion travel')
+        this.debugError(state, 'cleanup_vehicle_invalid', cleanupError)
       } else {
         try {
           await this.dismountWithShift(state)
@@ -466,28 +750,71 @@ class CushionTravelController {
       if (keepLease && lease === keepLease) continue
       this.leaseRegistry.release(lease)
       state.leases.delete(key)
+      this.debug(state, 'lease_released', {
+        key,
+        reason: 'cleanup',
+        leaseCount: state.leases.size
+      })
+    }
+    if (keepLease) {
+      this.debug(state, 'lease_retained', {
+        key: keepLease.key,
+        reason: cleanupError?.code || 'cleanup_error',
+        ownerId: keepLease.ownerId
+      })
     }
     state.currentLease = keepLease
 
-    try { this.bot.clearControlStates?.() } catch {}
+    try {
+      this.bot.clearControlStates?.()
+      this.debug(state, 'controls_cleared')
+    } catch (error) {
+      this.debugError(state, 'controls_clear_error', error)
+    }
     if (this.active === state) this.active = null
+    if (cleanupError) this.debugError(state, 'cleanup_error', cleanupError)
+    else this.debug(state, 'cleanup_complete', {
+      leaseCount: 0,
+      dismounted: !this.bot.vehicle
+    })
     if (cleanupError) throw cleanupError
   }
 
   async dismountWithShift (state) {
     for (let attempt = 0; attempt < this.dismountAttempts; attempt++) {
-      if (!this.bot.vehicle) return true
+      if (!this.bot.vehicle) {
+        this.debug(state, 'dismount_confirmed', { attempt: attempt + 1, alreadyDismounted: true })
+        return true
+      }
+      this.debug(state, 'dismount_attempt', {
+        attempt: attempt + 1,
+        maxAttempts: this.dismountAttempts,
+        timeoutMs: this.dismountTimeoutMs,
+        vehicle: this.vehicleSnapshot()
+      })
       const wait = this.createDismountWait(state)
       try {
         this.bot.setControlState?.('sneak', true)
+        this.debug(state, 'sneak_enabled', { attempt: attempt + 1, control: 'sneak', enabled: true })
         const result = await wait.promise
-        if (result === 'dismounted') return true
+        this.debug(state, 'dismount_wait_result', { attempt: attempt + 1, result })
+        if (result === 'dismounted') {
+          this.debug(state, 'dismount_confirmed', { attempt: attempt + 1, vehicle: this.vehicleSnapshot() })
+          return true
+        }
       } finally {
         wait.cancel()
-        try { this.bot.setControlState?.('sneak', false) } catch {}
+        try {
+          this.bot.setControlState?.('sneak', false)
+          this.debug(state, 'sneak_disabled', { attempt: attempt + 1, control: 'sneak', enabled: false })
+        } catch (error) {
+          this.debugError(state, 'sneak_disable_error', error, { attempt: attempt + 1 })
+        }
       }
     }
-    throw cushionError('CUSHION_DISMOUNT_FAILED', 'cushion Shift dismount was not confirmed')
+    const error = cushionError('CUSHION_DISMOUNT_FAILED', 'cushion Shift dismount was not confirmed')
+    this.debugError(state, 'dismount_failed', error, { vehicle: this.vehicleSnapshot() })
+    throw error
   }
 
   createDismountWait (state) {

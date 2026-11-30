@@ -4,7 +4,8 @@ const test = require('node:test')
 const assert = require('node:assert/strict')
 const { createControllerFixture } = require('./cushion-travel-fixtures')
 const {
-  CushionLeaseRegistry
+  CushionLeaseRegistry,
+  cushionLeaseKey
 } = require('../../src/path/cushion-lease-registry')
 
 test('a confirmed cushion hop cancels old path control, clicks once, and Shift-dismounts', async () => {
@@ -51,6 +52,129 @@ test('a completed route emits one structured summary with the confirmed landing'
   assert.equal(record.reason, '')
   assert.equal(typeof record.timestamp, 'string')
   assert.equal(typeof record.elapsedMs, 'number')
+})
+
+test('cushion debug logs stay silent by default', async () => {
+  const f = createControllerFixture()
+
+  await f.controller.approach({
+    target: { x: 14, y: 64, z: 0 },
+    maxHops: 2
+  })
+
+  assert.equal(f.debugLogs.length, 0)
+  assert.equal(f.logs.filter(line => line.startsWith('[cushion-travel] ')).length, 1)
+})
+
+test('enabled cushion debug logs expose the complete hop and cleanup state', async () => {
+  const f = createControllerFixture({ debugEnabled: true })
+
+  const result = await f.controller.approach({
+    target: { x: 14, y: 64, z: 0 },
+    maxHops: 3
+  })
+
+  assert.equal(result.outcome, 'arrived')
+  assert.equal(result.hops, 3)
+  const records = f.debugLogs.map(line => {
+    assert.match(line, /^\[cushion-travel-debug\] /)
+    return JSON.parse(line.slice('[cushion-travel-debug] '.length))
+  })
+  assert.ok(records.length >= 10)
+  for (const record of records) {
+    assert.equal(record.botId, 'bota')
+    assert.equal(record.dimension, 'overworld')
+    assert.equal(typeof record.timestamp, 'string')
+    assert.equal(typeof record.routeId, 'string')
+    assert.equal(typeof record.event, 'string')
+    assert.equal(typeof record.elapsedMs, 'number')
+    assert.ok('position' in record)
+    assert.ok('vehicle' in record)
+  }
+  const events = new Set(records.map(record => record.event))
+  for (const event of [
+    'route_request',
+    'pathfinder_cancel',
+    'arrival_check',
+    'candidate_selected',
+    'lease_acquired',
+    'look_start',
+    'validation_passed',
+    'click_ready',
+    'click_sent',
+    'mount_confirmed',
+    'landing_confirmed',
+    'hop_complete',
+    'cleanup_start',
+    'dismount_confirmed',
+    'lease_released',
+    'controls_cleared',
+    'route_finish'
+  ]) {
+    assert.ok(events.has(event), `missing ${event}`)
+  }
+  assert.ok(records.some(record => record.event === 'hop_complete' && record.hop === 3))
+  assert.ok(records.some(record => record.event === 'route_finish' && record.outcome === 'arrived'))
+  const scan = records.find(record => record.event === 'candidate_scan')
+  assert.ok(scan)
+  assert.ok(Array.isArray(scan.registryLeases))
+  assert.ok(Array.isArray(scan.localCushions?.entities))
+  const nearest = scan.localCushions.entities.find(entity => entity.id === 1)
+  assert.ok(nearest)
+  assert.equal(nearest.distance, 4)
+  assert.equal(nearest.distanceToTarget, 10)
+  assert.equal(nearest.withinInteractionRadius, true)
+  assert.equal(nearest.improvesTarget, true)
+  assert.equal(nearest.visited, false)
+  assert.equal(nearest.leaseOwner, null)
+  assert.equal(nearest.reason, 'available')
+})
+
+test('a failing detailed cushion log writer cannot affect route execution or cleanup', async () => {
+  let attempts = 0
+  const f = createControllerFixture({
+    debugEnabled: true,
+    debugLogger: () => {
+      attempts++
+      throw new Error('debug sink unavailable')
+    }
+  })
+
+  const result = await f.controller.approach({
+    target: { x: 14, y: 64, z: 0 },
+    maxHops: 3
+  })
+
+  assert.equal(result.outcome, 'arrived')
+  assert.equal(result.dismounted, true)
+  assert.ok(attempts > 0)
+  assert.equal(f.bot.vehicle, null)
+  assert.equal(f.registry.leases.size, 0)
+  assert.equal(f.logs.filter(line => line.startsWith('[cushion-travel] ')).length, 1)
+})
+
+test('cushion debug distinguishes expired leases from active contention', async () => {
+  const f = createControllerFixture({ debugEnabled: true })
+  const key = cushionLeaseKey('overworld', { x: 4, y: 64, z: 0 })
+  f.registry.leases.set(key, {
+    id: 'expired-lease',
+    ownerId: 'otherbot',
+    key,
+    dimension: 'overworld',
+    x: 4,
+    y: 64,
+    z: 0,
+    expiresAt: 0
+  })
+
+  await f.controller.approach({ target: { x: 14, y: 64, z: 0 }, maxHops: 1 })
+
+  const records = f.debugLogs.map(line => JSON.parse(line.slice('[cushion-travel-debug] '.length)))
+  const scan = records.find(record => record.event === 'candidate_scan')
+  const cushion = scan.localCushions.entities.find(entity => entity.key === key)
+  assert.equal(cushion.leaseOwner, 'otherbot')
+  assert.equal(cushion.leaseExpired, true)
+  assert.equal(cushion.reason, 'available')
 })
 
 test('a dismount failure logs before propagating and never enables fallback', async () => {
