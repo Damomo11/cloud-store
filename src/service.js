@@ -11,6 +11,8 @@ const REPAIR_MAX_DISTANCE = 4
 const WHOLE_SHULKER_WITHDRAW_THRESHOLD = 1728
 const CRAFT_DEBUG_COMMAND = /^!调试\s+合成日志\s+(开|关)$/
 const TASK_FUSE_COMMAND = /^!调试\s+任务熔断$/
+const CUSHION_DEBUG_COMMAND = /^!调试\s+检测坐垫$/
+const CUSHION_DEBUG_RADIUS = 6
 
 // 扣账幂等键的进程级盐。任务序号（taskPool.sequence）是内存自增、进程重启后归零，
 // 幂等键若只由 botId+taskId+批次号组成，重启后会与重启前的任务撞键：
@@ -95,6 +97,35 @@ function pickTslAction (commands, kind) {
   return result
 }
 
+function compactCoordinate (value) {
+  const compact = Number(Number(value).toFixed(3))
+  return Object.is(compact, -0) ? 0 : compact
+}
+
+function aggregateCushionScans (scans) {
+  const unique = new Map()
+  for (const scan of scans) {
+    for (const cushion of scan.cushions) {
+      const key = cushion.coordinate
+      let row = unique.get(key)
+      if (!row) {
+        row = {
+          coordinate: cushion.coordinate,
+          x: cushion.x,
+          y: cushion.y,
+          z: cushion.z,
+          minDistance: cushion.distance,
+          observers: []
+        }
+        unique.set(key, row)
+      }
+      row.minDistance = Math.min(row.minDistance, cushion.distance)
+      if (!row.observers.includes(scan.bot)) row.observers.push(scan.bot)
+    }
+  }
+  return [...unique.values()].sort((a, b) => a.x - b.x || a.y - b.y || a.z - b.z)
+}
+
 class CloudStoreService {
   constructor (bot, db, catalog, warehouse, config, taskPool = null, subscriptions = null) {
     this.bot = bot
@@ -114,6 +145,7 @@ class CloudStoreService {
     this.seenMessages = new Map()
     this.craftDebugEnabled = false
     this.craftDebugWriter = line => console.log(line)
+    this.cushionDebugWriter = line => console.log(line)
     this.webAuth = null
     this.accountedResidual = new Map()
     // index.js 注入：重启前的全局收尾（断开所有 bot、关订阅/DB）与进程退出。
@@ -655,6 +687,39 @@ class CloudStoreService {
 
   handlePublicCraftDebugCommand (username, text) {
     if (!this.isAdmin(username) || !this.taskPool.acceptIncoming(username, text, 'craft-debug:public')) return
+    if (CUSHION_DEBUG_COMMAND.test(text)) {
+      const workers = [...new Set([this, ...this.taskPool.workers])]
+        .filter(worker => !worker.connectionInvalidated && (worker === this || worker.ready))
+      const scans = []
+      const failures = []
+      for (const worker of workers) {
+        try {
+          scans.push(worker.scanNearbyCushions())
+        } catch (error) {
+          failures.push({
+            bot: worker.bot.username || worker.botId,
+            message: error?.message || String(error)
+          })
+        }
+      }
+      const responder = workers.find(worker => !worker.connectionInvalidated)
+      if (!responder) return
+      const uniqueCushions = aggregateCushionScans(scans)
+      const message = responder.formatCushionDebugReply({ scans, uniqueCushions, failures })
+      responder.writeCushionDebugLog({
+        actor: username,
+        scope: 'public',
+        requestedBots: workers.map(worker => worker.bot.username || worker.botId),
+        observedBots: scans.map(scan => scan.bot),
+        failures,
+        scans,
+        uniqueCount: uniqueCushions.length,
+        uniqueCushions,
+        message
+      })
+      responder.msg(username, message)
+      return
+    }
     if (TASK_FUSE_COMMAND.test(text)) {
       const result = this.taskPool.beginFuse('admin task fuse')
       this.msg(username, `任务熔断已触发：已清空 ${result.cancelledQueued} 个排队任务，并请求停止 ${result.stopRequested} 个运行任务；恢复记录未删除，任务排空后自动恢复派发。`)
@@ -691,8 +756,11 @@ class CloudStoreService {
 
   handleCraftDebugCommand (username, text, { reply = true } = {}) {
     if (!this.isAdmin(username)) return false
+    const command = String(text || '').trim()
 
-    if (TASK_FUSE_COMMAND.test(String(text || '').trim())) {
+    if (CUSHION_DEBUG_COMMAND.test(command)) return this.handleCushionDebugCommand(username, { reply })
+
+    if (TASK_FUSE_COMMAND.test(command)) {
       if (typeof this.taskPool?.beginFuse !== 'function') {
         if (reply) this.msg(username, '当前任务池不支持任务熔断。')
         return false
@@ -702,9 +770,9 @@ class CloudStoreService {
       return true
     }
 
-    const match = String(text || '').trim().match(CRAFT_DEBUG_COMMAND)
+    const match = command.match(CRAFT_DEBUG_COMMAND)
     if (!match) {
-      if (reply) this.msg(username, '格式：!调试 合成日志 开/关 或 !调试 任务熔断')
+      if (reply) this.msg(username, '格式：!调试 合成日志 开/关、!调试 任务熔断 或 !调试 检测坐垫')
       return false
     }
 
@@ -712,6 +780,104 @@ class CloudStoreService {
     const state = this.craftDebugEnabled ? '开启' : '关闭'
     if (reply) this.msg(username, `机器人 ${this.bot.username || this.botId} 的合成日志已${state}，重启后自动关闭。`)
     return true
+  }
+
+  handleCushionDebugCommand (username, { reply = true } = {}) {
+    let scan = null
+    const failures = []
+    try {
+      scan = this.scanNearbyCushions()
+    } catch (error) {
+      failures.push({
+        bot: this.bot.username || this.botId,
+        message: error?.message || String(error)
+      })
+    }
+    const scans = scan ? [scan] : []
+    const uniqueCushions = aggregateCushionScans(scans)
+    const message = this.formatCushionDebugReply({ scans, uniqueCushions, failures })
+    this.writeCushionDebugLog({
+      actor: username,
+      scope: 'private',
+      requestedBots: [this.bot.username || this.botId],
+      observedBots: scans.map(item => item.bot),
+      failures,
+      scans,
+      uniqueCount: uniqueCushions.length,
+      uniqueCushions,
+      message
+    })
+    if (reply) this.msg(username, message)
+    return Boolean(scan)
+  }
+
+  scanNearbyCushions () {
+    const origin = this.bot.entity?.position
+    if (!origin || !['x', 'y', 'z'].every(axis => Number.isFinite(Number(origin[axis])))) {
+      throw new Error('机器人坐标不可用')
+    }
+    const bot = this.bot.username || this.botId
+    const cushionRows = []
+    for (const entity of Object.values(this.bot.entities || {})) {
+      const name = String(entity?.name || '').replace(/^minecraft:/, '').toLowerCase()
+      if (name !== 'cushion') continue
+      const position = entity.position
+      if (!position || !['x', 'y', 'z'].every(axis => Number.isFinite(Number(position[axis])))) continue
+      const rawDistance = Math.hypot(
+        Number(position.x) - Number(origin.x),
+        Number(position.y) - Number(origin.y),
+        Number(position.z) - Number(origin.z)
+      )
+      if (rawDistance > CUSHION_DEBUG_RADIUS) continue
+      const x = compactCoordinate(position.x)
+      const y = compactCoordinate(position.y)
+      const z = compactCoordinate(position.z)
+      const distance = Number(rawDistance.toFixed(3))
+      cushionRows.push({
+        entityId: entity.id ?? null,
+        coordinate: `${x},${y},${z}`,
+        x,
+        y,
+        z,
+        distance
+      })
+    }
+    cushionRows.sort((a, b) => a.distance - b.distance || a.x - b.x || a.y - b.y || a.z - b.z)
+    return {
+      bot,
+      position: {
+        x: compactCoordinate(origin.x),
+        y: compactCoordinate(origin.y),
+        z: compactCoordinate(origin.z)
+      },
+      radius: CUSHION_DEBUG_RADIUS,
+      cushions: cushionRows
+    }
+  }
+
+  formatCushionDebugReply ({ scans, uniqueCushions, failures = [] }) {
+    const bots = scans.map(scan => scan.bot)
+    const scope = bots.length > 1 ? `${bots.length} 个机器人` : (bots[0] ? `机器人 ${bots[0]}` : '所有机器人')
+    const result = uniqueCushions.length
+      ? `${scope}在 ${CUSHION_DEBUG_RADIUS} 格内共检测到 ${uniqueCushions.length} 个坐垫（重复坐标已合并）：${uniqueCushions.map(row => `(${row.coordinate})`).join('；')}`
+      : `${scope}在 ${CUSHION_DEBUG_RADIUS} 格内未检测到坐垫。`
+    const failureText = failures.length
+      ? ` 检测失败：${failures.map(item => `${item.bot}（${item.message}）`).join('；')}。`
+      : ''
+    return result + failureText
+  }
+
+  writeCushionDebugLog (record) {
+    const line = `[cushion-debug] ${JSON.stringify({
+      timestamp: new Date().toISOString(),
+      radius: CUSHION_DEBUG_RADIUS,
+      ...record
+    })}`
+    try {
+      this.cushionDebugWriter(line)
+    } catch (error) {
+      console.warn(`[cushion-debug] failed to write diagnostic log: ${error?.message || error}`)
+    }
   }
 
   cancelActiveTask (reason = 'admin task fuse') {

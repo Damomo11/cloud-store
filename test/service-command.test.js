@@ -279,3 +279,105 @@ test('public task fuse is applied once across bots and sends one reply', () => {
   assert.match(group.replies()[0], /任务熔断已触发/)
   assert.match(group.replies()[0], /恢复记录未删除/)
 })
+
+test('private cushion debug reports only cushions within six blocks and writes a log', () => {
+  const fixture = createService()
+  const lines = []
+  fixture.service.bot.entity = { position: { x: 0, y: 64, z: 0 } }
+  fixture.service.bot.entities = {
+    1: { id: 1, name: 'cushion', position: { x: 6, y: 64, z: 0 } },
+    2: { id: 2, name: 'cushion', position: { x: 6.01, y: 64, z: 0 } },
+    3: { id: 3, name: 'item', position: { x: 1, y: 64, z: 0 } }
+  }
+  fixture.service.cushionDebugWriter = line => lines.push(line)
+
+  fixture.service.handleIncoming('Admin', '调试 检测坐垫', 'whisper', { channel: 'private' })
+
+  const reply = fixture.sent.join(' ')
+  assert.match(reply, /1 个坐垫/)
+  assert.match(reply, /6,64,0/)
+  assert.doesNotMatch(reply, /7,64,0/)
+  assert.equal(lines.length, 1)
+  assert.match(lines[0], /^\[cushion-debug\] /)
+  const record = JSON.parse(lines[0].replace(/^\[cushion-debug\] /, ''))
+  assert.equal(record.scope, 'private')
+  assert.equal(record.radius, 6)
+  assert.equal(record.uniqueCount, 1)
+  assert.deepEqual(record.uniqueCushions.map(row => row.coordinate), ['6,64,0'])
+  assert.match(record.message, /1 个坐垫/)
+  assert.equal(fixture.taskPool.accepted, 0)
+})
+
+test('public cushion debug scans every ready bot, deduplicates coordinates, and replies once', () => {
+  const group = createBotGroup()
+  group.fixtures[0].service.bot.entity = { position: { x: 0, y: 64, z: 0 } }
+  group.fixtures[0].service.bot.entities = {
+    1: { id: 1, name: 'cushion', position: { x: 1, y: 64, z: 0 } },
+    2: { id: 2, name: 'cushion', position: { x: 7, y: 64, z: 0 } }
+  }
+  group.fixtures[1].service.bot.entity = { position: { x: 0, y: 64, z: 0 } }
+  group.fixtures[1].service.bot.entities = {
+    3: { id: 3, name: 'cushion', position: { x: 1, y: 64, z: 0 } },
+    4: { id: 4, name: 'cushion', position: { x: 2, y: 64, z: 1 } }
+  }
+  group.fixtures[2].service.bot.entity = { position: { x: 20, y: 64, z: 20 } }
+  group.fixtures[2].service.bot.entities = {}
+
+  const lines = []
+  group.fixtures[0].service.cushionDebugWriter = line => lines.push(line)
+  for (const fixture of group.fixtures) {
+    fixture.service.handleIncoming('Admin', '!调试 检测坐垫', 'chat', { channel: 'public' })
+  }
+
+  const reply = group.replies().join(' ')
+  assert.match(reply, /3 个机器人/)
+  assert.match(reply, /2 个坐垫/)
+  assert.equal((reply.match(/1,64,0/g) || []).length, 1)
+  assert.match(reply, /2,64,1/)
+  assert.equal(lines.length, 1)
+  const record = JSON.parse(lines[0].replace(/^\[cushion-debug\] /, ''))
+  assert.equal(record.scope, 'public')
+  assert.equal(record.observedBots.length, 3)
+  assert.equal(record.uniqueCount, 2)
+  assert.match(record.message, /2 个坐垫/)
+  assert.deepEqual(record.uniqueCushions[0], {
+    coordinate: '1,64,0',
+    x: 1,
+    y: 64,
+    z: 0,
+    minDistance: 1,
+    observers: ['BotA', 'BotB']
+  })
+})
+
+test('a cushion debug log writer failure does not suppress the final reply', () => {
+  const fixture = createService()
+  fixture.service.bot.entity = { position: { x: 0, y: 64, z: 0 } }
+  fixture.service.bot.entities = {
+    1: { id: 1, name: 'cushion', position: { x: 1, y: 64, z: 0 } }
+  }
+  fixture.service.cushionDebugWriter = () => { throw new Error('log unavailable') }
+
+  fixture.service.handleIncoming('Admin', '!调试 检测坐垫', 'whisper', { channel: 'private' })
+
+  assert.match(fixture.sent.join(' '), /1 个坐垫/)
+  assert.match(fixture.sent.join(' '), /1,64,0/)
+})
+
+test('non-admin cushion debug is ignored without scanning or replying', () => {
+  const fixture = createService({ admin: false })
+  let scans = 0
+  fixture.service.bot.entity = { position: { x: 0, y: 64, z: 0 } }
+  fixture.service.bot.entities = new Proxy({}, {
+    ownKeys: () => {
+      scans++
+      return []
+    }
+  })
+
+  fixture.service.handleIncoming('Admin', '!调试 检测坐垫', 'chat', { channel: 'public' })
+  fixture.service.handleIncoming('Admin', '!调试 检测坐垫', 'whisper', { channel: 'private' })
+
+  assert.equal(scans, 0)
+  assert.deepEqual(fixture.sent, [])
+})
