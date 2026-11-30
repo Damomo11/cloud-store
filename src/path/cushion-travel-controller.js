@@ -56,9 +56,11 @@ class CushionTravelController {
     this.now = now
     this.sleep = sleep
     this.mountTimeoutMs = finiteRange(settings.mountTimeoutMs, 1500, 1, 60000)
+    this.landingTimeoutMs = finiteRange(settings.landingTimeoutMs, 500, 1, 5000)
     this.lateMountGraceMs = finiteRange(settings.lateMountGraceMs, 1000, 1, 60000)
     this.dismountTimeoutMs = finiteRange(settings.dismountTimeoutMs, 800, 1, 60000)
     this.dismountAttempts = Math.floor(finiteRange(settings.dismountAttempts, 2, 1, 2))
+    this.maxHops = Math.floor(finiteRange(settings.maxHops, 128, 1, 128))
     this.progressEpsilon = finiteRange(settings.progressEpsilon, 0.05, 0, 6)
     this.pacer = new CushionClickPacer({
       intervalMs: settings.clickIntervalMs,
@@ -72,7 +74,7 @@ class CushionTravelController {
     return String(this.bot.game?.dimension ?? this.bot.game?.dimensionName ?? 'unknown')
   }
 
-  approach ({ target, maxHops = 1, arrivalRadius = 2 } = {}) {
+  approach ({ target, maxHops = this.maxHops, arrivalRadius = 2 } = {}) {
     return this.runApproach({ target, maxHops, arrivalRadius })
   }
 
@@ -103,7 +105,7 @@ class CushionTravelController {
     }
     this.active = state
     const radius = finiteRange(arrivalRadius, 2, 0, 6)
-    const hopLimit = Math.floor(finiteRange(maxHops, 1, 1, 1))
+    const hopLimit = Math.floor(finiteRange(maxHops, this.maxHops, 1, 128))
     let outcome = 'exhausted'
     let reason = 'HOP_LIMIT'
 
@@ -128,6 +130,11 @@ class CushionTravelController {
         const transition = await this.performHop(candidate, state)
         if (!transition.ok) {
           reason = transition.reason
+          break
+        }
+        if (distanceBetween(this.bot.entity.position, cleanTarget) <= radius) {
+          outcome = 'arrived'
+          reason = ''
           break
         }
       }
@@ -257,15 +264,33 @@ class CushionTravelController {
     }
   }
 
-  acceptMount (candidate, state) {
+  async acceptMount (candidate, state) {
     const previous = state.currentLease
-    if (previous && previous.key !== candidate.lease.key) {
+    state.currentLease = candidate.lease
+    if (!await this.waitForLanding(candidate, state)) {
+      return {
+        ok: false,
+        reason: this.checkpoint() ? 'CANCELLED' : 'CUSHION_LANDING_TIMEOUT'
+      }
+    }
+    if (previous && previous !== candidate.lease) {
       this.leaseRegistry.release(previous)
       state.leases.delete(previous.key)
     }
-    state.currentLease = candidate.lease
     state.hops++
     return { ok: true, reason: '' }
+  }
+
+  async waitForLanding (candidate, state) {
+    const deadline = this.now() + this.landingTimeoutMs
+    while (this.now() < deadline) {
+      if (this.checkpoint()) return false
+      if (Number(this.bot.vehicle?.id) !== Number(candidate.entity.id)) return false
+      if (distanceBetween(this.bot.entity?.position, candidate.entity.position) <= 1.75) return true
+      await this.sleep(Math.min(20, Math.max(1, deadline - this.now())))
+    }
+    return Number(this.bot.vehicle?.id) === Number(candidate.entity.id) &&
+      distanceBetween(this.bot.entity?.position, candidate.entity.position) <= 1.75
   }
 
   async validateCandidate (candidate) {

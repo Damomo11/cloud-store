@@ -57,7 +57,7 @@ test('cushion mode attempts one confirmed hop then uses pathfinder from the real
 
   assert.deepEqual(calls, [{
     target: { x: 10, y: 64, z: 0 },
-    maxHops: 1,
+    maxHops: f.config.travel.cushion.maxHops,
     arrivalRadius: 2
   }])
   assert.deepEqual(f.pathCalls, [{ x: 11, y: 64, z: 0 }])
