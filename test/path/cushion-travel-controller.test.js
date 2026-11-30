@@ -430,10 +430,13 @@ test('a leased closer final cushion is skipped in favor of a farther available c
   assert.equal(result.dismounted, true)
 })
 
-test('same entity id at a new coordinate is rejected before use', async () => {
+test('a refreshed cushion entity is rejected before use', async () => {
   const f = createControllerFixture()
   f.bot.lookAt = async () => {
-    f.bot.entities[1].position.x = 8
+    f.bot.entities[1] = {
+      ...f.bot.entities[1],
+      position: { ...f.bot.entities[1].position, x: 5 }
+    }
   }
   let clicks = 0
   f.bot.useOn = () => { clicks++ }
@@ -444,6 +447,74 @@ test('same entity id at a new coordinate is rejected before use', async () => {
   assert.equal(result.outcome, 'exhausted')
   assert.equal(result.reason, 'CUSHION_ENTITY_CHANGED')
   assert.equal(f.registry.leases.size, 0)
+})
+
+test('a cushion coordinate mutation within interaction radius is rejected before clicking', async () => {
+  const f = createControllerFixture()
+  f.bot.lookAt = async () => {
+    f.bot.entities[1].position.x = 5
+  }
+  let clicks = 0
+  f.bot.useOn = () => { clicks++ }
+
+  const result = await f.controller.approach({ target: { x: 14, y: 64, z: 0 }, maxHops: 1 })
+
+  assert.equal(clicks, 0)
+  assert.equal(result.reason, 'CUSHION_ENTITY_CHANGED')
+  assert.equal(f.registry.leases.size, 0)
+})
+
+test('an in-place cushion id mutation is rejected before clicking', async () => {
+  const f = createControllerFixture()
+  f.bot.lookAt = async () => {
+    const entity = f.bot.entities[1]
+    entity.id = 99
+  }
+  let clicks = 0
+  f.bot.useOn = () => { clicks++ }
+
+  const result = await f.controller.approach({ target: { x: 14, y: 64, z: 0 }, maxHops: 1 })
+
+  assert.equal(clicks, 0)
+  assert.equal(result.reason, 'CUSHION_ENTITY_CHANGED')
+  assert.equal(f.registry.leases.size, 0)
+})
+
+test('a cushion mutated during the pacer wait is rejected before clicking and releases its leases', async () => {
+  const clock = { value: 0 }
+  let mutated = false
+  let f
+  f = createControllerFixture({
+    now: () => clock.value,
+    sleep: async ms => {
+      clock.value += ms
+      if (ms >= 200 && !mutated) {
+        mutated = true
+        f.bot.entities[2].position.x = 7
+      }
+    }
+  })
+  f.bot.entities = {
+    1: { id: 1, name: 'cushion', position: { x: 4, y: 64, z: 0 } },
+    2: { id: 2, name: 'cushion', position: { x: 8, y: 64, z: 0 } },
+    3: { id: 3, name: 'cushion', position: { x: 14, y: 64, z: 0 } }
+  }
+  let clicks = 0
+  f.bot.useOn = entity => {
+    clicks++
+    f.bot.vehicle = entity
+    f.bot.entity.position = { ...entity.position }
+    f.bot.emit('mount')
+  }
+
+  const result = await f.controller.approach({ target: { x: 20, y: 64, z: 0 }, maxHops: 3 })
+
+  assert.equal(mutated, true)
+  assert.equal(clicks, 1)
+  assert.equal(result.reason, 'CUSHION_ENTITY_CHANGED')
+  assert.equal(f.registry.leases.size, 0)
+  assert.equal(f.bot.vehicle, null)
+  assert.equal(f.controller.active, null)
 })
 
 test('a late mount is Shift-removed before fallback pathfinding begins', async () => {

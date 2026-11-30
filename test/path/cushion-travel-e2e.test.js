@@ -6,6 +6,8 @@ const { EventEmitter } = require('node:events')
 const Warehouse = require('../../src/warehouse')
 const { DEFAULT_CONFIG } = require('../../src/config')
 const { CushionLeaseRegistry, cushionLeaseKey } = require('../../src/path/cushion-lease-registry')
+const minecraftData = require('minecraft-data')(DEFAULT_CONFIG.server.version)
+const Vec3 = require('vec3')
 
 function createBot (username, position = { x: 1, y: 65, z: 0 }) {
   const bot = new EventEmitter()
@@ -17,6 +19,7 @@ function createBot (username, position = { x: 1, y: 65, z: 0 }) {
     2: { id: 2, name: 'cushion', position: { x: 13, y: 65, z: 0 } }
   }
   bot.vehicle = null
+  bot.controlCalls = []
   bot.pathfinder = { cancelNow: reason => { bot.pathfinderCalls.push(['cancelNow', reason]) } }
   bot.pathfinderCalls = []
   bot.lookAt = async () => {}
@@ -26,6 +29,7 @@ function createBot (username, position = { x: 1, y: 65, z: 0 }) {
     bot.emit('mount')
   }
   bot.setControlState = (state, enabled) => {
+    bot.controlCalls.push([state, enabled])
     if (state === 'sneak' && enabled && bot.vehicle) {
       bot.vehicle = null
       bot.emit('dismount')
@@ -64,6 +68,10 @@ test('Warehouse cushion travel completes real hops, residual pathing, safe openi
 
   assert.deepEqual(pathCalls, [{ x: 14, y: 65, z: 0, from: { x: 13, y: 65, z: 0 } }])
   assert.deepEqual(bot.entity.position, { x: 14, y: 65, z: 0 })
+  assert.deepEqual(bot.controlCalls, [
+    ['sneak', true],
+    ['sneak', false]
+  ])
   const firstRoute = JSON.parse(logs[0].slice('[cushion-travel] '.length))
   assert.equal(firstRoute.hops, 2)
   assert.equal(firstRoute.clicks, 2)
@@ -101,10 +109,21 @@ test('Warehouse cushion travel completes real hops, residual pathing, safe openi
   const pathLogs = []
   const pathCallsOnly = []
   const { warehouse: pathWarehouse } = createWarehouse(pathBot, new CushionLeaseRegistry(), pathLogs, pathCallsOnly)
+  pathWarehouse.setupMovements = Warehouse.prototype.setupMovements.bind(pathWarehouse)
+  pathBot.registry = minecraftData
+  pathBot.pathfinder.setMovements = movements => { pathBot.pathfinder.movements = movements }
+  pathBot.entity.position = new Vec3(1, 65, 0)
+  pathBot.pathfinder.goto = async goal => {
+    pathBot.pathfinderCalls.push(['goto', goal.constructor.name, goal.x, goal.y, goal.z])
+    pathBot.entity.position = new Vec3(goal.x, goal.y, goal.z)
+  }
+  pathWarehouse.gotoGoalWithRecovery = Warehouse.prototype.gotoGoalWithRecovery.bind(pathWarehouse)
   await pathWarehouse.gotoNear(20, 65, 0)
-  assert.deepEqual(pathCallsOnly, [{ x: 14, y: 65, z: 0, from: { x: 1, y: 65, z: 0 } }])
   assert.equal(pathLogs.length, 0)
-  assert.equal(pathBot.pathfinderCalls.length, 0)
+  assert.deepEqual(pathBot.pathfinderCalls, [
+    ['goto', 'GoalBlock', 14, 65, 0]
+  ])
+  assert.equal(pathBot.pathfinder.movements?.canDig, false)
   assert.equal(pathWarehouse.cushionTravel, null)
 })
 
