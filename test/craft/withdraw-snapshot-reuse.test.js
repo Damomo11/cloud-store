@@ -11,7 +11,7 @@ const StoreDb = require('../../src/db')
 const ItemCatalog = require('../../src/itemCatalog')
 const { DEFAULT_CONFIG } = require('../../src/config')
 
-function fixture ({ mutateRevision = false, sendContent = true, rejectTransfer = false, dirtyCraftSlot = false, afterOpen } = {}) {
+function fixture ({ mutateRevision = false, sendContent = true, rejectTransfer = false, dirtyCraftSlot = false, beforeOpen, afterOpen } = {}) {
   const config = structuredClone(DEFAULT_CONFIG)
   config.server.version = '1.21.11'
   config.timing.containerSettleMs = 0
@@ -56,6 +56,7 @@ function fixture ({ mutateRevision = false, sendContent = true, rejectTransfer =
   let openCalls = 0
   warehouse.openContainerAt = async () => {
     openCalls++
+    beforeOpen?.(bot, openCalls)
     bot._client.emit('open_window', { windowId: server.id, inventoryType: server.type, windowTitle: 'Barrel' })
     emitContent()
     const opened = bot.currentWindow
@@ -116,6 +117,66 @@ test('craft batch stops after one reread when the target barrel window is still 
     assert.equal(f.openCalls, 2)
     assert.deepEqual(f.bot.inventory.items(), [])
     assert.equal(f.db.listChestSlots().find(row => row.slot === 0).amount, 12)
+    assert.equal(f.bot.currentWindow, null)
+    assert.deepEqual(f.listenerCounts(), f.initialListeners)
+  } finally { f.db.close() }
+})
+
+test('craft batch refreshes only the stable target barrel record when the ledger drifted', async () => {
+  const f = fixture({
+    beforeOpen: bot => {
+      const Item = require('prismarine-item')(bot.registry)
+      f.server.updateSlot(0, new Item(bot.registry.itemsByName.stone.id, 8))
+      f.server.updateSlot(1, new Item(bot.registry.itemsByName.dirt.id, 2))
+    }
+  })
+  try {
+    const unrelated = { chestId: 'other', x: 1, y: 64, z: 0, blockName: 'barrel' }
+    f.db.upsertChest(unrelated)
+    f.db.replaceChestSlots(unrelated.chestId, [{ ...f.catalog.fromItemIdAmount('minecraft:dirt', 3), slot: 0 }])
+    await assert.rejects(f.warehouse.withdrawCraftBatchAllocationsLocked([{
+      itemKey: f.stoneKey,
+      amount: 4,
+      displayName: '石头'
+    }], { requireServerEvidence: true, operationId: 'craft:test' }), error => {
+      assert.equal(error.uncertainTransfer, true)
+      assert.equal(error.recoveryChestDiff.chestId, 'source')
+      assert.deepEqual(error.recoveryChestDiff.missing.map(item => [item.itemId, item.amount]), [['minecraft:stone', 4]])
+      assert.deepEqual(error.recoveryChestDiff.extra.map(item => [item.itemId, item.amount]), [['minecraft:dirt', 2]])
+      assert.deepEqual(error.recoveryChestDiff.addedToMomo.map(item => [item.itemId, item.amount]), [['minecraft:dirt', 2]])
+      assert.deepEqual(error.recoveryChestDiff.removedFromMomo, [])
+      assert.deepEqual(error.recoveryChestDiff.unresolved.map(item => [item.itemId, item.amount]), [['minecraft:stone', 4]])
+      return true
+    })
+    assert.equal(f.openCalls, 2)
+    assert.deepEqual(f.bot.inventory.items(), [])
+    assert.equal(f.db.listChestSlots().find(row => row.chestId === 'source' && row.slot === 0).amount, 8)
+    assert.equal(f.db.listChestSlots().find(row => row.chestId === 'source' && row.slot === 1).amount, 2)
+    assert.equal(f.db.listChestSlots().find(row => row.chestId === 'other' && row.slot === 0).amount, 3)
+    assert.equal(f.bot.currentWindow, null)
+    assert.deepEqual(f.listenerCounts(), f.initialListeners)
+  } finally { f.db.close() }
+})
+
+test('craft batch rolls back the target barrel refresh when reconciliation fails', async () => {
+  const f = fixture({
+    beforeOpen: bot => {
+      const Item = require('prismarine-item')(bot.registry)
+      f.server.updateSlot(0, new Item(bot.registry.itemsByName.stone.id, 8))
+      f.server.updateSlot(1, new Item(bot.registry.itemsByName.dirt.id, 2))
+    }
+  })
+  try {
+    f.db.reconcileTotalsToMomoAllowed = () => { throw new Error('注入对账失败') }
+    await assert.rejects(f.warehouse.withdrawCraftBatchAllocationsLocked([{
+      itemKey: f.stoneKey,
+      amount: 4,
+      displayName: '石头'
+    }], { requireServerEvidence: true, operationId: 'craft:test' }), /注入对账失败/)
+    assert.equal(f.openCalls, 2)
+    assert.deepEqual(f.bot.inventory.items(), [])
+    assert.deepEqual(f.db.listChestSlots().filter(row => row.chestId === 'source')
+      .map(row => [row.slot, row.amount]), [[0, 12]])
     assert.equal(f.bot.currentWindow, null)
     assert.deepEqual(f.listenerCounts(), f.initialListeners)
   } finally { f.db.close() }
