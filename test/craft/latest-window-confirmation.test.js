@@ -160,6 +160,132 @@ test('a placement click accepts the server-derived crafting preview update', asy
   assert.ok(f.events.some(entry => entry.event === 'executor.window_click_confirmed'))
 })
 
+test('a placement click accepts an unchanged offhand refresh after full confirmation', async () => {
+  const f = fixture(true, { table: true, resyncInvalidatedConfirmation: true })
+  f.accepted.carriedItem = Item.toNotch(new Item(registry.itemsByName.stone.id, 1))
+  f.bot._client.write = () => {
+    f.emit(f.accepted)
+    f.bot._client.emit('set_slot', { windowId: 0, slot: 45, item: Item.toNotch(null) })
+  }
+
+  await f.click(f.window, f.source, 0, 0, () => {})
+
+  assert.equal(f.window.slots[f.source], null)
+  assert.equal(f.window.selectedItem.name, 'stone')
+  assert.ok(f.events.some(entry => entry.event === 'executor.window_click_confirmed'))
+  assert.equal(f.events.some(entry => entry.event === 'executor.window_confirmation_invalidated'), false)
+})
+
+test('a recovery deposit click accepts an unchanged offhand refresh after full confirmation', async () => {
+  const f = fixture(true, { resyncInvalidatedConfirmation: true })
+  f.bot._client.write = () => {
+    f.emit(f.accepted)
+    f.bot._client.emit('set_slot', { windowId: 0, slot: 45, item: Item.toNotch(null) })
+  }
+
+  await f.click(f.window, f.source, 0, 1, () => {},
+    (slots, cursor) => !cursor && !slots[f.source] && slots[0]?.name === 'stone')
+
+  assert.equal(f.window.slots[f.source], null)
+  assert.ok(f.events.some(entry => entry.event === 'executor.window_click_confirmed'))
+  assert.equal(f.events.some(entry => entry.event === 'executor.window_confirmation_invalidated'), false)
+})
+
+for (const [label, event, packet] of [
+  ['direct inventory', 'set_slot', { windowId: -2, slot: 40, item: notch(null) }],
+  ['player inventory', 'set_player_inventory', { slotId: 40, contents: notch(null) }]
+]) {
+  test(`a placement click accepts an unchanged ${label} offhand refresh`, async () => {
+    const f = fixture(true, { table: true })
+    f.accepted.carriedItem = Item.toNotch(new Item(registry.itemsByName.stone.id, 1))
+    f.bot._client.write = () => {
+      f.emit(f.accepted)
+      f.bot._client.emit(event, packet)
+    }
+
+    await f.click(f.window, f.source, 0, 0, () => {})
+
+    assert.ok(f.events.some(entry => entry.event === 'executor.window_click_confirmed'))
+    assert.equal(f.events.some(entry => entry.event === 'executor.window_confirmation_invalidated'), false)
+  })
+}
+
+test('a placement click rejects an offhand change before a later matching full confirmation', async () => {
+  const f = fixture(true, { table: true })
+  const offhand = new Item(registry.itemsByName.stone.id, 1)
+  f.bot.inventory.updateSlot(45, offhand)
+  f.accepted.carriedItem = Item.toNotch(offhand)
+  f.bot._client.write = () => {
+    f.bot._client.emit('set_slot', { windowId: 0, slot: 45, item: notch(null) })
+    f.emit(f.accepted)
+  }
+
+  await assert.rejects(f.click(f.window, f.source, 0, 0, () => {}), { recoveryRequired: true })
+})
+
+test('a changed offhand in a player refresh cannot be hidden by a later matching click confirmation', async () => {
+  const f = fixture(true, { table: true })
+  const offhand = new Item(registry.itemsByName.stone.id, 1)
+  f.bot.inventory.updateSlot(45, offhand)
+  f.accepted.carriedItem = Item.toNotch(offhand)
+  f.bot._client.write = () => {
+    f.emit(playerRefresh(f))
+    f.emit(f.accepted)
+  }
+
+  await assert.rejects(f.click(f.window, f.source, 0, 0, () => {}), { recoveryRequired: true })
+})
+
+for (const [label, item] of [
+  ['changed', notch(null)],
+  ['malformed', { itemCount: 0, unexpected: true }]
+]) {
+  test(`a placement click rejects a ${label} offhand refresh after full confirmation`, async () => {
+    const f = fixture(true, { table: true })
+    const offhand = new Item(registry.itemsByName.stone.id, 1)
+    f.bot.inventory.updateSlot(45, offhand)
+    f.accepted.carriedItem = Item.toNotch(offhand)
+    f.bot._client.write = () => {
+      f.emit(f.accepted)
+      f.bot._client.emit('set_slot', { windowId: 0, slot: 45, item })
+    }
+
+    await assert.rejects(f.click(f.window, f.source, 0, 0, () => {}), { recoveryRequired: true })
+  })
+}
+
+test('a player refresh preserves click confirmation when the occupied offhand is unchanged', async () => {
+  const f = fixture(true, { table: true })
+  const offhand = new Item(registry.itemsByName.stone.id, 1)
+  f.bot.inventory.updateSlot(45, offhand)
+  f.accepted.carriedItem = Item.toNotch(offhand)
+  const update = playerRefresh(f)
+  update.items[45] = Item.toNotch(offhand)
+  f.bot._client.write = () => {
+    f.emit(f.accepted)
+    f.emit(update)
+  }
+
+  await f.click(f.window, f.source, 0, 0, () => {})
+
+  assert.ok(f.events.some(entry => entry.event === 'executor.window_click_confirmed'))
+})
+
+test('a player refresh accepts a component-padded empty offhand value', async () => {
+  const f = fixture(true, { table: true })
+  f.accepted.carriedItem = Item.toNotch(new Item(registry.itemsByName.stone.id, 1))
+  const update = playerRefresh(f)
+  update.items[45] = Item.toNotch(null)
+  f.bot._client.write = () => {
+    f.emit(f.accepted)
+    f.emit(update)
+  }
+
+  await f.click(f.window, f.source, 0, 0, () => {})
+
+  assert.ok(f.events.some(entry => entry.event === 'executor.window_click_confirmed'))
+})
+
 test('a placement click still rejects a changed inventory slot after confirmation', async () => {
   const f = fixture(true, { table: true })
   f.bot._client.write = () => setImmediate(() => {
@@ -196,6 +322,38 @@ test('close can accept a fresh full response after a superseding cursor delta', 
   }
   assert.equal(await f.click.close(f.window), true)
   assert.equal(f.bot._client.listenerCount('set_cursor_item'), 0)
+})
+
+test('close confirmation accepts an unchanged occupied offhand', async () => {
+  const f = fixture(true, { table: true })
+  const offhand = new Item(registry.itemsByName.stone.id, 1)
+  f.bot.inventory.updateSlot(45, offhand)
+  const packet = { windowId: 0, stateId: 2, items: f.window.slots.map(notch), carriedItem: notch(null) }
+  packet.items[45] = Item.toNotch(offhand)
+  f.bot._client.write = () => f.emit(packet)
+
+  assert.equal(await f.click.close(f.window), true)
+})
+
+test('close confirmation rejects a changed occupied offhand in the full response', async () => {
+  const f = fixture(true, { table: true })
+  f.bot.inventory.updateSlot(45, new Item(registry.itemsByName.stone.id, 1))
+  const packet = { windowId: 0, stateId: 2, items: f.window.slots.map(notch), carriedItem: notch(null) }
+  f.bot._client.write = () => f.emit(packet)
+
+  assert.equal(await f.click.close(f.window), false)
+})
+
+test('close confirmation cannot accept an offhand change hidden by a later full response', async () => {
+  const f = fixture(true, { table: true })
+  f.bot.inventory.updateSlot(45, new Item(registry.itemsByName.stone.id, 1))
+  const packet = { windowId: 0, stateId: 2, items: f.window.slots.map(notch), carriedItem: notch(null) }
+  f.bot._client.write = () => {
+    f.bot._client.emit('set_player_inventory', { slotId: 40, contents: notch(null) })
+    f.emit(packet)
+  }
+
+  assert.equal(await f.click.close(f.window), false)
 })
 
 for (const container of [false, true]) {

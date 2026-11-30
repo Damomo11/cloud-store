@@ -60,18 +60,21 @@ function containerSnapshot (container, catalog, bot) {
   }
 }
 
-function repeatsPlayerState (packet, rawSlots, rawCarried, container) {
+function repeatsPlayerState (packet, rawSlots, rawCarried, container, rawOffhand = null) {
   const start = container?.inventoryStart
   const end = container?.inventoryEnd
   const items = packet?.items ?? packet?.slots
   if (!Number.isInteger(start) || start <= 0 || end - start !== 36 || rawSlots?.length !== end ||
       !Array.isArray(items) || items.length !== 46 || !sameModernSlot(packet.carriedItem, rawCarried)) return false
   // Window 0 also contains the crafting grid, equipment and offhand. The
-  // barrel does not describe those slots, so accept only an empty extra area.
+  // barrel omits that area; require empty extra slots and retain the offhand
+  // only when the caller supplied its exact opening protocol value.
   for (let slot = 0; slot < items.length; slot++) {
     const item = items[slot]
-    if (slot < 9 || slot === 45) {
+    if (slot < 9) {
       if (!isEmptySlot(item)) return false
+    } else if (slot === 45) {
+      if (rawOffhand ? !sameModernOffhand(item, rawOffhand) : !emptyModernSlotPadding(item)) return false
     } else if (!sameModernSlot(item, rawSlots[start + slot - 9])) return false
   }
   return true
@@ -83,8 +86,21 @@ function validModernSlot (item) {
     (item.itemCount !== 0 || isEmptySlot(item))
 }
 
+function emptyModernSlotPadding (item) {
+  return !!item && typeof item === 'object' && !Array.isArray(item) && item.itemCount === 0 &&
+    Object.keys(item).every(key => ['itemCount', 'components', 'removeComponents'].includes(key)) &&
+    (item.components === undefined || (Array.isArray(item.components) && item.components.length === 0)) &&
+    (item.removeComponents === undefined ||
+      (Array.isArray(item.removeComponents) && item.removeComponents.length === 0))
+}
+
 function sameModernSlot (item, expected) {
   return validModernSlot(item) && isDeepStrictEqual(item, expected)
+}
+
+function sameModernOffhand (item, expected) {
+  return (emptyModernSlotPadding(item) && emptyModernSlotPadding(expected)) ||
+    sameModernSlot(item, expected)
 }
 
 async function openServerContainer (warehouse, chest, catalog, bot, options = {}) {
