@@ -341,7 +341,15 @@ function launchBot (state) {
   let lastDisconnectReason = ''
   const acceptedResourcePacks = new Set()
 
-  const warehouse = new Warehouse(bot, db, catalog, launchConfig, taskPool.warehouseMutex, taskPool.warehouseState)
+  const warehouse = new Warehouse(
+    bot,
+    db,
+    catalog,
+    launchConfig,
+    taskPool.warehouseMutex,
+    taskPool.warehouseState,
+    taskPool.cushionLeaseRegistry
+  )
   const service = new CloudStoreService(bot, db, catalog, warehouse, launchConfig, taskPool, subscriptions)
   // 26.x 会话按协商版本切换物品字典时，同步替换 warehouse/service 的 catalog 实例。
   // createBot 内的 login 处理器只更新 db——不替换的话 servux 的数字 id 转换、指纹

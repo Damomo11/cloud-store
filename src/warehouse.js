@@ -1,5 +1,8 @@
 const { GoalBlock, GoalNear } = require('mineflayer-pathfinder').goals
 const warehouseMovements = require('./warehouseMovements')
+const { distanceBetween } = require('./path/cushion-candidate-planner')
+const { CushionLeaseRegistry } = require('./path/cushion-lease-registry')
+const { CushionTravelController } = require('./path/cushion-travel-controller')
 const Vec3 = require('vec3')
 const { sleep, sumBy, notchYawDeg, notchPitchDeg } = require('./utils')
 const { logLocalError } = require('./localErrorLog')
@@ -11,13 +14,18 @@ const { planCraftChestRoute } = require('./craft/withdraw-route')
 const { ServuxClient } = require('./servux')
 
 class Warehouse {
-  constructor (bot, db, catalog, config, warehouseMutex = null, warehouseState = null) {
+  constructor (bot, db, catalog, config, warehouseMutex = null, warehouseState = null, cushionLeaseRegistry = null) {
     this.bot = bot
     this.db = db
     this.catalog = catalog
     this.config = config
     this.warehouseMutex = warehouseMutex
     this.warehouseState = warehouseState || { revision: 0, chestRevisions: new Map() }
+    this.cushionLeaseRegistry = cushionLeaseRegistry || new CushionLeaseRegistry({
+      ttlMs: config.travel?.cushion?.leaseTtlMs
+    })
+    this.cushionMovementEnabled = false
+    this.cushionTravel = null
     // 桶级租约：存桶段允许多只 bot 并行（各存各的桶）。租约登记在共享
     // warehouseState 上，选桶（锁内）时跳过他 bot 正在存的桶，杜绝撞桶。
     if (!this.warehouseState.barrelLeases) this.warehouseState.barrelLeases = new Map()
@@ -3821,6 +3829,31 @@ class Warehouse {
     await this.gotoNear(chest.x, chest.y, chest.z)
   }
 
+  ensureCushionTravel () {
+    if (!this.cushionTravel) {
+      this.cushionTravel = new CushionTravelController({
+        bot: this.bot,
+        botId: this.botId,
+        config: this.config,
+        leaseRegistry: this.cushionLeaseRegistry,
+        isEnabled: () => this.cushionMovementEnabled
+      })
+    }
+    return this.cushionTravel
+  }
+
+  setCushionMovementEnabled (enabled) {
+    const next = Boolean(enabled)
+    if (next) this.ensureCushionTravel()
+    this.cushionMovementEnabled = next
+    if (!next) this.abortCushionTravel('mode disabled')
+    return next
+  }
+
+  abortCushionTravel (reason = 'cancelled') {
+    this.cushionTravel?.abort?.(reason)
+  }
+
   isCylinderMode () {
     const mode = String(this.config.warehouse?.layoutMode || this.config.warehouse?.mode || 'normal').toLowerCase()
     return mode === 'cylinder'
@@ -4080,6 +4113,23 @@ class Warehouse {
 
   async gotoNear (x, y, z) {
     if (!this.bot.pathfinder) return
+    if (this.cushionMovementEnabled) {
+      const result = await this.ensureCushionTravel().approach({
+        target: { x, y, z },
+        maxHops: 1,
+        arrivalRadius: 2
+      })
+      if (this.bot.vehicle) {
+        const error = new Error('cushion vehicle remained attached; inventory movement is blocked')
+        error.code = 'CUSHION_DISMOUNT_FAILED'
+        throw error
+      }
+      if (distanceBetween(this.bot.entity.position, { x, y, z }) <= 2) return result
+    }
+    return this.gotoNearWithPathfinder(x, y, z)
+  }
+
+  async gotoNearWithPathfinder (x, y, z) {
     this.setupMovements()
     const candidates = this.getStandPositionsAround(x, y, z)
     this.debug(`stand candidates for ${x},${y},${z}: ${candidates.map(pos => this.describeGridPosition(pos)).join(' | ') || 'none'}`)
