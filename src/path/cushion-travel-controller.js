@@ -299,6 +299,9 @@ class CushionTravelController {
         reason: this.checkpoint() ? 'CANCELLED' : 'CUSHION_LANDING_TIMEOUT'
       }
     }
+    if (!this.leaseRegistry.renew(candidate.lease)) {
+      return { ok: false, reason: 'CUSHION_LEASE_LOST' }
+    }
     if (previous && previous !== candidate.lease) {
       this.leaseRegistry.release(previous)
       state.leases.delete(previous.key)

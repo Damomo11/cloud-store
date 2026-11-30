@@ -363,3 +363,134 @@ test('a leased closer final cushion is skipped in favor of a farther available c
   assert.equal(result.reason, 'HOP_LIMIT')
   assert.equal(result.dismounted, true)
 })
+
+test('same entity id at a new coordinate is rejected before use', async () => {
+  const f = createControllerFixture()
+  f.bot.lookAt = async () => {
+    f.bot.entities[1].position.x = 8
+  }
+  let clicks = 0
+  f.bot.useOn = () => { clicks++ }
+
+  const result = await f.controller.approach({ target: { x: 14, y: 64, z: 0 } })
+
+  assert.equal(clicks, 0)
+  assert.equal(result.outcome, 'exhausted')
+  assert.equal(result.reason, 'CUSHION_ENTITY_CHANGED')
+  assert.equal(f.registry.leases.size, 0)
+})
+
+test('a late mount is Shift-removed before fallback pathfinding begins', async () => {
+  const f = createControllerFixture({
+    mountTimeoutMs: 10,
+    lateMountGraceMs: 40,
+    dismountTimeoutMs: 20
+  })
+  f.bot.useOn = entity => {
+    setTimeout(() => {
+      f.bot.vehicle = entity
+      f.bot.emit('mount')
+    }, 20)
+  }
+
+  const result = await f.controller.approach({ target: { x: 14, y: 64, z: 0 } })
+
+  assert.equal(result.outcome, 'exhausted')
+  assert.equal(result.reason, 'CUSHION_LATE_MOUNT')
+  assert.equal(f.bot.vehicle, null)
+  assert.ok(f.controls.some(([state, enabled]) => state === 'sneak' && enabled === true))
+  assert.equal(f.registry.leases.size, 0)
+})
+
+test('duplicate mount events cannot acquire a second lease', async () => {
+  const f = createControllerFixture()
+  let clicks = 0
+  let renewals = 0
+  const renew = f.registry.renew.bind(f.registry)
+  f.registry.renew = lease => {
+    renewals++
+    return renew(lease)
+  }
+  f.bot.useOn = entity => {
+    clicks++
+    f.bot.vehicle = entity
+    setTimeout(() => {
+      f.bot.emit('mount')
+      setTimeout(() => f.bot.emit('mount'), 1)
+      setTimeout(() => {
+        f.bot.entity.position = { ...entity.position }
+      }, 5)
+    }, 0)
+  }
+
+  const result = await f.controller.approach({ target: { x: 14, y: 64, z: 0 }, maxHops: 1 })
+
+  assert.equal(result.hops, 1)
+  assert.equal(clicks, 1)
+  assert.equal(renewals, 1)
+  assert.equal(f.bot.vehicle, null)
+  assert.equal(f.registry.leases.size, 0)
+})
+
+test('an unconfirmed Shift dismount throws and keeps the caller from inventory work', async () => {
+  const clock = { value: 0 }
+  const registry = new CushionLeaseRegistry({ ttlMs: 10, now: () => clock.value })
+  const f = createControllerFixture({ registry, dismountTimeoutMs: 5, dismountAttempts: 2 })
+  f.bot.useOn = entity => {
+    f.bot.vehicle = entity
+    f.bot.entity.position = { ...entity.position }
+    f.bot.emit('mount')
+  }
+  f.bot.setControlState = () => {}
+  let inventoryCalls = 0
+
+  await assert.rejects(
+    f.controller.approach({ target: { x: 14, y: 64, z: 0 } })
+      .then(() => { inventoryCalls++ }),
+    error => error.code === 'CUSHION_DISMOUNT_FAILED'
+  )
+  assert.equal(inventoryCalls, 0)
+  assert.equal(f.bot.vehicle?.name, 'cushion')
+  assert.equal(f.registry.leases.size, 1)
+  clock.value = 11
+  assert.equal(f.registry.prune(), 1)
+  assert.equal(f.registry.leases.size, 0)
+})
+
+test('one bot timeout does not affect another bot lease', async () => {
+  const registry = new CushionLeaseRegistry({ ttlMs: 5000 })
+  const otherLease = registry.tryAcquire({
+    ownerId: 'bot-b',
+    dimension: 'overworld',
+    x: 20,
+    y: 64,
+    z: 0
+  })
+  const f = createControllerFixture({ registry, mountTimeoutMs: 5, lateMountGraceMs: 5 })
+  f.bot.useOn = () => {}
+
+  await f.controller.approach({ target: { x: 14, y: 64, z: 0 } })
+
+  assert.equal(registry.leases.get(otherLease.key)?.id, otherLease.id)
+  assert.equal(registry.release(otherLease), true)
+})
+
+test('an expired mount lease fails safely and dismounts before route success', async () => {
+  const clock = { value: 0 }
+  const registry = new CushionLeaseRegistry({ ttlMs: 10, now: () => clock.value })
+  const f = createControllerFixture({ registry, now: () => clock.value })
+  f.bot.useOn = entity => {
+    f.bot.vehicle = entity
+    f.bot.entity.position = { ...entity.position }
+    f.bot.emit('mount')
+    clock.value = 11
+  }
+
+  const result = await f.controller.approach({ target: { x: 14, y: 64, z: 0 }, maxHops: 1 })
+
+  assert.equal(result.outcome, 'exhausted')
+  assert.equal(result.reason, 'CUSHION_LEASE_LOST')
+  assert.equal(result.dismounted, true)
+  assert.equal(f.bot.vehicle, null)
+  assert.equal(f.registry.leases.size, 0)
+})
