@@ -1030,6 +1030,25 @@ test('clearing a residual cushion restores sneak enabled before the route', asyn
   assert.equal(f.bot.controlState.sneak, true)
 })
 
+test('cleanup refuses to dismount a cushion entity the route never used', async () => {
+  const f = createControllerFixture()
+  const debug = f.controller.debug.bind(f.controller)
+  f.controller.debug = (state, event, fields) => {
+    debug(state, event, fields)
+    if (event === 'cleanup_start') {
+      f.bot.vehicle = { id: 99, name: 'cushion', position: { x: 0, y: 64, z: 0 } }
+    }
+  }
+
+  await assert.rejects(
+    f.controller.approach({ target: { x: 0, y: 64, z: 0 }, maxHops: 1 }),
+    error => error.code === 'CUSHION_VEHICLE_CONFLICT'
+  )
+
+  assert.equal(f.bot.vehicle?.id, 99)
+  assert.deepEqual(f.controls, [])
+})
+
 test('an existing non-cushion vehicle fails before the controller changes control state', async () => {
   const f = createControllerFixture()
   f.bot.vehicle = { id: 99, name: 'boat', position: { x: 0, y: 64, z: 0 } }

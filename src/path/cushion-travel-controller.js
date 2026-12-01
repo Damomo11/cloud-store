@@ -918,9 +918,20 @@ class CushionTravelController {
       leaseCount: state.leases.size
     })
     if (vehicle) {
+      const vehicleId = Number(vehicle.id)
       if (normalizeCushionName(vehicle.name) !== 'cushion') {
         cleanupError = cushionError('CUSHION_DISMOUNT_FAILED', 'unexpected vehicle remained after cushion travel')
         this.debugError(state, 'cleanup_vehicle_invalid', cleanupError)
+      } else if (!Number.isInteger(vehicleId) || !state.cushionEntityIds.has(vehicleId)) {
+        cleanupError = cushionError(
+          'CUSHION_VEHICLE_CONFLICT',
+          'cleanup refused a vehicle that was not used by this cushion route'
+        )
+        this.debugError(state, 'cleanup_vehicle_invalid', cleanupError)
+        this.debug(state, 'cleanup_vehicle_unowned', {
+          vehicle: this.vehicleSnapshot(),
+          ownedEntityIds: [...state.cushionEntityIds]
+        })
       } else {
         try {
           await this.dismountWithShift(state)
