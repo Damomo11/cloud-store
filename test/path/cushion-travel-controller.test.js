@@ -295,6 +295,34 @@ test('abort wakes an in-flight mount wait and still performs bounded cleanup', a
   assert.equal(summary.cancelReason, 'mode disabled')
 })
 
+test('cancellation observes a late mount and dismounts it before releasing the lease', async () => {
+  const f = createControllerFixture({
+    mountTimeoutMs: 200,
+    lateMountGraceMs: 40,
+    dismountTimeoutMs: 20
+  })
+  f.bot.useOn = entity => {
+    setTimeout(() => f.controller.abort('mode disabled'), 5)
+    setTimeout(() => {
+      f.bot.vehicle = entity
+      f.bot.emit('mount')
+    }, 15)
+  }
+
+  const result = await f.controller.approach({
+    target: { x: 14, y: 64, z: 0 },
+    maxHops: 1
+  })
+
+  assert.equal(result.outcome, 'exhausted')
+  assert.equal(result.reason, 'CANCELLED')
+  assert.equal(result.cancelReason, 'mode disabled')
+  assert.equal(result.dismounted, true)
+  assert.equal(f.bot.vehicle, null)
+  assert.equal(f.registry.leases.size, 0)
+  assert.ok(f.controls.some(([state, enabled]) => state === 'sneak' && enabled === true))
+})
+
 test('abort during click pacing prevents the pending click and releases resources', async () => {
   let f
   f = createControllerFixture({

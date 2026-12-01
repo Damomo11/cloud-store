@@ -571,7 +571,29 @@ class CushionTravelController {
       const first = await wait.promise
       wait.cancel()
       this.debug(state, 'mount_wait_result', { hop: hopNumber, result: first, key: candidate.key })
-      if (first === 'cancelled') return { ok: false, reason: 'CANCELLED' }
+      if (first === 'cancelled') {
+        this.debug(state, 'cancelled_mount_grace_start', {
+          hop: hopNumber,
+          key: candidate.key,
+          expectedEntityId: candidate.entityId,
+          timeoutMs: this.lateMountGraceMs
+        })
+        const cancelledWait = this.createMountWait(
+          candidate.entityId,
+          this.lateMountGraceMs,
+          state,
+          { observeCancel: false }
+        )
+        const cancelledResult = await cancelledWait.promise
+        cancelledWait.cancel()
+        this.debug(state, 'cancelled_mount_grace_result', {
+          hop: hopNumber,
+          result: cancelledResult,
+          key: candidate.key,
+          expectedEntityId: candidate.entityId
+        })
+        return { ok: false, reason: 'CANCELLED' }
+      }
       if (first === 'mounted') {
         this.debug(state, 'mount_confirmed', { hop: hopNumber, key: candidate.key, expectedEntityId: candidate.entityId })
         return this.acceptMount(candidate, state)
@@ -701,7 +723,7 @@ class CushionTravelController {
     return true
   }
 
-  createMountWait (targetId, timeoutMs, state) {
+  createMountWait (targetId, timeoutMs, state, { observeCancel = true } = {}) {
     let settle = () => {}
     let timer = null
     const finish = value => {
@@ -729,7 +751,7 @@ class CushionTravelController {
       }
       this.bot.on?.('mount', onMount)
       this.bot.on?.('entityAttach', onAttach)
-      state.wakeWaiters.add(onCancel)
+      if (observeCancel) state.wakeWaiters.add(onCancel)
       timer = setTimeout(() => finish('timeout'), timeoutMs)
     })
     return {
