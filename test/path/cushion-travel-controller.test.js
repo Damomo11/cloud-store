@@ -773,6 +773,54 @@ test('an unconfirmed Shift dismount throws and keeps the caller from inventory w
   assert.equal(f.registry.leases.size, 0)
 })
 
+test('a failure to clear sneak after dismount fails closed and retains the lease', async () => {
+  const f = createControllerFixture({ dismountAttempts: 1 })
+  f.bot.useOn = entity => {
+    f.bot.vehicle = entity
+    f.bot.entity.position = { ...entity.position }
+    f.bot.emit('mount')
+  }
+  f.bot.setControlState = (state, enabled) => {
+    f.controls.push([state, enabled])
+    if (state === 'sneak' && enabled && f.bot.vehicle) {
+      f.bot.vehicle = null
+      f.bot.emit('dismount')
+    }
+    if (state === 'sneak' && !enabled) throw new Error('control packet unavailable')
+  }
+
+  await assert.rejects(
+    f.controller.approach({ target: { x: 4, y: 64, z: 0 }, maxHops: 1 }),
+    error => error.code === 'CUSHION_DISMOUNT_FAILED' && /clear sneak/.test(error.message)
+  )
+
+  assert.equal(f.bot.vehicle, null)
+  assert.equal(f.registry.leases.size, 1)
+  assert.equal(f.controller.active, null)
+})
+
+test('a failure to enable sneak during dismount is normalized and retains the lease', async () => {
+  const f = createControllerFixture({ dismountAttempts: 1 })
+  f.bot.useOn = entity => {
+    f.bot.vehicle = entity
+    f.bot.entity.position = { ...entity.position }
+    f.bot.emit('mount')
+  }
+  f.bot.setControlState = (state, enabled) => {
+    f.controls.push([state, enabled])
+    if (state === 'sneak' && enabled) throw new Error('control packet unavailable')
+  }
+
+  await assert.rejects(
+    f.controller.approach({ target: { x: 4, y: 64, z: 0 }, maxHops: 1 }),
+    error => error.code === 'CUSHION_DISMOUNT_FAILED' && /Shift dismount failed/.test(error.message)
+  )
+
+  assert.equal(f.bot.vehicle?.name, 'cushion')
+  assert.equal(f.registry.leases.size, 1)
+  assert.equal(f.controller.active, null)
+})
+
 test('one bot timeout does not affect another bot lease', async () => {
   const registry = new CushionLeaseRegistry({ ttlMs: 5000 })
   const otherLease = registry.tryAcquire({
