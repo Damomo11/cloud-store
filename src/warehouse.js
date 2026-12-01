@@ -3955,9 +3955,14 @@ class Warehouse {
 
     for (const pos of candidates) {
       try {
-        await this.gotoWithMovements(new GoalBlock(pos.x, pos.y, pos.z), `cylinder stand ${this.describeGridPosition(pos)} for ${this.describeChest(chest)}`)
+        if (this.cushionMovementEnabled) {
+          await this.gotoNear(pos.x, pos.y, pos.z)
+        } else {
+          await this.gotoWithMovements(new GoalBlock(pos.x, pos.y, pos.z), `cylinder stand ${this.describeGridPosition(pos)} for ${this.describeChest(chest)}`)
+        }
         return true
       } catch (error) {
+        if (this.cushionMovementEnabled && error?.code === 'CUSHION_DISMOUNT_FAILED') throw error
         this.debug(`cylinder stand failed ${this.describeGridPosition(pos)}: ${error.message}`)
       }
     }
