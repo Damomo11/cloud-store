@@ -108,7 +108,6 @@ test('enabled cushion debug logs expose the complete hop and cleanup state', asy
     'cleanup_start',
     'dismount_confirmed',
     'lease_released',
-    'controls_cleared',
     'route_finish'
   ]) {
     assert.ok(events.has(event), `missing ${event}`)
@@ -151,6 +150,43 @@ test('a failing detailed cushion log writer cannot affect route execution or cle
   assert.equal(f.bot.vehicle, null)
   assert.equal(f.registry.leases.size, 0)
   assert.equal(f.logs.filter(line => line.startsWith('[cushion-travel] ')).length, 1)
+})
+
+test('cushion travel restores sneak without clearing unrelated control states', async () => {
+  const f = createControllerFixture()
+  f.bot.controlState = { forward: true, jump: true, sneak: true }
+  f.bot.getControlState = name => Boolean(f.bot.controlState[name])
+  f.bot.setControlState = (state, enabled) => {
+    f.controls.push([state, enabled])
+    f.bot.controlState[state] = enabled
+    if (state === 'sneak' && enabled && f.bot.vehicle) {
+      f.bot.vehicle = null
+      f.bot.emit('dismount')
+    }
+  }
+
+  await f.controller.approach({ target: { x: 4, y: 64, z: 0 }, maxHops: 1 })
+
+  assert.deepEqual(f.bot.controlState, { forward: true, jump: true, sneak: true })
+  assert.ok(f.controls.some(([state, enabled]) => state === 'sneak' && enabled === false))
+  assert.equal(f.controls.some(([state]) => state === 'clear'), false)
+})
+
+test('a cushion use cannot start while sneak cannot be cleared safely', async () => {
+  const f = createControllerFixture()
+  f.bot.controlState = { sneak: true }
+  f.bot.getControlState = state => Boolean(f.bot.controlState[state])
+  f.bot.setControlState = (state, enabled) => {
+    f.controls.push([state, enabled])
+    if (state === 'sneak' && !enabled) throw new Error('control packet unavailable')
+  }
+
+  const result = await f.controller.approach({ target: { x: 4, y: 64, z: 0 }, maxHops: 1 })
+
+  assert.equal(result.reason, 'CUSHION_CONTROL_FAILED')
+  assert.equal(f.clicks(), 0)
+  assert.equal(f.registry.leases.size, 0)
+  assert.equal(f.controller.active, null)
 })
 
 test('cushion debug distinguishes expired leases from active contention', async () => {

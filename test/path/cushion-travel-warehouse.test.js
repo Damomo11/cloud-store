@@ -189,6 +189,22 @@ test('a cancelled route in cushion mode blocks residual pathfinder', async () =>
   assert.deepEqual(f.pathCalls, [])
 })
 
+test('a cushion control preparation failure does not start residual pathfinder', async () => {
+  const f = createFixture()
+  f.warehouse.setCushionMovementEnabled(true)
+  f.warehouse.cushionTravel = {
+    approach: async () => ({ outcome: 'exhausted', reason: 'CUSHION_CONTROL_FAILED', dismounted: true }),
+    abort: () => {}
+  }
+
+  await assert.rejects(
+    f.warehouse.gotoNear(10, 64, 0),
+    error => error.code === 'CUSHION_CONTROL_FAILED'
+  )
+
+  assert.deepEqual(f.pathCalls, [])
+})
+
 test('turning cushion mode off may finish the current request with residual pathfinder', async () => {
   const f = createFixture()
   f.warehouse.setCushionMovementEnabled(true)

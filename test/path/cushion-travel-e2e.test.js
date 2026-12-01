@@ -19,6 +19,7 @@ function createBot (username, position = { x: 1, y: 65, z: 0 }) {
     2: { id: 2, name: 'cushion', position: { x: 13, y: 65, z: 0 } }
   }
   bot.vehicle = null
+  bot.controlState = {}
   bot.controlCalls = []
   bot.pathfinder = { cancelNow: reason => { bot.pathfinderCalls.push(['cancelNow', reason]) } }
   bot.pathfinderCalls = []
@@ -30,12 +31,14 @@ function createBot (username, position = { x: 1, y: 65, z: 0 }) {
   }
   bot.setControlState = (state, enabled) => {
     bot.controlCalls.push([state, enabled])
+    bot.controlState[state] = enabled
     if (state === 'sneak' && enabled && bot.vehicle) {
       bot.vehicle = null
       bot.emit('dismount')
     }
   }
   bot.clearControlStates = () => {}
+  bot.getControlState = state => Boolean(bot.controlState[state])
   return bot
 }
 
