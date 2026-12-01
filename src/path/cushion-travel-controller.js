@@ -222,6 +222,7 @@ class CushionTravelController {
       ...context,
       cancelledReason: '',
       clicks: 0,
+      cushionEntityIds: new Set(),
       currentLease: null,
       dimension,
       hops: 0,
@@ -331,7 +332,8 @@ class CushionTravelController {
       hops: state.hops,
       clicks: state.clicks,
       cancelReason: state.cancelledReason || null,
-      mountUnsettled: Boolean(state.unsettledMount)
+      mountUnsettled: Boolean(state.unsettledMount),
+      cushionEntityIds: [...state.cushionEntityIds]
     })
     this.logRoute({
       timestamp: new Date().toISOString(),
@@ -346,7 +348,9 @@ class CushionTravelController {
       outcome: result.outcome,
       fallbackPath: !cleanupError && !this.bot.vehicle && !result.mountUnsettled && result.outcome !== 'arrived',
       reason: result.reason,
-      cancelReason: result.cancelReason
+      cancelReason: result.cancelReason,
+      mountUnsettled: result.mountUnsettled,
+      cushionEntityIds: result.cushionEntityIds
     })
     this.debug(state, 'route_finish', {
       outcome: result.outcome,
@@ -356,6 +360,7 @@ class CushionTravelController {
       clicks: result.clicks,
       dismounted: result.dismounted,
       mountUnsettled: result.mountUnsettled,
+      cushionEntityIds: result.cushionEntityIds,
       fallbackPath: !cleanupError && !this.bot.vehicle && !result.mountUnsettled && result.outcome !== 'arrived',
       cleanupError: cleanupError ? cleanupError?.message || String(cleanupError) : null
     })
@@ -363,7 +368,17 @@ class CushionTravelController {
     return result
   }
 
-  makeResult ({ outcome, reason, start, end, hops, clicks, cancelReason = null, mountUnsettled = false }) {
+  makeResult ({
+    outcome,
+    reason,
+    start,
+    end,
+    hops,
+    clicks,
+    cancelReason = null,
+    mountUnsettled = false,
+    cushionEntityIds = []
+  }) {
     return {
       outcome,
       start,
@@ -373,6 +388,7 @@ class CushionTravelController {
       reason,
       cancelReason,
       mountUnsettled,
+      cushionEntityIds,
       dismounted: !this.bot.vehicle
     }
   }
@@ -561,6 +577,7 @@ class CushionTravelController {
             expectedEntityId: candidate.entityId,
             timeoutMs: this.mountTimeoutMs
           })
+          this.recordCushionOwnership(state, candidate.entityId, 'click')
           this.bot.useOn(candidate.entity)
           this.debug(state, 'click_sent', {
             hop: hopNumber,
@@ -846,6 +863,7 @@ class CushionTravelController {
     }
     state.leases.set(lease.key, lease)
     state.currentLease = lease
+    this.recordCushionOwnership(state, vehicle.id, 'existing_cushion')
     this.debug(state, 'existing_cushion_detected', {
       vehicle: this.vehicleSnapshot(),
       leaseKey: lease.key
@@ -859,6 +877,20 @@ class CushionTravelController {
       leaseKey: lease.key,
       leaseCount: state.leases.size
     })
+  }
+
+  recordCushionOwnership (state, entityId, stage) {
+    const id = Number(entityId)
+    if (!Number.isInteger(id) || id < 0) {
+      throw cushionError('CUSHION_VEHICLE_CONFLICT', 'cushion entity id is unavailable')
+    }
+    if (state.cushionEntityIds.has(id)) return false
+    state.cushionEntityIds.add(id)
+    this.debug(state, 'cushion_ownership_recorded', {
+      entityId: id,
+      stage
+    })
+    return true
   }
 
   prepareCushionUse (state) {
