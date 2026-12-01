@@ -773,6 +773,7 @@ class CushionTravelController {
       vehicle: this.vehicleSnapshot(),
       leaseKey: lease.key
     })
+    this.prepareCushionUse(state)
     await this.dismountWithShift(state)
     this.leaseRegistry.release(lease)
     state.leases.delete(lease.key)
