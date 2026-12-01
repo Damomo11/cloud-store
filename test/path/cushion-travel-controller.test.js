@@ -54,6 +54,37 @@ test('a completed route emits one structured summary with the confirmed landing'
   assert.equal(typeof record.elapsedMs, 'number')
 })
 
+test('a route records every cushion entity it clicks in order', async () => {
+  const f = createControllerFixture({ debugEnabled: true })
+
+  const result = await f.controller.approach({
+    target: { x: 14, y: 64, z: 0 },
+    maxHops: 3
+  })
+
+  assert.equal(result.outcome, 'arrived')
+  assert.deepEqual(result.cushionEntityIds, [1, 2, 3])
+  const summary = JSON.parse(f.logs[0].slice('[cushion-travel] '.length))
+  assert.deepEqual(summary.cushionEntityIds, [1, 2, 3])
+  const finish = f.debugLogs
+    .map(line => JSON.parse(line.slice('[cushion-travel-debug] '.length)))
+    .find(record => record.event === 'route_finish')
+  assert.deepEqual(finish.cushionEntityIds, [1, 2, 3])
+})
+
+test('a residual cushion explicitly taken over by the route is recorded as owned', async () => {
+  const f = createControllerFixture()
+  f.bot.vehicle = { id: 99, name: 'cushion', position: { x: 0, y: 64, z: 0 } }
+
+  const result = await f.controller.approach({
+    target: { x: 0, y: 64, z: 0 },
+    maxHops: 1
+  })
+
+  assert.equal(result.outcome, 'arrived')
+  assert.deepEqual(result.cushionEntityIds, [99])
+})
+
 test('cushion debug logs stay silent by default', async () => {
   const f = createControllerFixture()
 
