@@ -52,6 +52,38 @@ test('cushion lookAt uses a Mineflayer-compatible Vec3 before clicking', async (
   assert.equal(lookedAt.z, 0)
 })
 
+test('cushion selection respects the server entity interaction range', async () => {
+  const f = createControllerFixture({ debugEnabled: true })
+  f.bot.entity.attributes = {
+    'player.entity_interaction_range': { value: 3 }
+  }
+  f.bot.entities = {
+    1: { id: 1, name: 'cushion', position: { x: 5.5, y: 64, z: 0 } },
+    2: { id: 2, name: 'cushion', position: { x: 2.5, y: 64, z: 0 } }
+  }
+  const defaultUseOn = f.bot.useOn
+  let usedEntity = null
+  f.bot.useOn = entity => {
+    usedEntity = entity
+    return defaultUseOn(entity)
+  }
+
+  const result = await f.controller.approach({
+    target: { x: 8, y: 64, z: 0 },
+    maxHops: 1
+  })
+
+  assert.equal(result.hops, 1)
+  assert.equal(f.clicks(), 1)
+  assert.equal(usedEntity.id, 2)
+  const scan = f.debugLogs
+    .map(line => JSON.parse(line.slice('[cushion-travel-debug] '.length)))
+    .find(record => record.event === 'candidate_scan')
+  assert.equal(scan.interactionRange, 3)
+  assert.equal(scan.interactionRangeSource, 'player.entity_interaction_range')
+  assert.equal(scan.localCushions.interactionRange, 3)
+})
+
 test('a completed route emits one structured summary with the confirmed landing', async () => {
   const f = createControllerFixture()
 

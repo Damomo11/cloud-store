@@ -13,7 +13,13 @@ function createBot (username, position = { x: 1, y: 65, z: 0 }) {
   const bot = new EventEmitter()
   bot.username = username
   bot.game = { dimension: 'overworld' }
-  bot.entity = { id: Number(username.replace(/\D/g, '') || 1), position: { ...position } }
+  bot.entity = {
+    id: Number(username.replace(/\D/g, '') || 1),
+    position: { ...position },
+    attributes: {
+      'player.entity_interaction_range': { value: 6 }
+    }
+  }
   bot.entities = {
     1: { id: 1, name: 'cushion', position: { x: 7, y: 65, z: 0 } },
     2: { id: 2, name: 'cushion', position: { x: 13, y: 65, z: 0 } }
