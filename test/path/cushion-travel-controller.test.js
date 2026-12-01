@@ -857,6 +857,45 @@ test('a failure to enable sneak during dismount is normalized and retains the le
   assert.equal(f.controller.active, null)
 })
 
+test('a retry clears a residual cushion and releases its retained lease before planning', async () => {
+  const f = createControllerFixture({ dismountTimeoutMs: 2, dismountAttempts: 1 })
+  let allowDismount = false
+  f.bot.setControlState = (state, enabled) => {
+    f.controls.push([state, enabled])
+    f.bot.controlState[state] = enabled
+    if (state === 'sneak' && enabled && allowDismount && f.bot.vehicle) {
+      f.bot.vehicle = null
+      f.bot.emit('dismount')
+    }
+  }
+
+  await assert.rejects(
+    f.controller.approach({ target: { x: 4, y: 64, z: 0 }, maxHops: 1 }),
+    error => error.code === 'CUSHION_DISMOUNT_FAILED'
+  )
+  assert.equal(f.registry.leases.size, 1)
+
+  allowDismount = true
+  const result = await f.controller.approach({ target: { ...f.bot.entity.position }, maxHops: 1 })
+
+  assert.equal(result.outcome, 'arrived')
+  assert.equal(f.bot.vehicle, null)
+  assert.equal(f.registry.leases.size, 0)
+})
+
+test('an existing non-cushion vehicle fails before the controller changes control state', async () => {
+  const f = createControllerFixture()
+  f.bot.vehicle = { id: 99, name: 'boat', position: { x: 0, y: 64, z: 0 } }
+
+  await assert.rejects(
+    f.controller.approach({ target: { x: 4, y: 64, z: 0 }, maxHops: 1 }),
+    error => error.code === 'CUSHION_DISMOUNT_FAILED'
+  )
+
+  assert.equal(f.clicks(), 0)
+  assert.deepEqual(f.controls, [])
+})
+
 test('one bot timeout does not affect another bot lease', async () => {
   const registry = new CushionLeaseRegistry({ ttlMs: 5000 })
   const otherLease = registry.tryAcquire({
