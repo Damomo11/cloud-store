@@ -226,10 +226,12 @@ class CushionTravelController {
       dimension,
       hops: 0,
       leases: new Map(),
+      pendingMount: null,
       radius: null,
       sneakPrepared: false,
       initialSneak: controlState(this.bot, 'sneak'),
       target: cleanTarget,
+      unsettledMount: null,
       visited: new Set(),
       wakeWaiters: new Set()
     }
@@ -328,7 +330,8 @@ class CushionTravelController {
       end: copyPosition(this.bot.entity?.position),
       hops: state.hops,
       clicks: state.clicks,
-      cancelReason: state.cancelledReason || null
+      cancelReason: state.cancelledReason || null,
+      mountUnsettled: Boolean(state.unsettledMount)
     })
     this.logRoute({
       timestamp: new Date().toISOString(),
@@ -341,7 +344,7 @@ class CushionTravelController {
       clicks: result.clicks,
       elapsedMs: this.now() - startedAt,
       outcome: result.outcome,
-      fallbackPath: !cleanupError && !this.bot.vehicle && result.outcome !== 'arrived',
+      fallbackPath: !cleanupError && !this.bot.vehicle && !result.mountUnsettled && result.outcome !== 'arrived',
       reason: result.reason,
       cancelReason: result.cancelReason
     })
@@ -352,14 +355,15 @@ class CushionTravelController {
       hops: result.hops,
       clicks: result.clicks,
       dismounted: result.dismounted,
-      fallbackPath: !cleanupError && !this.bot.vehicle && result.outcome !== 'arrived',
+      mountUnsettled: result.mountUnsettled,
+      fallbackPath: !cleanupError && !this.bot.vehicle && !result.mountUnsettled && result.outcome !== 'arrived',
       cleanupError: cleanupError ? cleanupError?.message || String(cleanupError) : null
     })
     if (cleanupError) throw cleanupError
     return result
   }
 
-  makeResult ({ outcome, reason, start, end, hops, clicks, cancelReason = null }) {
+  makeResult ({ outcome, reason, start, end, hops, clicks, cancelReason = null, mountUnsettled = false }) {
     return {
       outcome,
       start,
@@ -368,6 +372,7 @@ class CushionTravelController {
       clicks,
       reason,
       cancelReason,
+      mountUnsettled,
       dismounted: !this.bot.vehicle
     }
   }
@@ -542,6 +547,12 @@ class CushionTravelController {
         })
         this.prepareCushionUse(state)
         wait = this.createMountWait(candidate.entityId, this.mountTimeoutMs, state)
+        state.pendingMount = {
+          entityId: candidate.entityId,
+          key: candidate.key,
+          lease: candidate.lease,
+          position: copyPosition(candidate.position)
+        }
         state.clicks++
         try {
           this.debug(state, 'mount_wait_start', {
@@ -592,13 +603,18 @@ class CushionTravelController {
           key: candidate.key,
           expectedEntityId: candidate.entityId
         })
+        if (cancelledResult === 'mounted') this.adoptPendingMount(candidate.entityId, state)
+        else this.markPendingMountUnsettled(state)
         return { ok: false, reason: 'CANCELLED' }
       }
       if (first === 'mounted') {
         this.debug(state, 'mount_confirmed', { hop: hopNumber, key: candidate.key, expectedEntityId: candidate.entityId })
         return this.acceptMount(candidate, state)
       }
-      if (this.checkpoint()) return { ok: false, reason: 'CANCELLED' }
+      if (this.checkpoint()) {
+        this.markPendingMountUnsettled(state)
+        return { ok: false, reason: 'CANCELLED' }
+      }
 
       this.debug(state, 'late_mount_wait_start', {
         hop: hopNumber,
@@ -610,11 +626,16 @@ class CushionTravelController {
       const lateResult = await late.promise
       late.cancel()
       this.debug(state, 'late_mount_wait_result', { hop: hopNumber, result: lateResult, key: candidate.key })
-      if (lateResult === 'cancelled') return { ok: false, reason: 'CANCELLED' }
+      if (lateResult === 'cancelled') {
+        this.markPendingMountUnsettled(state)
+        return { ok: false, reason: 'CANCELLED' }
+      }
       if (lateResult === 'mounted') {
         this.debug(state, 'late_mount_confirmed', { hop: hopNumber, key: candidate.key })
+        this.adoptPendingMount(candidate.entityId, state)
         return { ok: false, reason: 'CUSHION_LATE_MOUNT' }
       }
+      state.pendingMount = null
       return { ok: false, reason: 'CUSHION_MOUNT_TIMEOUT' }
     } catch (error) {
       if (error?.code) this.safeLog({ event: 'hop_error', reason: error.code, message: error.message })
@@ -631,6 +652,7 @@ class CushionTravelController {
 
   async acceptMount (candidate, state) {
     const previous = state.currentLease
+    this.adoptPendingMount(candidate.entityId, state)
     state.currentLease = candidate.lease
     this.debug(state, 'landing_wait_start', {
       hop: state.hops + 1,
@@ -682,6 +704,39 @@ class CushionTravelController {
       distanceToTarget: Number(distanceBetween(this.bot.entity.position, state.target).toFixed(4))
     })
     return { ok: true, reason: '' }
+  }
+
+  adoptPendingMount (entityId, state) {
+    const pending = state.pendingMount
+    if (!pending || Number(pending.entityId) !== Number(entityId)) return false
+    state.currentLease = pending.lease
+    state.pendingMount = null
+    this.debug(state, 'pending_mount_adopted', {
+      expectedEntityId: pending.entityId,
+      leaseKey: pending.lease?.key || null
+    })
+    return true
+  }
+
+  markPendingMountUnsettled (state) {
+    if (!state.pendingMount) return false
+    state.unsettledMount = state.pendingMount
+    state.pendingMount = null
+    this.debug(state, 'mount_unsettled', {
+      expectedEntityId: state.unsettledMount.entityId,
+      key: state.unsettledMount.key,
+      leaseKey: state.unsettledMount.lease?.key || null
+    })
+    return true
+  }
+
+  reconcilePendingMount (state) {
+    if (!state.pendingMount) return
+    if (Number(this.bot.vehicle?.id) === Number(state.pendingMount.entityId)) {
+      this.adoptPendingMount(state.pendingMount.entityId, state)
+    } else {
+      this.markPendingMountUnsettled(state)
+    }
   }
 
   async waitForLanding (candidate, state) {
@@ -824,6 +879,7 @@ class CushionTravelController {
 
   async cleanup (state) {
     let cleanupError = null
+    this.reconcilePendingMount(state)
     const vehicle = this.bot.vehicle
     this.debug(state, 'cleanup_vehicle_check', {
       vehicle: this.vehicleSnapshot(),
@@ -856,9 +912,20 @@ class CushionTravelController {
       }
     }
 
-    const keepLease = cleanupError?.code === 'CUSHION_DISMOUNT_FAILED' ? state.currentLease : null
+    const retainedLeases = new Set()
+    if (cleanupError?.code === 'CUSHION_DISMOUNT_FAILED' && state.currentLease) {
+      retainedLeases.add(state.currentLease)
+    }
+    if (state.unsettledMount?.lease) retainedLeases.add(state.unsettledMount.lease)
     for (const [key, lease] of state.leases) {
-      if (keepLease && lease === keepLease) continue
+      if (retainedLeases.has(lease)) {
+        this.debug(state, 'lease_retained', {
+          key,
+          reason: state.unsettledMount?.lease === lease ? 'mount_unsettled' : cleanupError?.code || 'cleanup_error',
+          ownerId: lease.ownerId
+        })
+        continue
+      }
       this.leaseRegistry.release(lease)
       state.leases.delete(key)
       this.debug(state, 'lease_released', {
@@ -867,19 +934,14 @@ class CushionTravelController {
         leaseCount: state.leases.size
       })
     }
-    if (keepLease) {
-      this.debug(state, 'lease_retained', {
-        key: keepLease.key,
-        reason: cleanupError?.code || 'cleanup_error',
-        ownerId: keepLease.ownerId
-      })
-    }
-    state.currentLease = keepLease
+    state.currentLease = cleanupError?.code === 'CUSHION_DISMOUNT_FAILED'
+      ? state.currentLease
+      : null
 
     if (this.active === state) this.active = null
     if (cleanupError) this.debugError(state, 'cleanup_error', cleanupError)
     else this.debug(state, 'cleanup_complete', {
-      leaseCount: 0,
+      leaseCount: state.leases.size,
       dismounted: !this.bot.vehicle
     })
     if (cleanupError) throw cleanupError

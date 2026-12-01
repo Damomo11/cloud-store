@@ -223,6 +223,31 @@ test('turning cushion mode off may finish the current request with residual path
   assert.deepEqual(f.pathStartPosition, { x: 7, y: 65, z: 0 })
 })
 
+test('an unresolved cancelled click blocks residual pathfinder after mode changes', async () => {
+  const f = createFixture()
+  f.warehouse.setCushionMovementEnabled(true)
+  f.warehouse.cushionTravel = {
+    approach: async () => {
+      f.warehouse.setCushionMovementEnabled(false)
+      return {
+        outcome: 'exhausted',
+        reason: 'CANCELLED',
+        cancelReason: 'mode disabled',
+        dismounted: true,
+        mountUnsettled: true
+      }
+    },
+    abort: () => {}
+  }
+
+  await assert.rejects(
+    f.warehouse.gotoNear(10, 64, 0),
+    error => error.code === 'CUSHION_MOUNT_UNSETTLED'
+  )
+
+  assert.deepEqual(f.pathCalls, [])
+})
+
 test('a null cushion result still runs residual pathfinder from the actual position', async () => {
   const f = createFixture()
   f.warehouse.setCushionMovementEnabled(true)
