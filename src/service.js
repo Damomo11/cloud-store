@@ -4788,7 +4788,9 @@ class CloudStoreService {
       const candidates = exact.length ? exact : matches
       if (candidates.length > 1) {
         const names = candidates.map(item => this.formatCandidateForWithdraw(item)).slice(0, 5).join('，')
-        throw new Error(`物品名不够精确：${name}，匹配到 ${names}`)
+        const ambiguity = new Error(`物品名不够精确：${name}，匹配到 ${names}`)
+        ambiguity.candidates = candidates
+        throw ambiguity
       }
       const item = candidates[0]
       return {
@@ -4804,6 +4806,26 @@ class CloudStoreService {
       return this.resolveStoredItem(name, playerUuid, { allowPinyin: true })
     } catch (error) {
       if (error.code === 'WITHDRAW_PINYIN_AMBIGUOUS') throw error
+      // 模糊候选只保留“真的取得到货”的物品：玩家没权限或没库存的不进提示名单，
+      // 免得把别家仓库的东西列出来误导；全都取不到就直接说没有。
+      if (error.candidates?.length > 1 && storageOwner) {
+        const ownerUuids = this.withdrawSourceOwners({ uuid: playerUuid }, storageOwner).map(owner => owner.uuid)
+        const drawable = error.candidates.filter(item => ownerUuids.some(ownerUuid =>
+          this.db.getOwnerItemsByItemKey(ownerUuid, item.itemKey).length > 0 ||
+          this.db.getOwnerShulkersContainingItemKey(ownerUuid, item.itemKey).length > 0
+        ))
+        if (drawable.length === 1) {
+          const item = drawable[0]
+          return { itemKey: item.itemKey, itemId: item.itemId, displayName: item.displayName }
+        }
+        if (drawable.length > 1) {
+          const names = drawable.map(item => this.formatCandidateForWithdraw(item)).slice(0, 5).join('，')
+          throw new Error(`物品名不够精确：${name}，匹配到 ${names}`)
+        }
+        const enchantedBook = this.resolveHighestStockedEnchantedBook(name, playerUuid, storageOwner)
+        if (enchantedBook) return enchantedBook
+        throw new Error(`没有找到你能取的物品：${name}`)
+      }
       const enchantedBook = this.resolveHighestStockedEnchantedBook(name, playerUuid, storageOwner)
       if (enchantedBook) return enchantedBook
       throw error
