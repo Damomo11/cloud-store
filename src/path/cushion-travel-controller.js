@@ -244,6 +244,7 @@ class CushionTravelController {
       this.debug(state, 'pathfinder_cancel_start')
       this.cancelPathfinder()
       this.debug(state, 'pathfinder_cancel')
+      await this.clearExistingCushion(state)
       for (let index = 0; index < hopLimit; index++) {
         this.debug(state, 'route_loop', { loop: index + 1, hopLimit })
         if (this.checkpoint()) {
@@ -745,6 +746,41 @@ class CushionTravelController {
     } else if (typeof pathfinder.stop === 'function') {
       pathfinder.stop()
     }
+  }
+
+  async clearExistingCushion (state) {
+    const vehicle = this.bot.vehicle
+    if (!vehicle) return
+    if (normalizeCushionName(vehicle.name) !== 'cushion') {
+      throw cushionError('CUSHION_VEHICLE_CONFLICT', 'another vehicle remained before cushion travel')
+    }
+    if (!finitePosition(vehicle.position)) {
+      throw cushionError('CUSHION_VEHICLE_CONFLICT', 'existing cushion vehicle position is unavailable')
+    }
+    const lease = this.leaseRegistry.tryAcquire({
+      ownerId: this.botId,
+      dimension: this.dimension(),
+      x: vehicle.position.x,
+      y: vehicle.position.y,
+      z: vehicle.position.z
+    })
+    if (!lease) {
+      throw cushionError('CUSHION_LEASE_LOST', 'existing cushion vehicle is leased by another bot')
+    }
+    state.leases.set(lease.key, lease)
+    state.currentLease = lease
+    this.debug(state, 'existing_cushion_detected', {
+      vehicle: this.vehicleSnapshot(),
+      leaseKey: lease.key
+    })
+    await this.dismountWithShift(state)
+    this.leaseRegistry.release(lease)
+    state.leases.delete(lease.key)
+    state.currentLease = null
+    this.debug(state, 'existing_cushion_cleared', {
+      leaseKey: lease.key,
+      leaseCount: state.leases.size
+    })
   }
 
   prepareCushionUse (state) {
