@@ -124,3 +124,24 @@ test('unregistering a bot is case-insensitive and idempotent while preserving an
   assert.equal(pool.cushionLeaseRegistry.release(firstLease), false)
   assert.equal(pool.cushionLeaseRegistry.renew(secondLease), true)
 })
+
+test('unregistering retains cushion leases until active cleanup finishes', () => {
+  const pool = new BotTaskPool()
+  const worker = createWorker('bot-1')
+  worker.botId = 'bot-1'
+  worker.hasActiveCushionTravel = () => true
+  pool.register(worker)
+  const lease = pool.cushionLeaseRegistry.tryAcquire({
+    ownerId: 'bot-1',
+    dimension: 'overworld',
+    x: 1,
+    y: 64,
+    z: 0
+  })
+
+  pool.unregister(worker)
+
+  assert.equal(pool.workers.has(worker), false)
+  assert.equal(pool.cushionLeaseRegistry.renew(lease), true)
+  assert.equal(pool.cushionLeaseRegistry.release(lease), true)
+})

@@ -56,7 +56,8 @@ class BotTaskPool {
 
   unregister (service) {
     const ownerId = String(service?.botId || '').trim().toLowerCase()
-    if (ownerId) this.cushionLeaseRegistry.releaseOwner(ownerId)
+    const cushionCleanupPending = service?.hasActiveCushionTravel?.() === true
+    if (ownerId && !cushionCleanupPending) this.cushionLeaseRegistry.releaseOwner(ownerId)
     this.workers.delete(service)
     this.dispatch()
   }

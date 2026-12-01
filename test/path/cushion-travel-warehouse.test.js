@@ -314,6 +314,14 @@ test('warehouse uses the task-pool lease registry when cushion mode is enabled',
   assert.equal(f.warehouse.cushionLeaseRegistry, registry)
 })
 
+test('warehouse reports whether a cushion route still needs cleanup', () => {
+  const f = createFixture()
+
+  assert.equal(f.warehouse.hasActiveCushionTravel(), false)
+  f.warehouse.ensureCushionTravel().active = { routeId: 'active' }
+  assert.equal(f.warehouse.hasActiveCushionTravel(), true)
+})
+
 test('cylinder container navigation enters cushion mode at the cylinder stand', async () => {
   const f = createFixture()
   f.config.warehouse.layoutMode = 'cylinder'

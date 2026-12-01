@@ -3903,6 +3903,10 @@ class Warehouse {
     this.cushionTravel?.abort?.(reason)
   }
 
+  hasActiveCushionTravel () {
+    return Boolean(this.cushionTravel?.active)
+  }
+
   isCylinderMode () {
     const mode = String(this.config.warehouse?.layoutMode || this.config.warehouse?.mode || 'normal').toLowerCase()
     return mode === 'cylinder'

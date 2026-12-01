@@ -217,6 +217,15 @@ test('invalid cushion mode syntax is rejected without changing mode', () => {
   assert.match(fixture.sent.join(' '), /坐垫移动 开\/关/)
 })
 
+test('service reports the warehouse cushion cleanup state', () => {
+  const fixture = createService()
+  fixture.service.warehouse = { hasActiveCushionTravel: () => true }
+
+  assert.equal(fixture.service.hasActiveCushionTravel(), true)
+  fixture.service.warehouse.hasActiveCushionTravel = () => false
+  assert.equal(fixture.service.hasActiveCushionTravel(), false)
+})
+
 test('private debug go navigates the receiving worker to a player position snapshot', async () => {
   const group = createBotGroup()
   const fixture = group.fixtures[0]

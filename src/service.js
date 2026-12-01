@@ -174,6 +174,10 @@ class CloudStoreService {
     }
   }
 
+  hasActiveCushionTravel () {
+    return this.warehouse?.hasActiveCushionTravel?.() === true
+  }
+
   invalidateConnection (reason = 'connection invalidated') {
     this.abortCushionTravel(reason)
     this.connectionInvalidated = true
