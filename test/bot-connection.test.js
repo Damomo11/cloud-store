@@ -33,6 +33,19 @@ test('failed connection is released so a replacement bot can launch', () => {
   assert.deepEqual(bot.calls, [['end', 'retry auth'], ['destroy']])
 })
 
+test('connection services are invalidated before the worker is unregistered', () => {
+  const bot = createBot()
+  const calls = []
+  const service = { invalidateConnection: reason => calls.push(['invalidate', reason]) }
+  const state = { bot, service }
+
+  assert.equal(releaseBotConnection(state, bot, service, {
+    unregister: value => calls.push(['unregister', value])
+  }, 'connection ended', { terminate: false }), true)
+
+  assert.deepEqual(calls, [['invalidate', 'connection ended'], ['unregister', service]])
+})
+
 test('normal end cleanup does not try to terminate an already-ended transport', () => {
   const bot = createBot()
   const service = {}
