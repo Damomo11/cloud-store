@@ -250,10 +250,13 @@ test('abort wakes an in-flight mount wait and still performs bounded cleanup', a
 
   assert.equal(result.outcome, 'exhausted')
   assert.equal(result.reason, 'CANCELLED')
+  assert.equal(result.cancelReason, 'mode disabled')
   assert.equal(result.hops, 0)
   assert.equal(f.bot.vehicle, null)
   assert.equal(f.registry.leases.size, 0)
   assert.deepEqual(f.pathfinderCalls, [['cancelNow', 'cushion-travel']])
+  const summary = JSON.parse(f.logs.find(line => line.startsWith('[cushion-travel] ')).slice('[cushion-travel] '.length))
+  assert.equal(summary.cancelReason, 'mode disabled')
 })
 
 test('abort during click pacing prevents the pending click and releases resources', async () => {
