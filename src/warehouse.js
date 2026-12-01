@@ -4230,10 +4230,24 @@ class Warehouse {
         })
         return result
       }
+      const cancelled = result?.outcome === 'cancelled' || result?.reason === 'CANCELLED'
+      if (cancelled && this.cushionMovementEnabled) {
+        const error = new Error(`坐垫路线已取消${result?.cancelReason ? `：${result.cancelReason}` : ''}`)
+        error.code = 'CUSHION_ROUTE_CANCELLED'
+        error.cancelReason = result?.cancelReason || null
+        this.writeCushionTravelDebug('cushion_route_cancelled', debugContext, {
+          mode: 'cushion',
+          reason: error.code,
+          cancelReason: error.cancelReason
+        })
+        throw error
+      }
       this.writeCushionTravelDebug('path_mode_selected', debugContext, {
         mode: 'path',
         target,
-        reason: result ? 'CUSHION_ROUTE_INCOMPLETE' : 'CUSHION_ROUTE_NULL',
+        reason: cancelled
+          ? 'CUSHION_MODE_DISABLED'
+          : result ? 'CUSHION_ROUTE_INCOMPLETE' : 'CUSHION_ROUTE_NULL',
         cushionOutcome: result?.outcome || null
       })
     } else {
