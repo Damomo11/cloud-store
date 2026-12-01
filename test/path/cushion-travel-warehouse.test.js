@@ -170,13 +170,33 @@ test('exhausted route within the arrival radius still runs residual pathfinder',
   assert.deepEqual(f.pathStartPosition, { x: 10, y: 65, z: 0 })
 })
 
-test('cancelled route within the arrival radius still runs residual pathfinder', async () => {
+test('a cancelled route in cushion mode blocks residual pathfinder', async () => {
   const f = createFixture()
   f.warehouse.setCushionMovementEnabled(true)
   f.warehouse.cushionTravel = {
     approach: async () => {
       f.bot.entity.position = { x: 10, y: 65, z: 0 }
-      return { outcome: 'cancelled', dismounted: true }
+      return { outcome: 'exhausted', reason: 'CANCELLED', cancelReason: 'task fuse', dismounted: true }
+    },
+    abort: () => {}
+  }
+
+  await assert.rejects(
+    f.warehouse.gotoNear(10, 64, 0),
+    error => error.code === 'CUSHION_ROUTE_CANCELLED' && error.cancelReason === 'task fuse'
+  )
+
+  assert.deepEqual(f.pathCalls, [])
+})
+
+test('turning cushion mode off may finish the current request with residual pathfinder', async () => {
+  const f = createFixture()
+  f.warehouse.setCushionMovementEnabled(true)
+  f.warehouse.cushionTravel = {
+    approach: async () => {
+      f.bot.entity.position = { x: 7, y: 65, z: 0 }
+      f.warehouse.setCushionMovementEnabled(false)
+      return { outcome: 'exhausted', reason: 'CANCELLED', cancelReason: 'mode disabled', dismounted: true }
     },
     abort: () => {}
   }
@@ -184,7 +204,7 @@ test('cancelled route within the arrival radius still runs residual pathfinder',
   await f.warehouse.gotoNear(10, 64, 0)
 
   assert.deepEqual(f.pathCalls, [{ x: 11, y: 64, z: 0 }])
-  assert.deepEqual(f.pathStartPosition, { x: 10, y: 65, z: 0 })
+  assert.deepEqual(f.pathStartPosition, { x: 7, y: 65, z: 0 })
 })
 
 test('a null cushion result still runs residual pathfinder from the actual position', async () => {
