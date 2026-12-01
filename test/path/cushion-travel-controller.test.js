@@ -883,6 +883,31 @@ test('a retry clears a residual cushion and releases its retained lease before p
   assert.equal(f.registry.leases.size, 0)
 })
 
+test('clearing a residual cushion restores sneak enabled before the route', async () => {
+  const f = createControllerFixture()
+  f.bot.controlState = { sneak: true }
+  f.bot.getControlState = state => Boolean(f.bot.controlState[state])
+  f.bot.vehicle = { id: 99, name: 'cushion', position: { x: 0, y: 64, z: 0 } }
+  f.bot.setControlState = (state, enabled) => {
+    f.controls.push([state, enabled])
+    f.bot.controlState[state] = enabled
+    if (state === 'sneak' && enabled && f.bot.vehicle) {
+      f.bot.vehicle = null
+      f.bot.emit('dismount')
+    }
+  }
+
+  const result = await f.controller.approach({
+    target: { x: 0, y: 64, z: 0 },
+    maxHops: 1
+  })
+
+  assert.equal(result.outcome, 'arrived')
+  assert.equal(f.bot.vehicle, null)
+  assert.equal(f.registry.leases.size, 0)
+  assert.equal(f.bot.controlState.sneak, true)
+})
+
 test('an existing non-cushion vehicle fails before the controller changes control state', async () => {
   const f = createControllerFixture()
   f.bot.vehicle = { id: 99, name: 'boat', position: { x: 0, y: 64, z: 0 } }
