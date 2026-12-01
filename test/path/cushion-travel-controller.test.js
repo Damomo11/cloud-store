@@ -260,7 +260,7 @@ test('abort during click pacing prevents the pending click and releases resource
   let f
   f = createControllerFixture({
     sleep: async ms => {
-      if (ms >= 200) f.controller.abort('task fuse')
+      if (ms > 0) f.controller.abort('task fuse')
     }
   })
 
@@ -283,7 +283,7 @@ test('disabling cushion mode during click pacing prevents the pending click', as
   let f
   f = createControllerFixture({
     sleep: async ms => {
-      if (ms >= 200) f.setEnabled(false)
+      if (ms > 0) f.setEnabled(false)
     }
   })
 

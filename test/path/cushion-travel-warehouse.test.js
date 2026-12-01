@@ -293,3 +293,85 @@ test('warehouse uses the task-pool lease registry when cushion mode is enabled',
   assert.equal(f.warehouse.ensureCushionTravel().leaseRegistry, registry)
   assert.equal(f.warehouse.cushionLeaseRegistry, registry)
 })
+
+test('cylinder container navigation enters cushion mode at the cylinder stand', async () => {
+  const f = createFixture()
+  f.config.warehouse.layoutMode = 'cylinder'
+  f.config.warehouse.cylinder = {
+    axis: 'x',
+    tunnelCenter: { x: 0, y: 64, z: 0 },
+    yOffsets: [0]
+  }
+  f.warehouse.getCylinderStandCandidates = () => [{ x: 10, y: 64, z: 0 }]
+  f.warehouse.setCushionMovementEnabled(true)
+  const calls = []
+  f.warehouse.cushionTravel = {
+    approach: async options => {
+      calls.push(options)
+      return { outcome: 'arrived', dismounted: true }
+    },
+    abort: () => {}
+  }
+
+  await f.warehouse.gotoForContainer({ x: 10, y: 64, z: 2 })
+
+  assert.deepEqual(calls, [{
+    target: { x: 10, y: 64, z: 0 },
+    maxHops: f.config.travel.cushion.maxHops,
+    arrivalRadius: 2
+  }])
+  assert.deepEqual(f.pathCalls, [])
+})
+
+test('cylinder container navigation keeps direct pathing when cushion mode is disabled', async () => {
+  const f = createFixture()
+  f.config.warehouse.layoutMode = 'cylinder'
+  f.config.warehouse.cylinder = {
+    axis: 'x',
+    tunnelCenter: { x: 0, y: 64, z: 0 },
+    yOffsets: [0]
+  }
+  f.warehouse.getCylinderStandCandidates = () => [{ x: 10, y: 64, z: 0 }]
+  const calls = []
+  f.warehouse.cushionTravel = {
+    approach: async options => calls.push(options),
+    abort: () => {}
+  }
+
+  await f.warehouse.gotoForContainer({ x: 10, y: 64, z: 2 })
+
+  assert.deepEqual(calls, [])
+  assert.deepEqual(f.pathCalls, [{ x: 10, y: 64, z: 0 }])
+})
+
+test('cylinder navigation stops instead of retrying another stand while still mounted', async () => {
+  const f = createFixture()
+  f.config.warehouse.layoutMode = 'cylinder'
+  f.config.warehouse.cylinder = {
+    axis: 'x',
+    tunnelCenter: { x: 0, y: 64, z: 0 },
+    yOffsets: [0, -1]
+  }
+  f.warehouse.getCylinderStandCandidates = () => [
+    { x: 10, y: 64, z: 0 },
+    { x: 10, y: 63, z: 0 }
+  ]
+  f.warehouse.setCushionMovementEnabled(true)
+  let calls = 0
+  f.warehouse.cushionTravel = {
+    approach: async () => {
+      calls++
+      f.bot.vehicle = { id: 1, name: 'cushion' }
+      return { outcome: 'exhausted', dismounted: false }
+    },
+    abort: () => {}
+  }
+
+  await assert.rejects(
+    f.warehouse.gotoForContainer({ x: 10, y: 64, z: 2 }),
+    error => error.code === 'CUSHION_DISMOUNT_FAILED'
+  )
+
+  assert.equal(calls, 1)
+  assert.deepEqual(f.pathCalls, [])
+})
