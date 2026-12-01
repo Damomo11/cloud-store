@@ -210,6 +210,107 @@ test('invalid cushion mode syntax is rejected without changing mode', () => {
   assert.match(fixture.sent.join(' '), /坐垫移动 开\/关/)
 })
 
+test('private debug go reports a loaded player position without navigating', () => {
+  const fixture = createService()
+  const active = { type: 'withdraw' }
+  let gotoCalls = 0
+  fixture.service.bot.players.Admin.entity = {
+    position: { x: 12.5, y: 64, z: -7.25 }
+  }
+  fixture.service.active = active
+  fixture.service.warehouse = {
+    gotoNear: async () => {
+      gotoCalls++
+    }
+  }
+
+  fixture.service.handleIncoming('Admin', '调试 前往', 'whisper', { channel: 'private' })
+
+  assert.equal(gotoCalls, 0)
+  assert.equal(fixture.service.active, active)
+  assert.equal(fixture.taskPool.accepted, 0)
+  assert.match(fixture.sent.join(' '), /BotA.*Admin.*12\.5.*64.*-7\.25/)
+})
+
+test('debug go accepts a case-insensitive player entry', () => {
+  const fixture = createService()
+  delete fixture.service.bot.players.Admin
+  fixture.service.bot.players.admiN = {
+    uuid: 'uuid-admin',
+    entity: { position: { x: 1, y: 2, z: 3 } }
+  }
+
+  fixture.service.handleIncoming('Admin', '!调试 前往', 'whisper', { channel: 'private' })
+
+  assert.match(fixture.sent.join(' '), /admiN.*1.*2.*3/)
+})
+
+test('debug go reports an unknown player without navigating', () => {
+  const fixture = createService()
+  delete fixture.service.bot.players.Admin
+
+  fixture.service.handleIncoming('Admin', '!调试 前往', 'whisper', { channel: 'private' })
+
+  assert.match(fixture.sent.join(' '), /Admin.*尚未同步/)
+  assert.equal(fixture.taskPool.accepted, 0)
+})
+
+test('debug go reports a missing player entity without navigating', () => {
+  const fixture = createService()
+  Object.defineProperty(fixture.service.bot, 'entities', {
+    configurable: true,
+    get: () => {
+      throw new Error('debug go must not scan bot.entities')
+    }
+  })
+
+  fixture.service.handleIncoming('Admin', '!调试 前往', 'whisper', { channel: 'private' })
+
+  assert.match(fixture.sent.join(' '), /Admin.*实体尚未加载/)
+  assert.equal(fixture.taskPool.accepted, 0)
+})
+
+test('debug go rejects non-finite player coordinates without navigating', () => {
+  const fixture = createService()
+  fixture.service.bot.players.Admin.entity = {
+    position: { x: Number.NaN, y: 64, z: 0 }
+  }
+
+  fixture.service.handleIncoming('Admin', '!调试 前往', 'whisper', { channel: 'private' })
+
+  assert.match(fixture.sent.join(' '), /Admin.*坐标无效/)
+  assert.equal(fixture.taskPool.accepted, 0)
+})
+
+test('debug go does not resolve the player after the position snapshot is taken', () => {
+  const fixture = createService()
+  const player = {
+    uuid: 'uuid-admin',
+    entity: { position: { x: 4, y: 5, z: 6 } }
+  }
+  fixture.service.bot.players.Admin = player
+
+  const snapshot = fixture.service.resolvePlayerPositionSnapshot('Admin')
+  player.entity.position.x = 99
+  player.entity.position.y = 100
+  player.entity.position.z = 101
+
+  assert.deepEqual(snapshot, { username: 'Admin', x: 4, y: 5, z: 6 })
+  assert.equal(Object.isFrozen(snapshot), true)
+})
+
+test('non-admin debug go is silently ignored', () => {
+  const fixture = createService({ admin: false })
+  fixture.service.bot.players.Admin.entity = {
+    position: { x: 1, y: 2, z: 3 }
+  }
+
+  fixture.service.handleIncoming('Admin', '!调试 前往', 'whisper', { channel: 'private' })
+
+  assert.deepEqual(fixture.sent, [])
+  assert.equal(fixture.taskPool.accepted, 0)
+})
+
 test('death aborts cushion travel for only the receiving bot and preserves other bot state', () => {
   const group = createBotGroup()
   const reasons = group.fixtures.map(() => [])
@@ -438,6 +539,23 @@ test('public cushion mode toggles every ready bot once without clearing active t
   assert.ok(group.fixtures.slice(0, 2).every(fixture => fixture.service.active === active))
   assert.equal(group.replies().length, 1)
   assert.match(group.replies()[0], /2 个机器人.*坐垫移动模式已开启/)
+})
+
+test('public debug go resolves one player snapshot on only the accepting bot', () => {
+  const group = createBotGroup()
+  group.fixtures.forEach((fixture, index) => {
+    fixture.service.bot.players.Admin.entity = {
+      position: { x: index + 1, y: 64 + index, z: 100 + index }
+    }
+  })
+
+  for (const fixture of group.fixtures) {
+    fixture.service.handleIncoming('Admin', '!调试 前往', 'chat', { channel: 'public' })
+  }
+
+  assert.equal(group.replies().length, 1)
+  assert.match(group.replies()[0], /BotA.*1.*64.*100/)
+  assert.doesNotMatch(group.replies()[0], /BotB|BotC/)
 })
 
 test('one cushion mode failure does not stop the remaining bots', () => {

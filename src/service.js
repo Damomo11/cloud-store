@@ -14,6 +14,7 @@ const CUSHION_TRAVEL_COMMAND = /^!调试\s+坐垫移动\s+(开|关)$/
 const CUSHION_LOG_COMMAND = /^!调试\s+坐垫日志\s+(开|关)$/
 const TASK_FUSE_COMMAND = /^!调试\s+任务熔断$/
 const CUSHION_DEBUG_COMMAND = /^!调试\s+检测坐垫$/
+const DEBUG_GO_COMMAND = /^!调试\s+前往$/
 const CUSHION_DEBUG_RADIUS = 6
 
 // 扣账幂等键的进程级盐。任务序号（taskPool.sequence）是内存自增、进程重启后归零，
@@ -701,6 +702,10 @@ class CloudStoreService {
 
   handlePublicCraftDebugCommand (username, text) {
     if (!this.isAdmin(username) || !this.taskPool.acceptIncoming(username, text, 'craft-debug:public')) return
+    if (DEBUG_GO_COMMAND.test(text)) {
+      this.handleCraftDebugCommand(username, text)
+      return
+    }
     if (CUSHION_DEBUG_COMMAND.test(text)) {
       const workers = [...new Set([this, ...this.taskPool.workers])]
         .filter(worker => !worker.connectionInvalidated && (worker === this || worker.ready))
@@ -820,6 +825,16 @@ class CloudStoreService {
     if (!this.isAdmin(username)) return false
     const command = String(text || '').trim()
 
+    if (DEBUG_GO_COMMAND.test(command)) {
+      try {
+        const target = this.resolvePlayerPositionSnapshot(username)
+        if (reply) this.msg(username, this.formatDebugGoPositionReply(target))
+        return true
+      } catch (error) {
+        if (reply) this.msg(username, `调试 前往失败：${error?.message || error}`)
+        return false
+      }
+    }
     if (CUSHION_DEBUG_COMMAND.test(command)) return this.handleCushionDebugCommand(username, { reply })
     const cushionTravelMatch = command.match(CUSHION_TRAVEL_COMMAND)
     if (cushionTravelMatch) {
@@ -846,7 +861,7 @@ class CloudStoreService {
 
     const match = command.match(CRAFT_DEBUG_COMMAND)
     if (!match) {
-      if (reply) this.msg(username, '格式：!调试 合成日志 开/关、!调试 坐垫移动 开/关、!调试 坐垫日志 开/关、!调试 任务熔断 或 !调试 检测坐垫')
+      if (reply) this.msg(username, '格式：!调试 合成日志 开/关、!调试 坐垫移动 开/关、!调试 坐垫日志 开/关、!调试 任务熔断、!调试 检测坐垫 或 !调试 前往')
       return false
     }
 
@@ -854,6 +869,32 @@ class CloudStoreService {
     const state = this.craftDebugEnabled ? '开启' : '关闭'
     if (reply) this.msg(username, `机器人 ${this.bot.username || this.botId} 的合成日志已${state}，重启后自动关闭。`)
     return true
+  }
+
+  resolvePlayerPositionSnapshot (username) {
+    const requested = String(username || '').trim()
+    if (!requested) throw new Error('缺少玩家名，无法解析目标坐标。')
+    const players = this.bot.players || {}
+    const lower = requested.toLowerCase()
+    const playerName = Object.keys(players).find(name => name.toLowerCase() === lower)
+    if (!playerName) {
+      throw new Error(`玩家 ${requested} 尚未同步到机器人 ${this.bot.username || this.botId}。`)
+    }
+    const position = players[playerName]?.entity?.position
+    if (!position) {
+      throw new Error(`玩家 ${requested} 的实体尚未加载，暂不能解析目标坐标。`)
+    }
+    const x = Number(position.x)
+    const y = Number(position.y)
+    const z = Number(position.z)
+    if (![x, y, z].every(Number.isFinite)) {
+      throw new Error(`玩家 ${requested} 的坐标无效。`)
+    }
+    return Object.freeze({ username: playerName, x, y, z })
+  }
+
+  formatDebugGoPositionReply (target) {
+    return `机器人 ${this.bot.username || this.botId} 已解析玩家 ${target.username} 的位置快照：x=${target.x}, y=${target.y}, z=${target.z}；当前只解析坐标，不移动机器人。`
   }
 
   setCushionMovementEnabled (enabled) {
