@@ -312,7 +312,8 @@ class CushionTravelController {
       start,
       end: copyPosition(this.bot.entity?.position),
       hops: state.hops,
-      clicks: state.clicks
+      clicks: state.clicks,
+      cancelReason: state.cancelledReason || null
     })
     this.logRoute({
       timestamp: new Date().toISOString(),
@@ -326,7 +327,8 @@ class CushionTravelController {
       elapsedMs: this.now() - startedAt,
       outcome: result.outcome,
       fallbackPath: !cleanupError && !this.bot.vehicle && result.outcome !== 'arrived',
-      reason: result.reason
+      reason: result.reason,
+      cancelReason: result.cancelReason
     })
     this.debug(state, 'route_finish', {
       outcome: result.outcome,
@@ -342,7 +344,7 @@ class CushionTravelController {
     return result
   }
 
-  makeResult ({ outcome, reason, start, end, hops, clicks }) {
+  makeResult ({ outcome, reason, start, end, hops, clicks, cancelReason = null }) {
     return {
       outcome,
       start,
@@ -350,6 +352,7 @@ class CushionTravelController {
       hops,
       clicks,
       reason,
+      cancelReason,
       dismounted: !this.bot.vehicle
     }
   }
