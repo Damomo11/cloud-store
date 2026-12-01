@@ -7,6 +7,7 @@ const {
   normalizeCushionName,
   planCushionHop
 } = require('./cushion-candidate-planner')
+const { resolveCushionInteractionRange } = require('./cushion-interaction-range')
 const { CushionClickPacer } = require('./cushion-click-pacer')
 const { CushionTravelDiagnostics } = require('./cushion-travel-diagnostics')
 
@@ -154,6 +155,7 @@ class CushionTravelController {
     const start = copyPosition(this.bot.entity?.position)
     const dimension = this.dimension()
     const startedAt = this.now()
+    const interaction = resolveCushionInteractionRange(this.bot)
     this.routeSequence++
     const context = {
       routeId: String(routeId || `${this.botId}:${startedAt.toString(36)}:${this.routeSequence}`),
@@ -167,6 +169,8 @@ class CushionTravelController {
       requestedArrivalRadius: arrivalRadius,
       settings: {
         maxHops: this.maxHops,
+        interactionRange: interaction.range,
+        interactionRangeSource: interaction.source,
         mountTimeoutMs: this.mountTimeoutMs,
         landingTimeoutMs: this.landingTimeoutMs,
         lateMountGraceMs: this.lateMountGraceMs,
@@ -413,11 +417,14 @@ class CushionTravelController {
   planCandidate (target, state) {
     const dimension = this.dimension()
     while (true) {
+      const interaction = resolveCushionInteractionRange(this.bot)
       this.debug(state, 'candidate_scan', {
         target,
         visitedCount: state.visited.size,
         leaseCount: state.leases.size,
         leases: [...state.leases.keys()],
+        interactionRange: interaction.range,
+        interactionRangeSource: interaction.source,
         localCushions: this.localCushionSnapshot(state.visited, target),
         registryLeases: this.leaseSnapshot()
       })
@@ -426,7 +433,7 @@ class CushionTravelController {
         current: this.bot.entity?.position,
         target,
         dimension,
-        radius: 6,
+        radius: interaction.range,
         progressEpsilon: this.progressEpsilon,
         visited: state.visited,
         isAvailable: key => {
@@ -439,7 +446,9 @@ class CushionTravelController {
         this.debug(state, 'candidate_none', {
           target,
           visitedCount: state.visited.size,
-          leaseCount: state.leases.size
+          leaseCount: state.leases.size,
+          interactionRange: interaction.range,
+          interactionRangeSource: interaction.source
         })
         return null
       }
@@ -791,7 +800,8 @@ class CushionTravelController {
     if (!finitePosition(this.bot.entity?.position)) {
       throw cushionError('CUSHION_ENTITY_CHANGED', 'cushion or bot position is unavailable')
     }
-    if (distanceBetween(this.bot.entity.position, live.position) > 6) {
+    const interaction = resolveCushionInteractionRange(this.bot)
+    if (distanceBetween(this.bot.entity.position, live.position) > interaction.range) {
       throw cushionError('CUSHION_ENTITY_CHANGED', 'cushion moved outside interaction radius')
     }
     return true
