@@ -1,5 +1,14 @@
 const { CushionLeaseRegistry } = require('./path/cushion-lease-registry')
 
+function notifyTaskCancelled (task, reason) {
+  if (typeof task.onCancelled !== 'function') return
+  try {
+    task.onCancelled(reason)
+  } catch (error) {
+    console.warn(`[task-pool] cancelled-task callback failed: ${error?.message || error}`)
+  }
+}
+
 class AsyncMutex {
   constructor () {
     this.tail = Promise.resolve()
@@ -57,6 +66,7 @@ class BotTaskPool {
     this.queue = this.queue.filter(task => {
       if (task.stickyWorker !== worker) return true
       cancelled.push(task)
+      notifyTaskCancelled(task, 'worker-unavailable')
       task.resolve?.(null)
       return false
     })
@@ -69,6 +79,7 @@ class BotTaskPool {
     this.queue = this.queue.filter(task => {
       if (task.type !== 'craft_recovery' || task.stickyWorker?.botId !== botId) return true
       cancelled.push(task)
+      notifyTaskCancelled(task, 'craft-recovery-cancelled')
       task.resolve?.(null)
       return false
     })
@@ -93,6 +104,7 @@ class BotTaskPool {
   enqueue (task) {
     return new Promise((resolve, reject) => {
       if (this.fused) {
+        notifyTaskCancelled(task, 'fused')
         resolve(null)
         return
       }
@@ -113,7 +125,10 @@ class BotTaskPool {
     if (this.fuseDrain) return this.fuseDrain.result
     this.fused = true
     const cancelled = this.queue.splice(0)
-    for (const task of cancelled) task.resolve?.(null)
+    for (const task of cancelled) {
+      notifyTaskCancelled(task, 'fused')
+      task.resolve?.(null)
+    }
     let resolveDrained
     const drained = new Promise(resolve => { resolveDrained = resolve })
     const result = { cancelledQueued: cancelled.length, stopRequested: 0, drained }
