@@ -13,7 +13,7 @@ function makePair (state, clientDirection) {
   // nmp 的方向由 isServer 推导：bot 侧序列化 = toClient（isServer:true）
   return {
     ser: createSerializer({ version: '26.3', state, isServer: clientDirection === 'toClient' }),
-    des: createDeserializer({ version: '26.3', state })
+    des: createDeserializer({ version: '26.3', state, isServer: clientDirection === 'toServer' })
   }
 }
 
@@ -31,6 +31,35 @@ test('补丁后的 26.3 协议可被 nmp 编译器编译', () => {
       assert.doesNotThrow(() => createSerializer({ version: '26.3', state, isServer }), `${state}.${dir} 编译失败`)
     }
   }
+})
+
+test('26.3 use_entity 兼容旧版 bot.useOn 载荷', () => {
+  const EventEmitter = require('node:events')
+  const { installRepairSync } = require('../src/via/sync-compat')
+  const client = new EventEmitter()
+  const writes = []
+  client.write = (name, params) => writes.push({ name, params })
+  installRepairSync({ _client: client, entities: {} })
+
+  client.write('use_entity', {
+    target: 42,
+    mouse: 0,
+    sneaking: false
+  })
+
+  assert.deepStrictEqual(writes, [{
+    name: 'use_entity',
+    params: {
+      target: 42,
+      hand: 'main_hand',
+      location: { x: 0, y: 0, z: 0 },
+      sneaking: false
+    }
+  }])
+  const pair = makePair('play', 'toServer')
+  const { params } = roundTrip(pair, 'use_entity', writes[0].params)
+  assert.strictEqual(params.hand, 'main_hand')
+  assert.deepStrictEqual(params.location, { x: 0, y: 0, z: 0 })
 })
 
 test('rel_entity_move：properties 是打包位段（onGround|stepCount<<1），0/1/2 步三种形态', () => {
