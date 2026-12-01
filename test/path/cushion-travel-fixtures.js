@@ -32,6 +32,7 @@ function createControllerFixture (options = {}) {
   bot.username = botId
   bot.game = { dimension: 'overworld' }
   bot.entity = { id: 100, position: { x: 0, y: 64, z: 0 } }
+  bot.controlState = {}
   bot.entities = {
     1: { id: 1, name: 'cushion', position: { x: 4, y: 64, z: 0 } },
     2: { id: 2, name: 'cushion', position: { x: 8, y: 64, z: 0 } },
@@ -40,8 +41,10 @@ function createControllerFixture (options = {}) {
   bot.vehicle = null
   bot.lookAt = async () => {}
   const controls = []
+  bot.getControlState = state => Boolean(bot.controlState[state])
   bot.setControlState = (state, enabledState) => {
     controls.push([state, enabledState])
+    bot.controlState[state] = enabledState
     if (state === 'sneak' && enabledState && bot.vehicle) {
       bot.vehicle = null
       bot.emit('dismount')

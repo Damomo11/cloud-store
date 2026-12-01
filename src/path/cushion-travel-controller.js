@@ -40,6 +40,18 @@ function cushionError (code, message, cause = null) {
   return error
 }
 
+function controlState (bot, name) {
+  try {
+    if (typeof bot?.getControlState === 'function') {
+      return { known: true, value: Boolean(bot.getControlState(name)) }
+    }
+  } catch {}
+  if (bot?.controlState && typeof bot.controlState[name] === 'boolean') {
+    return { known: true, value: bot.controlState[name] }
+  }
+  return { known: false, value: false }
+}
+
 class CushionTravelController {
   constructor ({
     bot,
@@ -215,6 +227,8 @@ class CushionTravelController {
       hops: 0,
       leases: new Map(),
       radius: null,
+      sneakPrepared: false,
+      initialSneak: controlState(this.bot, 'sneak'),
       target: cleanTarget,
       visited: new Set(),
       wakeWaiters: new Set()
@@ -525,6 +539,7 @@ class CushionTravelController {
           pacerWaitMs: this.safeElapsedSince(pacerStartedAt),
           candidate: candidateSummary
         })
+        this.prepareCushionUse(state)
         wait = this.createMountWait(candidate.entityId, this.mountTimeoutMs, state)
         state.clicks++
         try {
@@ -732,6 +747,22 @@ class CushionTravelController {
     }
   }
 
+  prepareCushionUse (state) {
+    if (state.sneakPrepared) return
+    if (state.initialSneak.known && !state.initialSneak.value) return
+    try {
+      this.bot.setControlState?.('sneak', false)
+    } catch (error) {
+      throw cushionError('CUSHION_CONTROL_FAILED', `cannot prepare sneak for cushion use: ${error?.message || error}`, error)
+    }
+    state.sneakPrepared = true
+    this.debug(state, 'controls_prepared', {
+      control: 'sneak',
+      enabled: false,
+      previous: state.initialSneak
+    })
+  }
+
   async cleanup (state) {
     let cleanupError = null
     const vehicle = this.bot.vehicle
@@ -749,6 +780,20 @@ class CushionTravelController {
         } catch (error) {
           cleanupError = error
         }
+      }
+    }
+
+    if (state.sneakPrepared) {
+      try {
+        this.bot.setControlState?.('sneak', state.initialSneak.value)
+        state.sneakPrepared = false
+        this.debug(state, 'controls_restored', {
+          control: 'sneak',
+          enabled: state.initialSneak.value
+        })
+      } catch (error) {
+        cleanupError ||= cushionError('CUSHION_DISMOUNT_FAILED', `cushion control restore failed: ${error?.message || error}`, error)
+        this.debugError(state, 'controls_restore_error', error)
       }
     }
 
@@ -772,12 +817,6 @@ class CushionTravelController {
     }
     state.currentLease = keepLease
 
-    try {
-      this.bot.clearControlStates?.()
-      this.debug(state, 'controls_cleared')
-    } catch (error) {
-      this.debugError(state, 'controls_clear_error', error)
-    }
     if (this.active === state) this.active = null
     if (cleanupError) this.debugError(state, 'cleanup_error', cleanupError)
     else this.debug(state, 'cleanup_complete', {

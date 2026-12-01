@@ -4235,9 +4235,12 @@ class Warehouse {
         return result
       }
       const cancelled = result?.outcome === 'cancelled' || result?.reason === 'CANCELLED'
-      if (cancelled && this.cushionMovementEnabled) {
-        const error = new Error(`坐垫路线已取消${result?.cancelReason ? `：${result.cancelReason}` : ''}`)
-        error.code = 'CUSHION_ROUTE_CANCELLED'
+      const controlFailed = result?.reason === 'CUSHION_CONTROL_FAILED'
+      if ((cancelled || controlFailed) && this.cushionMovementEnabled) {
+        const error = new Error(cancelled
+          ? `坐垫路线已取消${result?.cancelReason ? `：${result.cancelReason}` : ''}`
+          : '坐垫路线无法准备安全的交互控制状态')
+        error.code = cancelled ? 'CUSHION_ROUTE_CANCELLED' : 'CUSHION_CONTROL_FAILED'
         error.cancelReason = result?.cancelReason || null
         this.writeCushionTravelDebug('cushion_route_cancelled', debugContext, {
           mode: 'cushion',
