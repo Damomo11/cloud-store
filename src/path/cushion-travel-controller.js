@@ -800,15 +800,16 @@ class CushionTravelController {
         vehicle: this.vehicleSnapshot()
       })
       const wait = this.createDismountWait(state)
+      let result
+      let controlError = null
       try {
         this.bot.setControlState?.('sneak', true)
         this.debug(state, 'sneak_enabled', { attempt: attempt + 1, control: 'sneak', enabled: true })
-        const result = await wait.promise
+        result = await wait.promise
         this.debug(state, 'dismount_wait_result', { attempt: attempt + 1, result })
-        if (result === 'dismounted') {
-          this.debug(state, 'dismount_confirmed', { attempt: attempt + 1, vehicle: this.vehicleSnapshot() })
-          return true
-        }
+      } catch (error) {
+        controlError = cushionError('CUSHION_DISMOUNT_FAILED', `cushion Shift dismount failed: ${error?.message || error}`, error)
+        this.debugError(state, 'sneak_enable_error', error, { attempt: attempt + 1 })
       } finally {
         wait.cancel()
         try {
@@ -816,7 +817,16 @@ class CushionTravelController {
           this.debug(state, 'sneak_disabled', { attempt: attempt + 1, control: 'sneak', enabled: false })
         } catch (error) {
           this.debugError(state, 'sneak_disable_error', error, { attempt: attempt + 1 })
+          controlError ||= cushionError('CUSHION_DISMOUNT_FAILED', `cushion Shift dismount could not clear sneak: ${error?.message || error}`, error)
         }
+      }
+      if (controlError) {
+        this.debugError(state, 'dismount_control_failed', controlError, { attempt: attempt + 1, vehicle: this.vehicleSnapshot() })
+        throw controlError
+      }
+      if (result === 'dismounted') {
+        this.debug(state, 'dismount_confirmed', { attempt: attempt + 1, vehicle: this.vehicleSnapshot() })
+        return true
       }
     }
     const error = cushionError('CUSHION_DISMOUNT_FAILED', 'cushion Shift dismount was not confirmed')
