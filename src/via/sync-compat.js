@@ -97,7 +97,7 @@ function installRepairSync (bot) {
   bot._client.prependListener('rel_entity_move', flattenMoveDelta)
   bot._client.prependListener('entity_move_look', flattenMoveDelta)
 
-  // ---- 写侧：teleport_confirm 补坐标 / block_dig status 移位 / arm_animation → punch ----
+  // ---- 写侧：teleport_confirm 补坐标 / block_dig status 移位 / use_entity 结构 / arm_animation → punch ----
   let lastTeleport = null
   bot._client.on('packet', (data, meta) => {
     if (meta?.name === 'position') {
@@ -124,6 +124,23 @@ function installRepairSync (bot) {
     } else if (name === 'arm_animation') {
       name = 'punch'
       params = {}
+    } else if (
+      name === 'use_entity' &&
+      params &&
+      Object.hasOwn(params, 'mouse') &&
+      !Object.hasOwn(params, 'location')
+    ) {
+      // 26.x ServerboundInteractPacket 改为 hand + 实体局部坐标 + sneak。
+      // Mineflayer 仍按旧版发送 mouse，缺少 location 会让序列化流直接销毁。
+      const hasHitPosition = ['x', 'y', 'z'].every(key => Number.isFinite(Number(params[key])))
+      params = {
+        target: params.target,
+        hand: 'main_hand',
+        location: hasHitPosition
+          ? { x: Number(params.x), y: Number(params.y), z: Number(params.z) }
+          : { x: 0, y: 0, z: 0 },
+        sneaking: Boolean(params.sneaking)
+      }
     }
     return origWrite(name, params)
   }
