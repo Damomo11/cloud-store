@@ -74,13 +74,19 @@ function rebuildBlocks (data, base) {
     const old = byName.get(name)
     if (old) {
       const entry = { ...old, id }
-      // 状态段平移：minStateId/maxStateId 查 26.1→26.3 链
+      // 状态段平移：minStateId/maxStateId/defaultState 查 26.1→26.3 链
       if (typeof entry.minStateId === 'number') {
         const shifted = stateChain.map[entry.minStateId]
         const span = (entry.maxStateId ?? entry.minStateId) - entry.minStateId
         if (shifted !== undefined && shifted >= 0) {
           entry.minStateId = shifted
           entry.maxStateId = shifted + span
+        }
+      }
+      if (typeof entry.defaultState === 'number') {
+        const shiftedDefault = stateChain.map[entry.defaultState]
+        if (shiftedDefault !== undefined && shiftedDefault >= 0) {
+          entry.defaultState = shiftedDefault
         }
       }
       return entry
@@ -108,6 +114,7 @@ function rebuildBlocks (data, base) {
       shapes: [], // prismarine-block/movements 直接读 shapes.length，缺了就炸
       minStateId,
       maxStateId: seg && seg.firstStateId >= 0 ? seg.firstStateId + seg.count - 1 : -1,
+      defaultState: minStateId,
       states: [],
       newVia26x: true
     }
@@ -165,7 +172,9 @@ function build263 (base) {
   if (bcs && bcs.blocks) {
     const blocks = { ...bcs.blocks }
     for (const b of out.blocks) {
-      if (b.newVia26x && blocks[b.name] === undefined) blocks[b.name] = 1
+      if (b.newVia26x && blocks[b.name] === undefined) {
+        blocks[b.name] = b.boundingBox === 'empty' ? 0 : 1
+      }
     }
     out.blockCollisionShapes = { blocks, shapes: bcs.shapes }
   }
