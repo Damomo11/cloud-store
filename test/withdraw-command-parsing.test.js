@@ -41,8 +41,11 @@ function createFixture () {
       if (!item) throw new Error(`未知物品：${name}`)
       return item
     },
-    parseStoredJson: text => JSON.parse(text),
-    extractEnchantments: components => components.enchantments || []
+    parseStoredJson: text => JSON.parse(text || '{}'),
+    extractEnchantments: components => components?.enchantments || [],
+    extractCustomName: () => '',
+    getDisplayName: () => '附魔书',
+    getStackSize: () => 64
   }
   const bot = { username: 'BotA', players: {}, chat: () => {} }
   const config = structuredClone(DEFAULT_CONFIG)
@@ -52,6 +55,8 @@ function createFixture () {
   return {
     service,
     owner,
+    items,
+    compositeBook,
     stockLoose: (itemKey, amount = 1, ownerUuid = owner.uuid) => looseStock.set(`${ownerUuid}:${itemKey}`, amount),
     stockInShulker: (itemKey, ownerUuid = owner.uuid) => shulkerStock.add(`${ownerUuid}:${itemKey}`),
     addAccessibleWarehouse: (name, nameLower = name.toLowerCase()) => customWarehouses.push({ name, nameLower })
@@ -176,6 +181,39 @@ test('bare enchantment name prefers the pure book over composite at the same lev
 
   assert.equal(request.itemKey, 'durability-3')
   assert.equal(request.displayName, '耐久三')
+})
+
+test('a stocked pure book wins over the drawable ambiguity error (production regression)', () => {
+  // 2026-12-01 生产回归：模糊匹配（resolveStoredItem）命中 纯书 耐久三 与
+  // 复合书 剧毒免疫一，刺穿三，亡灵杀手三，耐久三，且两本都有库存 →
+  // drawable.length > 1 直接报"物品名不够精确"，轮不到 #155 修过的
+  // 最高级纯书回退。修复：drawable > 1 时也先走裸附魔名回退。
+  const fixture = createFixture()
+  fixture.items.push(
+    fixture.compositeBook('durability-3-crossbow', '剧毒免疫一，刺穿三，亡灵杀手三，耐久三',
+      [['剧毒免疫', 1], ['刺穿', 3], ['亡灵杀手', 3], ['耐久', 3]]))
+  fixture.stockLoose('durability-3', 10)
+  fixture.stockLoose('durability-3-crossbow', 10)
+
+  const [request] = fixture.service.parseWithdraw('耐久2', 'player-1', fixture.owner)
+
+  assert.equal(request.itemKey, 'durability-3')
+  assert.equal(request.displayName, '耐久三')
+  assert.equal(request.amount, 2)
+})
+
+test('ambiguous non-book stock still reports the drawable names', () => {
+  // 回归护栏：非附魔书的真歧义（多件普通物品都取得到）仍报不够精确，
+  // 不能被附魔书回退吞掉。
+  const fixture = createFixture()
+  fixture.items.push(
+    { itemKey: 'stone-a|00000a', itemId: 'minecraft:stone', displayName: '耐久石A', metaJson: '{}', nbtJson: '' },
+    { itemKey: 'stone-b|00000b', itemId: 'minecraft:stone', displayName: '耐久石B', metaJson: '{}', nbtJson: '' })
+  fixture.stockLoose('stone-a|00000a', 10)
+  fixture.stockLoose('stone-b|00000b', 10)
+
+  assert.throws(() => fixture.service.parseWithdraw('耐久石', 'player-1', fixture.owner),
+    /物品名不够精确：耐久石，匹配到 耐久石A\(00000a\)，耐久石B\(00000b\)/)
 })
 
 test('bare enchantment name falls back to composite book when pure book is absent', () => {
