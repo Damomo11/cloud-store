@@ -828,7 +828,43 @@ class CloudStoreService {
     if (DEBUG_GO_COMMAND.test(command)) {
       try {
         const target = this.resolvePlayerPositionSnapshot(username)
-        if (reply) this.msg(username, this.formatDebugGoPositionReply(target))
+        if (this.ready === false || this.connectionInvalidated) {
+          const error = new Error(`接收机器人 ${this.bot.username || this.botId} 当前不可用。`)
+          error.code = 'DEBUG_GO_RECEIVER_UNAVAILABLE'
+          throw error
+        }
+        if (!this.bot?.pathfinder || typeof this.warehouse?.gotoNear !== 'function') {
+          const error = new Error(`接收机器人 ${this.bot.username || this.botId} 当前没有可用导航器。`)
+          error.code = 'DEBUG_GO_NAVIGATOR_UNAVAILABLE'
+          throw error
+        }
+        if (this.taskPool?.fused) {
+          const error = new Error('任务池当前未受理任务，可能正在熔断或已停止派发。')
+          error.code = 'DEBUG_GO_TASK_UNAVAILABLE'
+          throw error
+        }
+        if (reply) this.msg(username, this.formatDebugGoStartReply(target))
+        const task = this.enqueueTask(username, 'debug_go', async worker => {
+          if (worker !== this || worker.connectionInvalidated || worker.ready === false) {
+            this.msg(username, `接收机器人 ${this.bot.username || this.botId} 当前不可用，调试 前往任务未执行。`)
+            return { status: 'rejected', target }
+          }
+          if (!worker.bot?.pathfinder || typeof worker.warehouse?.gotoNear !== 'function') {
+            const error = new Error(`接收机器人 ${this.bot.username || this.botId} 当前没有可用导航器。`)
+            error.code = 'DEBUG_GO_NAVIGATOR_UNAVAILABLE'
+            throw error
+          }
+          await worker.warehouse.gotoNear(target.x, target.y, target.z)
+          if (reply) worker.msg(username, this.formatDebugGoArrivalReply(target))
+          return { status: 'arrived', target }
+        }, {
+          exclusive: true,
+          stickyWorker: this,
+          onCancelled: () => {
+            if (reply) this.msg(username, '调试 前往失败：排队任务已取消。')
+          }
+        })
+        Promise.resolve(task).catch(error => this.handleCommandError(username, error))
         return true
       } catch (error) {
         if (reply) this.msg(username, `调试 前往失败：${error?.message || error}`)
@@ -893,8 +929,12 @@ class CloudStoreService {
     return Object.freeze({ username: playerName, x, y, z })
   }
 
-  formatDebugGoPositionReply (target) {
-    return `机器人 ${this.bot.username || this.botId} 已解析玩家 ${target.username} 的位置快照：x=${target.x}, y=${target.y}, z=${target.z}；当前只解析坐标，不移动机器人。`
+  formatDebugGoStartReply (target) {
+    return `机器人 ${this.bot.username || this.botId} 已锁定玩家 ${target.username} 的位置快照：x=${target.x}, y=${target.y}, z=${target.z}；已提交前往任务。`
+  }
+
+  formatDebugGoArrivalReply (target) {
+    return `机器人 ${this.bot.username || this.botId} 已到达玩家 ${target.username} 的位置附近（快照：x=${target.x}, y=${target.y}, z=${target.z}）。`
   }
 
   setCushionMovementEnabled (enabled) {
@@ -1265,8 +1305,14 @@ class CloudStoreService {
       this.active = null
       return
     }
-    console.error(error)
     const context = this.active || error?.commandContext
+    if (context?.type === 'debug_go') {
+      const code = error?.code ? `[${error.code}] ` : ''
+      this.msg(username, `调试 前往失败：${code}${error?.message || error}`)
+      this.active = null
+      return
+    }
+    console.error(error)
     if (context?.type === 'withdraw' && context.targetUsername && context.targetUsername !== username) {
       const repair = context.deliveryMode === 'repair'
       this.msg(context.targetUsername, repair
@@ -1656,7 +1702,8 @@ class CloudStoreService {
             ? `任务已加入队列，将等待 ${stickyWorker.bot?.username || stickyWorker.botId || this.bot.username} 处理，前面还有 ${Math.max(0, position - 1)} 个任务。`
             : `任务已加入队列，前面还有 ${Math.max(0, position - 1)} 个任务。`)
         }
-      }
+      },
+      onCancelled: options.onCancelled
     })
   }
 

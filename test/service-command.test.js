@@ -14,6 +14,7 @@ function createService ({ admin = true } = {}) {
     canonicalPlayerUuid: uuid => uuid,
     resolveOfflineUuidToMojang: uuid => uuid,
     getPlayerByUsername: () => null,
+    currentCommandLogId: () => 0,
     createCommandLog: entry => {
       commandLogs.push(entry)
       return commandLogs.length
@@ -24,9 +25,15 @@ function createService ({ admin = true } = {}) {
   }
   const taskPool = {
     accepted: 0,
+    enqueued: [],
+    workers: new Set(),
     acceptIncoming: () => {
       taskPool.accepted++
       return true
+    },
+    enqueue: task => {
+      taskPool.enqueued.push(task)
+      return Promise.resolve({ status: 'queued' })
     }
   }
   const bot = {
@@ -210,30 +217,35 @@ test('invalid cushion mode syntax is rejected without changing mode', () => {
   assert.match(fixture.sent.join(' '), /坐垫移动 开\/关/)
 })
 
-test('private debug go reports a loaded player position without navigating', () => {
-  const fixture = createService()
-  const active = { type: 'withdraw' }
-  let gotoCalls = 0
+test('private debug go navigates the receiving worker to a player position snapshot', async () => {
+  const group = createBotGroup()
+  const fixture = group.fixtures[0]
+  const calls = []
   fixture.service.bot.players.Admin.entity = {
     position: { x: 12.5, y: 64, z: -7.25 }
   }
-  fixture.service.active = active
+  fixture.service.bot.pathfinder = {}
   fixture.service.warehouse = {
-    gotoNear: async () => {
-      gotoCalls++
+    gotoNear: async (x, y, z) => {
+      calls.push({ bot: fixture.service.bot.username, x, y, z })
     }
   }
 
   fixture.service.handleIncoming('Admin', '调试 前往', 'whisper', { channel: 'private' })
+  await flushTasks()
 
-  assert.equal(gotoCalls, 0)
-  assert.equal(fixture.service.active, active)
+  assert.deepEqual(calls, [{ bot: 'BotA', x: 12.5, y: 64, z: -7.25 }])
+  assert.equal(fixture.service.active, null)
   assert.equal(fixture.taskPool.accepted, 0)
-  assert.match(fixture.sent.join(' '), /BotA.*Admin.*12\.5.*64.*-7\.25/)
+  assert.match(fixture.sent.join(' '), /BotA.*Admin.*12\.5.*64.*-7\.25.*已提交前往任务/)
+  assert.match(fixture.sent.join(' '), /BotA.*Admin.*已到达/)
 })
 
 test('debug go accepts a case-insensitive player entry', () => {
   const fixture = createService()
+  fixture.service.ready = true
+  fixture.service.bot.pathfinder = {}
+  fixture.service.warehouse = { gotoNear: async () => {} }
   delete fixture.service.bot.players.Admin
   fixture.service.bot.players.admiN = {
     uuid: 'uuid-admin',
@@ -297,6 +309,139 @@ test('debug go does not resolve the player after the position snapshot is taken'
 
   assert.deepEqual(snapshot, { username: 'Admin', x: 4, y: 5, z: 6 })
   assert.equal(Object.isFrozen(snapshot), true)
+})
+
+test('queued debug go waits for the receiving worker and keeps the original snapshot', async () => {
+  const group = createBotGroup()
+  const fixture = group.fixtures[0]
+  const calls = []
+  const player = {
+    entity: { position: { x: 20, y: 65, z: 30 } }
+  }
+  fixture.service.bot.players.Admin = player
+  fixture.service.bot.pathfinder = {}
+  fixture.service.warehouse = {
+    gotoNear: async (x, y, z) => {
+      calls.push({ bot: fixture.service.bot.username, x, y, z })
+    }
+  }
+  fixture.service.active = { type: 'withdraw' }
+
+  fixture.service.handleIncoming('Admin', '!调试 前往', 'whisper', { channel: 'private' })
+  await flushTasks()
+  assert.deepEqual(calls, [])
+  assert.equal(group.pool.queue.length, 1)
+  assert.equal(group.pool.queue[0].exclusive, true)
+  assert.equal(group.pool.queue[0].stickyWorker, fixture.service)
+
+  player.entity.position.x = 999
+  player.entity.position.y = 70
+  player.entity.position.z = 999
+  fixture.service.active = null
+  group.pool.dispatch()
+  await flushTasks()
+
+  assert.deepEqual(calls, [{ bot: 'BotA', x: 20, y: 65, z: 30 }])
+})
+
+test('debug go reports when the exclusive task is cancelled before execution', async () => {
+  const group = createBotGroup()
+  const fixture = group.fixtures[0]
+  let gotoCalls = 0
+  fixture.service.bot.players.Admin.entity = {
+    position: { x: 5, y: 66, z: 7 }
+  }
+  fixture.service.bot.pathfinder = {}
+  fixture.service.warehouse = {
+    gotoNear: async () => {
+      gotoCalls++
+    }
+  }
+  group.pool.fused = true
+
+  fixture.service.handleIncoming('Admin', '!调试 前往', 'whisper', { channel: 'private' })
+  await flushTasks()
+
+  assert.equal(gotoCalls, 0)
+  assert.match(fixture.sent.join(' '), /调试 前往失败.*任务池.*未受理/)
+})
+
+test('debug go propagates navigation failures without reporting arrival', async () => {
+  const group = createBotGroup()
+  const fixture = group.fixtures[0]
+  fixture.service.bot.players.Admin.entity = {
+    position: { x: 8, y: 9, z: 10 }
+  }
+  fixture.service.bot.pathfinder = {}
+  fixture.service.warehouse = {
+    gotoNear: async () => {
+      const error = new Error('cushion Shift dismount was not confirmed')
+      error.code = 'CUSHION_DISMOUNT_FAILED'
+      throw error
+    }
+  }
+
+  fixture.service.handleIncoming('Admin', '!调试 前往', 'whisper', { channel: 'private' })
+  await flushTasks()
+
+  assert.match(fixture.sent.join(' '), /调试 前往失败.*CUSHION_DISMOUNT_FAILED.*dismount was not confirmed/)
+  assert.equal(fixture.sent.filter(message => message.includes('调试 前往失败')).length, 1)
+  assert.doesNotMatch(fixture.sent.join(' '), /已到达/)
+})
+
+test('debug go reports when its queued task is cancelled before execution', async () => {
+  const group = createBotGroup()
+  const fixture = group.fixtures[0]
+  let gotoCalls = 0
+  fixture.service.bot.players.Admin.entity = {
+    position: { x: 11, y: 67, z: 13 }
+  }
+  fixture.service.bot.pathfinder = {}
+  fixture.service.warehouse = {
+    gotoNear: async () => {
+      gotoCalls++
+    }
+  }
+  fixture.service.active = { type: 'withdraw' }
+
+  fixture.service.handleIncoming('Admin', '!调试 前往', 'whisper', { channel: 'private' })
+  await flushTasks()
+  const cancelled = group.pool.cancelQueuedForWorker(fixture.service)
+  await flushTasks()
+
+  assert.equal(cancelled, 1)
+  assert.equal(gotoCalls, 0)
+  assert.match(fixture.sent.join(' '), /调试 前往失败.*排队任务已取消/)
+})
+
+test('debug go never substitutes another worker when the receiver is unavailable', async () => {
+  const group = createBotGroup()
+  const receiver = group.fixtures[0]
+  const calls = []
+  let enqueueCalls = 0
+  const enqueue = group.pool.enqueue.bind(group.pool)
+  group.pool.enqueue = task => {
+    enqueueCalls++
+    return enqueue(task)
+  }
+  receiver.service.bot.players.Admin.entity = {
+    position: { x: 1, y: 2, z: 3 }
+  }
+  for (const fixture of group.fixtures) {
+    fixture.service.bot.pathfinder = {}
+    fixture.service.warehouse = {
+      gotoNear: async () => calls.push(fixture.service.bot.username)
+    }
+  }
+  receiver.service.ready = false
+
+  receiver.service.handleIncoming('Admin', '!调试 前往', 'whisper', { channel: 'private' })
+  await flushTasks()
+
+  assert.deepEqual(calls, [])
+  assert.equal(enqueueCalls, 0)
+  assert.match(receiver.sent.join(' '), /接收机器人 BotA 当前不可用/)
+  assert.doesNotMatch(group.replies().join(' '), /已到达/)
 })
 
 test('non-admin debug go is silently ignored', () => {
@@ -405,6 +550,11 @@ function createBotGroup (options = {}) {
     return fixture
   })
   return { pool, fixtures, replies: () => fixtures.flatMap(fixture => fixture.sent) }
+}
+
+async function flushTasks () {
+  await new Promise(resolve => setImmediate(resolve))
+  await new Promise(resolve => setImmediate(resolve))
 }
 
 test('public craft debug toggles every online bot before sending one final reply', () => {
@@ -541,21 +691,30 @@ test('public cushion mode toggles every ready bot once without clearing active t
   assert.match(group.replies()[0], /2 个机器人.*坐垫移动模式已开启/)
 })
 
-test('public debug go resolves one player snapshot on only the accepting bot', () => {
+test('public debug go navigates only the accepting bot', async () => {
   const group = createBotGroup()
+  const calls = []
   group.fixtures.forEach((fixture, index) => {
     fixture.service.bot.players.Admin.entity = {
       position: { x: index + 1, y: 64 + index, z: 100 + index }
+    }
+    fixture.service.bot.pathfinder = {}
+    fixture.service.warehouse = {
+      gotoNear: async (x, y, z) => {
+        calls.push({ bot: fixture.service.bot.username, x, y, z })
+      }
     }
   })
 
   for (const fixture of group.fixtures) {
     fixture.service.handleIncoming('Admin', '!调试 前往', 'chat', { channel: 'public' })
   }
+  await flushTasks()
 
-  assert.equal(group.replies().length, 1)
-  assert.match(group.replies()[0], /BotA.*1.*64.*100/)
-  assert.doesNotMatch(group.replies()[0], /BotB|BotC/)
+  assert.deepEqual(calls, [{ bot: 'BotA', x: 1, y: 64, z: 100 }])
+  assert.equal(group.replies().length, 2)
+  assert.match(group.replies().join(' '), /BotA.*1.*64.*100/)
+  assert.doesNotMatch(group.replies().join(' '), /BotB|BotC/)
 })
 
 test('one cushion mode failure does not stop the remaining bots', () => {
