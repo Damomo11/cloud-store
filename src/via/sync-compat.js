@@ -109,15 +109,13 @@ function installRepairSync (bot) {
   const origWrite = bot._client.write.bind(bot._client)
   bot._client.write = function (name, params) {
     if (name === 'teleport_confirm') {
-      if (lastTeleport) {
-        params = {
-          ...params,
-          x: lastTeleport.x,
-          y: lastTeleport.y,
-          z: lastTeleport.z,
-          yRot: lastTeleport.yaw,
-          xRot: lastTeleport.pitch
-        }
+      params = {
+        ...params,
+        x: lastTeleport ? lastTeleport.x : (params?.x ?? 0),
+        y: lastTeleport ? lastTeleport.y : (params?.y ?? 0),
+        z: lastTeleport ? lastTeleport.z : (params?.z ?? 0),
+        yRot: lastTeleport ? lastTeleport.yaw : (params?.yRot ?? 0),
+        xRot: lastTeleport ? lastTeleport.pitch : (params?.xRot ?? 0)
       }
     } else if (name === 'block_dig' && params && typeof params.status === 'number' && params.status >= 1) {
       // 1.21.11 status: 0=start,1=abort,2=stop,3=drop_all,4=drop,5=release

@@ -11,7 +11,7 @@
 let installed = false
 
 function longToBigInt (arr) {
-  return BigInt.asIntN(64, (BigInt(arr[0]) << 32n)) | BigInt(arr[1])
+  return BigInt.asIntN(64, (BigInt(arr[0]) << 32n) | BigInt.asUintN(32, BigInt(arr[1])))
 }
 
 // 兼容 26.x 单字段（age）与 1.21.x 双字段（time/age）的 update_time
