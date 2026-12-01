@@ -29,6 +29,29 @@ test('a confirmed cushion hop cancels old path control, clicks once, and Shift-d
   assert.ok(f.controls.some(([state, enabled]) => state === 'sneak' && enabled === false))
 })
 
+test('cushion lookAt uses a Mineflayer-compatible Vec3 before clicking', async () => {
+  const f = createControllerFixture()
+  let lookedAt = null
+  f.bot.lookAt = async target => {
+    if (typeof target?.minus !== 'function') {
+      throw new TypeError('point.minus is not a function')
+    }
+    lookedAt = target
+  }
+
+  const result = await f.controller.approach({
+    target: { x: 4, y: 64, z: 0 },
+    maxHops: 1
+  })
+
+  assert.equal(result.outcome, 'arrived')
+  assert.equal(result.hops, 1)
+  assert.equal(f.clicks(), 1)
+  assert.equal(lookedAt.x, 4)
+  assert.equal(lookedAt.y, 64.125)
+  assert.equal(lookedAt.z, 0)
+})
+
 test('a completed route emits one structured summary with the confirmed landing', async () => {
   const f = createControllerFixture()
 
