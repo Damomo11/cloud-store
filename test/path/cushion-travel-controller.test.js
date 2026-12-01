@@ -270,7 +270,7 @@ test('a missing mount response times out through the late window and releases th
   assert.equal(f.registry.leases.size, 0)
 })
 
-test('abort wakes an in-flight mount wait and still performs bounded cleanup', async () => {
+test('abort wakes an in-flight mount wait and keeps an unconfirmed lease protected', async () => {
   const f = createControllerFixture({
     mountTimeoutMs: 200,
     lateMountGraceMs: 200
@@ -288,8 +288,9 @@ test('abort wakes an in-flight mount wait and still performs bounded cleanup', a
   assert.equal(result.reason, 'CANCELLED')
   assert.equal(result.cancelReason, 'mode disabled')
   assert.equal(result.hops, 0)
+  assert.equal(result.mountUnsettled, true)
   assert.equal(f.bot.vehicle, null)
-  assert.equal(f.registry.leases.size, 0)
+  assert.equal(f.registry.leases.size, 1)
   assert.deepEqual(f.pathfinderCalls, [['cancelNow', 'cushion-travel']])
   const summary = JSON.parse(f.logs.find(line => line.startsWith('[cushion-travel] ')).slice('[cushion-travel] '.length))
   assert.equal(summary.cancelReason, 'mode disabled')
@@ -321,6 +322,68 @@ test('cancellation observes a late mount and dismounts it before releasing the l
   assert.equal(f.bot.vehicle, null)
   assert.equal(f.registry.leases.size, 0)
   assert.ok(f.controls.some(([state, enabled]) => state === 'sneak' && enabled === true))
+})
+
+test('an unresolved cancelled click retains its lease for the configured ttl', async () => {
+  const clock = { value: 0 }
+  const registry = new CushionLeaseRegistry({ ttlMs: 10, now: () => clock.value })
+  const f = createControllerFixture({
+    registry,
+    now: () => clock.value,
+    mountTimeoutMs: 200,
+    lateMountGraceMs: 5
+  })
+  f.bot.useOn = () => {
+    setTimeout(() => f.controller.abort('task fuse'), 1)
+  }
+
+  const result = await f.controller.approach({
+    target: { x: 14, y: 64, z: 0 },
+    maxHops: 1
+  })
+
+  assert.equal(result.outcome, 'exhausted')
+  assert.equal(result.reason, 'CANCELLED')
+  assert.equal(result.mountUnsettled, true)
+  assert.equal(f.registry.leases.size, 1)
+  assert.equal(f.registry.tryAcquire({
+    ownerId: 'BotB',
+    dimension: 'overworld',
+    x: 4,
+    y: 64,
+    z: 0
+  }), null)
+  clock.value = 11
+  assert.equal(f.registry.prune(), 1)
+  assert.equal(f.registry.leases.size, 0)
+})
+
+test('a cancelled late mount retains its lease when dismount cannot be confirmed', async () => {
+  const f = createControllerFixture({
+    mountTimeoutMs: 200,
+    lateMountGraceMs: 40,
+    dismountTimeoutMs: 2,
+    dismountAttempts: 1
+  })
+  f.bot.useOn = entity => {
+    setTimeout(() => f.controller.abort('mode disabled'), 1)
+    setTimeout(() => {
+      f.bot.vehicle = entity
+      f.bot.emit('mount')
+    }, 5)
+  }
+  f.bot.setControlState = (state, enabled) => {
+    f.controls.push([state, enabled])
+    if (state === 'sneak' && enabled) throw new Error('control packet unavailable')
+  }
+
+  await assert.rejects(
+    f.controller.approach({ target: { x: 14, y: 64, z: 0 }, maxHops: 1 }),
+    error => error.code === 'CUSHION_DISMOUNT_FAILED'
+  )
+
+  assert.equal(f.bot.vehicle?.name, 'cushion')
+  assert.equal(f.registry.leases.size, 1)
 })
 
 test('abort during click pacing prevents the pending click and releases resources', async () => {

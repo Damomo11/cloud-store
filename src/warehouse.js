@@ -4227,6 +4227,16 @@ class Warehouse {
         })
         throw error
       }
+      if (result?.mountUnsettled) {
+        const error = new Error('cushion mount remains unsettled; residual path is blocked')
+        error.code = 'CUSHION_MOUNT_UNSETTLED'
+        this.writeCushionTravelDebug('cushion_fallback_blocked', debugContext, {
+          mode: 'cushion',
+          reason: error.code,
+          message: error.message
+        })
+        throw error
+      }
       if (result?.outcome === 'arrived') {
         this.writeCushionTravelDebug('cushion_route_complete', debugContext, {
           mode: 'cushion',
