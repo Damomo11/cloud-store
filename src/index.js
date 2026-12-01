@@ -36,6 +36,7 @@ const {
 const { installFatalProtocolPacketCapture, isFatalProtocolReadError, releaseBotConnection, terminateBotTransport } = require('./botConnection')
 const { installClientTickEndPatch } = require('./tickEndPatch')
 const { installPlayerLoadedReport } = require('./playerLoaded')
+const { installAutoWelcome } = require('./autoWelcome')
 const { logLocalError } = require('./localErrorLog')
 const { configureTraceLog } = require('./traceLog')
 const { installConsoleLogBuffer } = require('./consoleLogBuffer')
@@ -336,6 +337,14 @@ function launchBot (state) {
   })
   const uninstallTickEndPatch = installClientTickEndPatch(bot)
   installPlayerLoadedReport(bot)
+  // 自动欢迎：检测到服务器「点击发送欢迎消息」按钮（/tsl bindwelcome ...）即代发，
+  // 云仓库 bot 与智能 bot 一起服务新玩家。挂在 spawn 前的原始包上即可，
+  // 与 service.start 无关（start 里还监听高层 chat，两边职责不同）。
+  const uninstallAutoWelcome = installAutoWelcome(bot, {
+    onTrigger: (full) => {
+      console.log(`[auto-welcome:${state.account.botName}] ${full}`)
+    }
+  })
   let loggedIn = false
   let spawned = false
   let lastDisconnectReason = ''
@@ -597,6 +606,7 @@ function launchBot (state) {
   bot.on('end', () => {
     clearInterval(loginWatchdog)
     uninstallTickEndPatch?.()
+    uninstallAutoWelcome?.()
     console.log(`[login:${state.account.botName}] Bot disconnected${lastDisconnectReason ? `: ${lastDisconnectReason}` : ''}`)
     if (!releaseBotConnection(state, bot, service, taskPool, 'connection ended', { terminate: false })) return
     state.status = state.desiredEnabled ? 'offline' : (state.removeAfterStop ? 'removed' : 'disabled')
