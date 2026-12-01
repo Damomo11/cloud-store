@@ -1,5 +1,6 @@
 'use strict'
 
+const Vec3 = require('vec3')
 const { sleep: defaultSleep } = require('../utils')
 const {
   distanceBetween,
@@ -500,8 +501,9 @@ class CushionTravelController {
       this.debug(state, 'validation_passed', { stage: 'before_look', candidate: candidateSummary })
       if (typeof this.bot.lookAt === 'function') {
         const position = candidate.position
-        this.debug(state, 'look_start', { candidate: candidateSummary, lookAt: { x: position.x, y: position.y + 0.125, z: position.z } })
-        await this.bot.lookAt({ x: position.x, y: position.y + 0.125, z: position.z }, true)
+        const lookTarget = new Vec3(position.x, position.y + 0.125, position.z)
+        this.debug(state, 'look_start', { candidate: candidateSummary, lookAt: copyPosition(lookTarget) })
+        await this.bot.lookAt(lookTarget, true)
         this.debug(state, 'look_end', { candidate: candidateSummary })
       }
       try {
