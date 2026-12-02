@@ -13,7 +13,7 @@ function makePair (state, clientDirection) {
   // nmp 的方向由 isServer 推导：bot 侧序列化 = toClient（isServer:true）
   return {
     ser: createSerializer({ version: '26.3', state, isServer: clientDirection === 'toClient' }),
-    des: createDeserializer({ version: '26.3', state })
+    des: createDeserializer({ version: '26.3', state, isServer: clientDirection === 'toServer' })
   }
 }
 
@@ -31,6 +31,35 @@ test('补丁后的 26.3 协议可被 nmp 编译器编译', () => {
       assert.doesNotThrow(() => createSerializer({ version: '26.3', state, isServer }), `${state}.${dir} 编译失败`)
     }
   }
+})
+
+test('26.3 use_entity 兼容旧版 bot.useOn 载荷', () => {
+  const EventEmitter = require('node:events')
+  const { installRepairSync } = require('../src/via/sync-compat')
+  const client = new EventEmitter()
+  const writes = []
+  client.write = (name, params) => writes.push({ name, params })
+  installRepairSync({ _client: client, entities: {} })
+
+  client.write('use_entity', {
+    target: 42,
+    mouse: 0,
+    sneaking: false
+  })
+
+  assert.deepStrictEqual(writes, [{
+    name: 'use_entity',
+    params: {
+      target: 42,
+      hand: 'main_hand',
+      location: { x: 0, y: 0, z: 0 },
+      sneaking: false
+    }
+  }])
+  const pair = makePair('play', 'toServer')
+  const { params } = roundTrip(pair, 'use_entity', writes[0].params)
+  assert.strictEqual(params.hand, 'main_hand')
+  assert.deepStrictEqual(params.location, { x: 0, y: 0, z: 0 })
 })
 
 test('rel_entity_move：properties 是打包位段（onGround|stepCount<<1），0/1/2 步三种形态', () => {
@@ -327,4 +356,44 @@ test('sync_entity_position 扁平化与注册顺序无关（生产：repair 先�
   client.emit('sync_entity_position', { entityId: 42, pathType: 1, path: { steps: [] }, yaw: 0, pitch: 0, onGround: true })
   assert.strictEqual(entity.position.x, 9.5, '空步列表必须保持当前位置而不是写 NaN')
   assert.strictEqual(entity.velocity.x, 0)
+})
+
+test('entity_metadata：26.3 新增 type 43 (dye_color) 真包字节全量消费', () => {
+  const pair = makePair('play', 'toClient')
+  // 生产日志实测样本：坐垫 cushion 颜色元数据（08=index, 2b=type 43, 0c=color 12, ff=end）
+  const buf = Buffer.from('65ded4c2ce03082b0cff', 'hex')
+  const { data, buffer } = pair.des.parsePacketBuffer(buf)
+  assert.strictEqual(data.name, 'entity_metadata')
+  assert.strictEqual(buffer.length, 10)
+  assert.strictEqual(data.params.metadata[0].key, 8)
+  assert.strictEqual(data.params.metadata[0].type, 'dye_color')
+  assert.strictEqual(data.params.metadata[0].value, 12)
+})
+
+test('player_info：action bit6=update_list_order(0x40), bit7=update_hat(0x80)', () => {
+  const pair = makePair('play', 'toClient')
+  const { params } = roundTrip(pair, 'player_info', {
+    action: {
+      add_player: false,
+      initialize_chat: false,
+      update_game_mode: true,
+      update_listed: true,
+      update_latency: true,
+      update_display_name: false,
+      update_list_order: true,
+      update_hat: false
+    },
+    data: [{
+      uuid: '00000000-0000-0000-0000-000000000030',
+      gamemode: 0,
+      listed: 1,
+      latency: 13,
+      listPriority: -49
+    }]
+  })
+  assert.strictEqual(params.action._value, 0x5c)
+  assert.strictEqual(params.action.update_list_order, true)
+  assert.strictEqual(params.action.update_hat, false)
+  assert.strictEqual(params.data[0].listPriority, -49)
+  assert.strictEqual(params.data[0].showHat, undefined)
 })

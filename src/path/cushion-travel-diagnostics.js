@@ -4,6 +4,7 @@ const {
   distanceBetween,
   normalizeCushionName
 } = require('./cushion-candidate-planner')
+const { resolveCushionInteractionRange } = require('./cushion-interaction-range')
 const { cushionLeaseKey } = require('./cushion-lease-registry')
 
 function copyPosition (position) {
@@ -70,6 +71,7 @@ class CushionTravelDiagnostics {
     const currentTargetDistance = finitePosition(current) && finitePosition(target)
       ? distanceBetween(current, target)
       : null
+    const interaction = resolveCushionInteractionRange(this.bot)
     let currentTime = null
     try { currentTime = this.now() } catch {}
     const result = []
@@ -88,7 +90,7 @@ class CushionTravelDiagnostics {
         const lease = key ? this.leaseRegistry?.leases?.get(key) : null
         const isVisited = Boolean(key && visited?.has?.(key))
         const sameDimension = !entityDimension || entityDimension === dimension
-        const withinInteractionRadius = distance !== null && distance <= 6
+        const withinInteractionRadius = distance !== null && distance <= interaction.range
         const improvesTarget = currentTargetDistance !== null &&
           distanceToTarget !== null &&
           distanceToTarget <= currentTargetDistance - progressEpsilon
@@ -127,7 +129,11 @@ class CushionTravelDiagnostics {
     } catch (error) {
       return { error: error?.message || String(error), entities: [] }
     }
-    return { entities: result }
+    return {
+      interactionRange: interaction.range,
+      interactionRangeSource: interaction.source,
+      entities: result
+    }
   }
 
   leaseSnapshot () {

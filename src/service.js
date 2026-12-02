@@ -4818,12 +4818,15 @@ class CloudStoreService {
           const item = drawable[0]
           return { itemKey: item.itemKey, itemId: item.itemId, displayName: item.displayName }
         }
+        // 多个可取的模糊匹配先走裸附魔名回退：纯书优先 + 最高级规则
+        // （2026-12-01 生产回归：耐久三纯书与复合书都 drawable 时，
+        // 这里直接报不够精确，轮不到 #155 修过的最高级纯书逻辑）。
+        const enchantedBook = this.resolveHighestStockedEnchantedBook(name, playerUuid, storageOwner)
+        if (enchantedBook) return enchantedBook
         if (drawable.length > 1) {
           const names = drawable.map(item => this.formatCandidateForWithdraw(item)).slice(0, 5).join('，')
           throw new Error(`物品名不够精确：${name}，匹配到 ${names}`)
         }
-        const enchantedBook = this.resolveHighestStockedEnchantedBook(name, playerUuid, storageOwner)
-        if (enchantedBook) return enchantedBook
         throw new Error(`没有找到你能取的物品：${name}`)
       }
       const enchantedBook = this.resolveHighestStockedEnchantedBook(name, playerUuid, storageOwner)

@@ -31,7 +31,13 @@ function createControllerFixture (options = {}) {
   const bot = new EventEmitter()
   bot.username = botId
   bot.game = { dimension: 'overworld' }
-  bot.entity = { id: 100, position: { x: 0, y: 64, z: 0 } }
+  bot.entity = {
+    id: 100,
+    position: { x: 0, y: 64, z: 0 },
+    attributes: {
+      'player.entity_interaction_range': { value: 6 }
+    }
+  }
   bot.controlState = {}
   bot.entities = {
     1: { id: 1, name: 'cushion', position: { x: 4, y: 64, z: 0 } },
