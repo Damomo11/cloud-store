@@ -5155,9 +5155,54 @@ class CloudStoreService {
     return amount
   }
 
+  // 精确取货格式：!取*名字/短码*数量*-*名字/短码*数量*...-@目标玩家
+  // 例：!取*61bd06*5* 或 !取*61bd06*5*-*圆石*1*-@Linzuor_
+  // 以开头的 * 触发；每段必须“名字*数量”，段间用 -* 或 - 分隔；
+  // 尾部可用 -@玩家名 指定代取对象。解析失败直接报错，不做模糊猜测。
+  parseStrictWithdrawList (raw, playerUuid = '', storageOwner = null) {
+    let body = raw
+    let targetUsername = ''
+    const at = body.lastIndexOf('-@')
+    if (at !== -1) {
+      targetUsername = body.slice(at + 2).trim()
+      if (!/^[A-Za-z0-9_]{3,16}$/.test(targetUsername)) {
+        throw new Error(`精确格式：-@ 后面的玩家 ID 格式不正确（"${targetUsername}"）。`)
+      }
+      body = body.slice(0, at)
+    }
+    body = body.replace(/^\*+/, '')
+    const chunks = body.split('-')
+      .map(chunk => chunk.replace(/^\*+/, '').replace(/\*+$/, '').trim())
+      .filter(Boolean)
+    if (!chunks.length) throw new Error('精确格式：没有解析到任何取货段。格式示例：!取*石头*64。')
+    const requests = []
+    for (const chunk of chunks) {
+      const parts = chunk.split('*').map(part => part.trim()).filter(Boolean)
+      if (parts.length !== 2) {
+        throw new Error(`精确格式错误："*${chunk}*" 每段应为 名字*数量。格式示例：!取*石头*64*-@玩家。`)
+      }
+      const [name, amountText] = parts
+      let item
+      if (/^[0-9a-fA-F]{6}$/.test(name) && this.resolveStoredItemByShortCode(name)) {
+        item = this.resolveStoredItemByShortCode(name)
+      } else {
+        item = this.resolveStoredItemForWithdraw(name, playerUuid, storageOwner)
+      }
+      const amount = this.parsePositiveAmount(amountText, `数量：${name}`)
+      requests.push({ ...item, amount })
+    }
+    return { requests, targetUsername }
+  }
+
   parseWithdrawCommand (text, owner, fallbackTarget = '', playerUuid = '') {
     const raw = this.extractWithdrawText(text, owner).trim()
     if (!raw) return { requests: [], targetUsername: fallbackTarget }
+
+    // 精确格式分支：以 * 开头走严格解析，绝不回落到模糊匹配
+    if (raw.startsWith('*')) {
+      const parsed = this.parseStrictWithdrawList(raw, playerUuid, owner)
+      return { requests: parsed.requests, targetUsername: parsed.targetUsername || fallbackTarget }
+    }
 
     const targetMatch = raw.match(/\s+([A-Za-z0-9_]{3,16})$/)
     if (targetMatch) {

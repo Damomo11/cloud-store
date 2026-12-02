@@ -3891,6 +3891,13 @@ const HTML = `<!doctype html>
               </div>
               <div class="command-row">
                 <div>
+                  <div class="command-name">精确取货格式</div>
+                  <div class="command-desc">名字或短码用 * 包住数量，多段用 - 连接，尾部 -@玩家 代取。数量不会误判成玩家名，推荐多物品时使用。</div>
+                </div>
+                <code class="cmd">/msg <span class="help-bot">bot</span> 取*石头*64*-*红石块*3*-@玩家ID</code>
+              </div>
+              <div class="command-row">
+                <div>
                   <div class="command-name">查询物品</div>
                   <div class="command-desc">查询当前默认仓库，一次只查询一种物品。</div>
                 </div>
