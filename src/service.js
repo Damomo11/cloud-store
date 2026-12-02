@@ -5164,16 +5164,6 @@ class CloudStoreService {
       const candidateTarget = targetMatch[1]
       const itemText = raw.slice(0, -targetMatch[0].length).trim()
       if (itemText) {
-        // 尾部是纯数字时优先按"数量"解释（如 !取 石头 128），
-        // 只有整串解释不通时才把尾部数字当目标玩家名。
-        if (/^\d+$/.test(candidateTarget)) {
-          try {
-            return {
-              requests: this.parseWithdraw(raw, playerUuid, owner),
-              targetUsername: fallbackTarget
-            }
-          } catch {}
-        }
         try {
           return {
             requests: this.parseWithdraw(itemText, playerUuid, owner),
