@@ -357,3 +357,43 @@ test('sync_entity_position 扁平化与注册顺序无关（生产：repair 先�
   assert.strictEqual(entity.position.x, 9.5, '空步列表必须保持当前位置而不是写 NaN')
   assert.strictEqual(entity.velocity.x, 0)
 })
+
+test('entity_metadata：26.3 新增 type 43 (dye_color) 真包字节全量消费', () => {
+  const pair = makePair('play', 'toClient')
+  // 生产日志实测样本：坐垫 cushion 颜色元数据（08=index, 2b=type 43, 0c=color 12, ff=end）
+  const buf = Buffer.from('65ded4c2ce03082b0cff', 'hex')
+  const { data, buffer } = pair.des.parsePacketBuffer(buf)
+  assert.strictEqual(data.name, 'entity_metadata')
+  assert.strictEqual(buffer.length, 10)
+  assert.strictEqual(data.params.metadata[0].key, 8)
+  assert.strictEqual(data.params.metadata[0].type, 'dye_color')
+  assert.strictEqual(data.params.metadata[0].value, 12)
+})
+
+test('player_info：action bit6=update_list_order(0x40), bit7=update_hat(0x80)', () => {
+  const pair = makePair('play', 'toClient')
+  const { params } = roundTrip(pair, 'player_info', {
+    action: {
+      add_player: false,
+      initialize_chat: false,
+      update_game_mode: true,
+      update_listed: true,
+      update_latency: true,
+      update_display_name: false,
+      update_list_order: true,
+      update_hat: false
+    },
+    data: [{
+      uuid: '00000000-0000-0000-0000-000000000030',
+      gamemode: 0,
+      listed: 1,
+      latency: 13,
+      listPriority: -49
+    }]
+  })
+  assert.strictEqual(params.action._value, 0x5c)
+  assert.strictEqual(params.action.update_list_order, true)
+  assert.strictEqual(params.action.update_hat, false)
+  assert.strictEqual(params.data[0].listPriority, -49)
+  assert.strictEqual(params.data[0].showHat, undefined)
+})

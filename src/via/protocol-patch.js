@@ -481,6 +481,28 @@ function patchFieldTypes (protocol) {
   playServer.packet_via_skip = 'void'
   play.packet_via_skip = 'void'
   protocol.configuration.toClient.types.packet_via_skip = 'void'
+
+  // 26.3：player_info action 位掩码修正 —— mc-data 26.1 把 bit6/bit7 写反，
+  // 真实协议 bit6(0x40)=UPDATE_LIST_ORDER、bit7(0x80)=UPDATE_HAT（线上 action=0x7d 带 listOrder 时会剩 4 字节）
+  const playerInfoAction = play.packet_player_info?.[1]?.find(f => f.name === 'action')?.type?.[1]
+  if (Array.isArray(playerInfoAction?.flags)) {
+    const hatIdx = playerInfoAction.flags.indexOf('update_hat')
+    const orderIdx = playerInfoAction.flags.indexOf('update_list_order')
+    if (hatIdx >= 0 && orderIdx >= 0 && hatIdx < orderIdx) {
+      playerInfoAction.flags[hatIdx] = 'update_list_order'
+      playerInfoAction.flags[orderIdx] = 'update_hat'
+    }
+  }
+
+  // 26.3：EntityDataSerializers 新增 43=DYE_COLOR（varint），用于坐垫 cushion 等实体颜色同步
+  // （线上 wire 65 <entityId> 08 2b <color 0..15> ff，缺 43 号分支会抛 Unexpected buffer end）
+  const metaEntry = T.entityMetadataEntry
+  if (metaEntry && Array.isArray(metaEntry[1])) {
+    const metaMappings = metaEntry[1].find(f => f.name === 'type')?.type?.[1]?.mappings
+    const metaFields = metaEntry[1].find(f => f.name === 'value')?.type?.[1]?.fields
+    if (metaMappings && metaMappings['43'] === undefined) metaMappings['43'] = 'dye_color'
+    if (metaFields && metaFields.dye_color === undefined) metaFields.dye_color = 'varint'
+  }
 }
 
 // ---------- 主入口 ----------
