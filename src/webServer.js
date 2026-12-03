@@ -482,6 +482,18 @@ class CloudStoreWebServer {
              created_at AS createdAt
       FROM transactions WHERE player_uuid = ? ORDER BY id DESC LIMIT 10000
     `).all(ownerUuid)
+    if (String(url.searchParams.get('view') || '').trim().toLowerCase() === 'summary') {
+      const owners = this.buildTransactionSummary(rows, {
+        ownerFilter: '',
+        itemFilter: itemQ || q,
+        dateFrom,
+        dateTo,
+        onlyOk: statusQ === 'ok'
+      })
+      // 用户视角固定查自己仓库；type/operator 筛选在汇总视图里无意义
+      // （已按存/取分桶），但 item/日期/状态仍生效。
+      return { ok: true, view: 'summary', ownerUuid, ownerLabel: this.db.ownerLabel(ownerUuid), owners }
+    }
     const transactionItems = this.prepareTransactionItems(rows)
     const result = []
     for (const row of rows) {
@@ -1697,7 +1709,9 @@ class CloudStoreWebServer {
     const ownerRaw = String(url.searchParams.get('owner') || '').trim()
     const ownerQ = ownerRaw.toLowerCase()
     const itemQ = String(url.searchParams.get('item') || '').trim().toLowerCase()
-    const limit = this.clampLimit(url.searchParams.get('limit'), 500, 2000)
+    // 上限直接给足（2 万行），且截断时把 truncated=true 带回去让前端明示，
+    // 不再让管理页默默只显示前 500 种——"显示不全"的根源。
+    const limit = this.clampLimit(url.searchParams.get('limit'), 20000, 20000)
     const where = ['b.amount > 0']
     const params = []
     if (ownerQ) {
@@ -1724,11 +1738,13 @@ class CloudStoreWebServer {
       WHERE ${where.join(' AND ')}
       ORDER BY b.owner_uuid COLLATE NOCASE ASC, i.display_name COLLATE NOCASE ASC
       LIMIT ?
-    `).all(...params, itemQ ? 100000 : limit * 3)
+    `).all(...params, itemQ ? 100000 : limit + 1)
     // 搜索（itemQ 非空）时取全量再在 JS 里匹配：原预取上限 limit*3（默认
     // 1500 行）会在大仓库（如 3009 行的椰汁橙）把排序后半的物品整段截
     // 掉——关键词命中的行若落在截断区，网页搜索结果就不完整。
 
+    const truncated = rows.length > limit
+    if (truncated) rows.length = limit
     const result = []
     const owners = new Set()
     const itemKeys = new Set()
@@ -1752,10 +1768,9 @@ class CloudStoreWebServer {
       owners.add(row.ownerUuid)
       itemKeys.add(row.itemKey)
       totalAmount += Number(row.amount || 0)
-      if (result.length >= limit) break
     }
 
-    return { ok: true, stats: { owners: owners.size, itemTypes: itemKeys.size, totalAmount }, rows: result }
+    return { ok: true, truncated, stats: { owners: owners.size, itemTypes: itemKeys.size, totalAmount }, rows: result }
   }
 
   apiAdminMismatches (session, url) {
@@ -1814,6 +1829,82 @@ class CloudStoreWebServer {
     return { ok: true, stats: { openRows: result.filter(row => row.status === 'open').length, extraAmount, missingAmount }, rows: result }
   }
 
+  // 汇总视图：把一段时间内某人取了什么、存了什么按物品聚合（不按时间排），
+  // 前端用图标网格分两栏展示。type 方向以 transactionTypeLabel 的口径为准。
+  transactionSummaryDirection (type) {
+    const inflow = new Set(['deposit', 'deposit_session', 'web_admin_add', 'web_admin_transfer_in', 'admin_adjust_add', 'warehouse_delete_transfer_in', 'web_admin_mismatch_transfer', 'residual_to_momo', 'momo_residual_physical_store', 'disconnect_recovery_deposit', 'deposit_residual_recovery', 'withdraw_failed_return', 'withdraw_tpa_timeout', 'withdraw_residual_return', 'withdraw_death_recovery', 'craft_produce'])
+    const outflow = new Set(['withdraw', 'web_admin_subtract', 'web_admin_transfer_out', 'admin_adjust_remove', 'warehouse_delete_transfer_out', 'disconnect_recovery_withdraw', 'withdraw_residual_recovery', 'craft_consume', 'shulker_repack'])
+    if (inflow.has(type)) return 'in'
+    if (outflow.has(type)) return 'out'
+    return ''
+  }
+
+  buildTransactionSummary (rows, { ownerFilter, itemFilter, dateFrom, dateTo, onlyOk }) {
+    // rows: transactions 原始行。先统一 decorate（盒内物品索引一并取好），
+    // 再按玩家分 in/out 两个桶聚合（同 itemKey 数量累加、不按时间排序）。
+    const shulkerBoxes = []
+    const seenBoxKeys = new Set()
+    const prepared = []
+    for (const row of rows) {
+      const decoratedItems = this.decorateTransactionItems(this.parseItemsJson(row.itemsJson))
+      for (const item of decoratedItems) {
+        const key = item.itemKey || ''
+        if (!key || !String(item.itemId || '').endsWith('shulker_box') || seenBoxKeys.has(key)) continue
+        seenBoxKeys.add(key)
+        shulkerBoxes.push(key)
+      }
+      prepared.push({ row, decoratedItems })
+    }
+    const contentsByBox = shulkerBoxes.length ? this.db.getShulkerContentsByBox(shulkerBoxes) : new Map()
+    const itemFilterMatch = item => !itemFilter || this.adminTransactionItemMatches(item, itemFilter)
+
+    const byOwner = new Map()
+    for (const { row, decoratedItems } of prepared) {
+      const createdAtLabel = this.formatBeijingTime(row.createdAt)
+      const createdDate = createdAtLabel.slice(0, 10)
+      if (dateFrom && createdDate < dateFrom) continue
+      if (dateTo && createdDate > dateTo) continue
+      if (onlyOk && String(row.status || '').toLowerCase() !== 'ok') continue
+      const direction = this.transactionSummaryDirection(row.type)
+      if (!direction) continue
+      const ownerLabel = this.db.ownerLabel(row.playerUuid)
+      if (ownerFilter && !this.textMatches(ownerLabel, ownerFilter) && !this.textMatches(row.username, ownerFilter) && !this.textMatches(row.playerUuid, ownerFilter)) continue
+      const key = row.playerUuid || ownerLabel
+      if (!byOwner.has(key)) byOwner.set(key, { playerUuid: row.playerUuid, ownerLabel, username: row.username, in: new Map(), out: new Map() })
+      const owner = byOwner.get(key)
+      const bucket = direction === 'in' ? owner.in : owner.out
+      for (const item of decoratedItems) {
+        if (!itemFilterMatch(item)) continue
+        const amount = Number(item.amount || 0)
+        if (amount <= 0) continue
+        const existing = bucket.get(item.itemKey)
+        if (existing) {
+          existing.amount += amount
+          continue
+        }
+        const entry = { ...item, amount }
+        if (String(item.itemId || '').endsWith('shulker_box') && contentsByBox.has(item.itemKey)) {
+          entry.shulkerContents = (contentsByBox.get(item.itemKey) || []).map(content => ({
+            ...this.adminItem(content),
+            amount: Number(content.amount || 0),
+            slotCount: Number(content.slotCount || 0)
+          }))
+        }
+        bucket.set(item.itemKey, entry)
+      }
+    }
+
+    const decorateBucket = map => [...map.values()].sort((a, b) => String(a.displayName || '').localeCompare(String(b.displayName || ''), undefined, { sensitivity: 'base' }))
+    return [...byOwner.values()]
+      .sort((a, b) => String(a.ownerLabel || '').localeCompare(String(b.ownerLabel || ''), 'zh-CN'))
+      .map(owner => ({
+        ownerLabel: owner.ownerLabel,
+        username: owner.username,
+        in: decorateBucket(owner.in),
+        out: decorateBucket(owner.out)
+      }))
+  }
+
   apiAdminTransactions (session, url) {
     this.requireAdmin(session)
     const q = String(url.searchParams.get('q') || '').trim().toLowerCase()
@@ -1836,6 +1927,17 @@ class CloudStoreWebServer {
       LIMIT ?
     `).all(fetchLimit)
     const transactionItems = this.prepareTransactionItems(rows)
+
+    if (String(url.searchParams.get('view') || '').trim().toLowerCase() === 'summary') {
+      const owners = this.buildTransactionSummary(rows, {
+        ownerFilter: ownerQ || q,
+        itemFilter: itemQ,
+        dateFrom,
+        dateTo,
+        onlyOk: statusQ === 'ok'
+      })
+      return { ok: true, view: 'summary', owners }
+    }
 
     const result = []
     for (const row of rows) {
@@ -3550,6 +3652,15 @@ const HTML = `<!doctype html>
     .admin-actionbar { position: sticky; bottom: 10px; z-index: 12; display: grid; grid-template-columns: minmax(180px, 1fr) minmax(180px, 260px) 130px auto; gap: 8px; align-items: center; margin-top: 12px; padding: 10px; border: 1px solid #4a3921; border-radius: 9px; background: rgba(20,18,15,.96); box-shadow: 0 8px 30px rgba(0,0,0,.35); }
     .mismatch-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
     .mismatch-columns h3 { color: var(--gold); margin: 5px 0 9px; }
+    /* 交易汇总视图：按玩家分块，存/取两栏，物品用图标网格 */
+    .tx-summary-owner { border: 1px solid var(--line); border-radius: 10px; background: #141416; padding: 14px; margin-bottom: 14px; }
+    .tx-summary-head { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; margin-bottom: 10px; }
+    .tx-summary-owner-name { color: var(--gold); font-weight: 800; font-size: 16px; }
+    .tx-summary-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    .tx-summary-columns h4 { color: var(--gold); margin: 4px 0 8px; font-size: 14px; }
+    .tx-summary-column-title { display: flex; align-items: center; gap: 6px; }
+    .tx-summary-count { color: var(--muted); font-size: 12px; }
+    @media (max-width: 860px) { .tx-summary-columns { grid-template-columns: 1fr; } }
     .mismatch-card { cursor: default; }
     .mismatch-actions { display: flex; gap: 6px; margin-top: 9px; }
     .mismatch-actions select { min-width: 0; width: 100%; padding: 6px; }
@@ -3802,6 +3913,7 @@ const HTML = `<!doctype html>
       <section id="transactionsView" class="hidden">
         <div class="toolbar">
           <div class="title">交易记录</div>
+          <select id="txView"><option value="list">明细视图</option><option value="summary">汇总视图</option></select>
           <select id="txOwner"></select>
           <input id="txType" placeholder="类型">
           <input id="txOperator" placeholder="操作者">
@@ -3813,6 +3925,7 @@ const HTML = `<!doctype html>
           <button id="txLoad" class="primary">查询</button>
           <button id="txRefresh" class="primary">刷新</button>
         </div>
+        <div id="txSummary" class="panel hidden"></div>
         <div id="transactions" class="panel tablewrap"></div>
         <div class="pager"><button id="txPrev">上一页</button><span id="txPage">第 1 / 1 页</span><button id="txNext">下一页</button></div>
       </section>
@@ -4097,6 +4210,7 @@ const HTML = `<!doctype html>
             <span id="adminInvStatus" class="muted">等待加载</span>
             <select id="adminInvOwner"><option value="">全部仓库</option></select>
             <input id="adminInvItem" placeholder="按物品/ID/短码筛选">
+            <label class="toolbar-check" title="勾选：显示潜影盒；不勾选：潜影盒内容与散装物品合并显示"><input id="adminShulkerBoxView" type="checkbox">显示潜影盒</label>
             <button id="adminInvLoad" class="primary">查询</button>
           </div>
           <div class="admin-transfer-top">
@@ -4167,6 +4281,7 @@ const HTML = `<!doctype html>
         </section>
         <section id="adminTransactions" class="hidden">
           <div class="toolbar">
+            <select id="adminTxView"><option value="list">明细视图</option><option value="summary">汇总视图</option></select>
             <input id="adminTxOwner" placeholder="目标仓库/玩家">
             <input id="adminTxType" placeholder="类型">
             <input id="adminTxOperator" placeholder="操作者">
@@ -4177,6 +4292,7 @@ const HTML = `<!doctype html>
             <input id="adminTxQ" placeholder="Bot/备注/操作者/其他字段">
             <button id="adminTxLoad" class="primary">查询</button>
           </div>
+          <div id="adminTxSummary" class="panel hidden"></div>
           <div id="adminTxTable" class="panel tablewrap"></div>
           <div class="pager"><button id="adminTxPrev">上一页</button><span id="adminTxPage">第 1 / 1 页</span><button id="adminTxNext">下一页</button></div>
         </section>
@@ -4267,7 +4383,7 @@ const HTML = `<!doctype html>
   <div id="tooltip" class="tooltip"></div>
 
   <script>
-    const state = { view: 'inventory', myTab: 'organizations', myPersonalAliasItemKey: '', myGlobalAliasItemKey: '', user: null, owners: [], owner: '', items: [], tx: [], txPage: 1, txTotalPages: 1, selected: new Map(), aliasMode: false, aliasItem: null, adminTab: 'inventory', adminAliasMode: false, adminGlobalAliasItem: null, adminOrganizationName: '', adminInventoryLoadId: 0, adminOwners: [], adminInventoryRows: new Map(), adminMismatchRows: new Map(), adminSelected: new Map(), adminAliasItem: null, adminTxPage: 1, adminTxTotalPages: 1, adminPaymentPage: 1, adminPaymentTotalPages: 1, actionCooldownUntil: 0, actionCooldownTimer: null, iconRenderId: 0, activePoll: null, iconCache: new Map(), inventoryCache: new Map(), inventoryLoadId: 0, shulkerBoxView: false, bulkItems: [], lastInventoryStats: null, iconScrollTimer: null, tipLocked: false, onlinePlayersTimer: null, loginChallengeTimer: null, loginChallengeExpiresAt: 0, loginChallengeCommand: '', subscriptionData: null, subscriptionOrganizationOwner: '', adminSubscriptionUserUuid: '' };
+    const state = { view: 'inventory', myTab: 'organizations', myPersonalAliasItemKey: '', myGlobalAliasItemKey: '', user: null, owners: [], owner: '', items: [], tx: [], txPage: 1, txTotalPages: 1, txView: 'list', selected: new Map(), aliasMode: false, aliasItem: null, adminTab: 'inventory', adminAliasMode: false, adminGlobalAliasItem: null, adminOrganizationName: '', adminInventoryLoadId: 0, adminOwners: [], adminInventoryRows: new Map(), adminMismatchRows: new Map(), adminSelected: new Map(), adminAliasItem: null, adminTxPage: 1, adminTxTotalPages: 1, adminTxView: 'list', adminPaymentPage: 1, adminPaymentTotalPages: 1, actionCooldownUntil: 0, actionCooldownTimer: null, iconRenderId: 0, activePoll: null, iconCache: new Map(), inventoryCache: new Map(), inventoryLoadId: 0, shulkerBoxView: false, adminShulkerBoxView: false, bulkItems: [], lastInventoryStats: null, iconScrollTimer: null, tipLocked: false, onlinePlayersTimer: null, loginChallengeTimer: null, loginChallengeExpiresAt: 0, loginChallengeCommand: '', subscriptionData: null, subscriptionOrganizationOwner: '', adminSubscriptionUserUuid: '' };
     const $ = id => document.getElementById(id);
     const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
     const num = value => Number(value || 0).toLocaleString('zh-CN');
@@ -4843,6 +4959,52 @@ const HTML = `<!doctype html>
       }).join(' ');
     }
 
+    // 汇总视图的物品格：和明细一致的潜影盒 tooltip，外加汇总数量角标。
+    function txSummaryItemHtml(item, tooltipItems) {
+      const isShulker = String(item.itemId || '').endsWith('shulker_box');
+      let tooltipKey = '';
+      if (isShulker && item.shulkerContents?.length && tooltipItems) {
+        tooltipKey = 's' + tooltipItems.size;
+        tooltipItems.set(tooltipKey, item);
+      }
+      const tipAttr = tooltipKey ? ' data-transaction-tip="' + esc(tooltipKey) + '"' : '';
+      return '<div class="item tx-summary-item' + (isShulker ? ' chest-shulker-item' : '') + '"' + tipAttr + '>' +
+        '<div class="icon"><img src="' + esc(iconUrl(item.itemId, 'item')) + '" alt="" loading="lazy"><span class="fallback">' + esc((item.displayName || item.itemId).slice(0, 4)) + '</span><span class="count">' + esc(shortCount(item.amount)) + '</span></div>' +
+        '<div class="name" title="' + esc(item.displayName || item.itemId) + '">' + esc(item.displayName || item.itemId) + '</div></div>';
+    }
+
+    function txSummaryBucketHtml(items, title, tooltipItems, emptyText) {
+      const totalAmount = items.reduce((sum, item) => sum + Number(item.amount || 0), 0);
+      return '<div><h4 class="tx-summary-column-title">' + esc(title) + '<span class="tx-summary-count">' + num(items.length) + ' 种 · ' + num(totalAmount) + ' 件</span></h4>' +
+        (items.length
+          ? '<div class="compact-admin-grid">' + items.map(item => txSummaryItemHtml(item, tooltipItems)).join('') + '</div>'
+          : '<p class="muted">' + esc(emptyText) + '</p>') + '</div>';
+    }
+
+    // 渲染汇总视图：owners 是后端按玩家聚合好的 [{ownerLabel, in: [], out: []}]。
+    // 筛了玩家（ownerFilter）或只有一个人时就是单块；否则按玩家分块全列。
+    function renderTxSummary(targetId, owners, { ownerFilter = '' } = {}) {
+      const el = $(targetId);
+      if (!owners.length) {
+        el.innerHTML = '<p class="muted" style="text-align:center;margin:24px 0">这个筛选条件下没有存取汇总。</p>';
+        return;
+      }
+      const tooltipItems = new Map();
+      const blocks = owners.map(owner => {
+        const name = owner.ownerLabel || owner.username || '未知归属';
+        const inCount = owner.in?.length || 0;
+        const outCount = owner.out?.length || 0;
+        if (!inCount && !outCount) return '';
+        return '<div class="tx-summary-owner"><div class="tx-summary-head"><span class="tx-summary-owner-name">' + esc(name) + '</span><span class="tx-summary-count">存 ' + num(owner.in?.reduce((sum, item) => sum + Number(item.amount || 0), 0) || 0) + ' 件 · 取 ' + num(owner.out?.reduce((sum, item) => sum + Number(item.amount || 0), 0) || 0) + ' 件</span></div>' +
+          '<div class="tx-summary-columns">' +
+          txSummaryBucketHtml(owner.in || [], '存入（入库）', tooltipItems, '这段时间没有存入。') +
+          txSummaryBucketHtml(owner.out || [], '取出（出库）', tooltipItems, '这段时间没有取出。') +
+          '</div></div>';
+      }).join('');
+      el.innerHTML = blocks || '<p class="muted" style="text-align:center;margin:24px 0">这个筛选条件下没有存取汇总。</p>';
+      bindTransactionTooltips(targetId, tooltipItems);
+    }
+
     function itemText(item) {
       return [item.displayName, item.adminDisplayName, item.baseDisplayName, ...(item.personalAliases || []), ...(item.globalAliases || []), item.itemId, item.itemKey, item.shortCode, item.nbtJson, item.metaJson, ...(item.shulkerContents || []).map(x => x.displayName + ' ' + x.adminDisplayName + ' ' + x.baseDisplayName + ' ' + (x.personalAliases || []).join(' ') + ' ' + (x.globalAliases || []).join(' ') + ' ' + x.itemId + ' ' + x.shortCode)].join(' ').toLowerCase();
     }
@@ -5255,7 +5417,15 @@ const HTML = `<!doctype html>
     }
 
     async function loadTransactions() {
-      const data = await api('/api/transactions', { owner: $('txOwner').value, type: $('txType').value, operator: $('txOperator').value, item: $('txItem').value, status: $('txStatus').value, dateFrom: $('txFrom').value, dateTo: $('txTo').value, q: $('txQ').value, page: state.txPage, pageSize: 30 });
+      const data = await api('/api/transactions', { owner: $('txOwner').value, type: $('txType').value, operator: $('txOperator').value, item: $('txItem').value, status: $('txStatus').value, dateFrom: $('txFrom').value, dateTo: $('txTo').value, q: $('txQ').value, view: state.txView, page: state.txPage, pageSize: 30 });
+      const summaryMode = state.txView === 'summary';
+      $('transactions').classList.toggle('hidden', summaryMode);
+      $('txPage').parentElement.classList.toggle('hidden', summaryMode);
+      $('txSummary').classList.toggle('hidden', !summaryMode);
+      if (summaryMode) {
+        renderTxSummary('txSummary', data.owners || [], {});
+        return;
+      }
       state.tx = data.rows || [];
       state.txPage = data.page || 1;
       state.txTotalPages = data.totalPages || 1;
@@ -5542,7 +5712,51 @@ const HTML = `<!doctype html>
     }
 
     function compactAdminItemHtml(row, index, selected = false) {
-      return '<div class="item' + (selected ? ' selected' : '') + '" data-admin-card="' + esc(index) + '"><div class="icon"><img src="' + esc(iconUrl(row.itemId, 'item')) + '" alt=""><span class="fallback">' + esc((row.displayName || row.itemId).slice(0, 4)) + '</span><span class="count">' + esc(shortCount(row.amount)) + '</span></div><div class="name">' + esc(row.displayName || row.itemId) + '</div></div>';
+      const boxedBadge = !state.adminShulkerBoxView && Number(row.boxedAmount || 0) > 0 ? '<span class="boxed-badge">盒</span>' : '';
+      const boxedTitle = row.looseAmount !== undefined && Number(row.boxedAmount || 0) > 0 ? '（散装 ' + num(row.looseAmount) + ' + 盒内 ' + num(row.boxedAmount) + '）' : '';
+      return '<div class="item' + (selected ? ' selected' : '') + '" data-admin-card="' + esc(index) + '" title="' + esc((row.displayName || row.itemId) + boxedTitle) + '"><div class="icon"><img src="' + esc(iconUrl(row.itemId, 'item')) + '" alt=""><span class="fallback">' + esc((row.displayName || row.itemId).slice(0, 4)) + '</span><span class="count">' + esc(shortCount(row.amount)) + '</span>' + boxedBadge + '</div><div class="name">' + esc(row.displayName || row.itemId) + '</div></div>';
+    }
+
+    // 管理页散装视图：潜影盒本身不展示，盒内物品按 itemKey 与散装合并、
+    // 按 ownerUuid 分桶聚合（管理页可能一次看多个仓库，不能像主页那样
+    // 直接跨归属合并——转账要按来源仓库逐条扣账）。
+    function flattenAdminBulkItems(rows) {
+      const merged = new Map(); // ownerUuid -> Map(itemKey -> entry)
+      for (const row of rows || []) {
+        if (!merged.has(row.ownerUuid)) merged.set(row.ownerUuid, new Map());
+        const bucket = merged.get(row.ownerUuid);
+        const push = (item, loose, boxed) => {
+          const key = item.itemKey || item.itemId;
+          let target = bucket.get(key);
+          if (!target) {
+            target = { ...item, shulkerContents: [], looseAmount: 0, boxedAmount: 0, ownerUuid: row.ownerUuid, ownerLabel: row.ownerLabel };
+            bucket.set(key, target);
+          }
+          target.looseAmount += loose;
+          target.boxedAmount += boxed;
+          target.amount = target.looseAmount + target.boxedAmount;
+        };
+        if (String(row.itemId || '').endsWith('shulker_box')) {
+          const boxCount = Math.max(0, Number(row.amount ?? row.available ?? 0));
+          for (const content of row.shulkerContents || []) {
+            push(content, 0, Math.max(0, Number(content.amount || 0)) * boxCount);
+          }
+        } else {
+          push(row, Math.max(0, Number(row.amount ?? 0)), 0);
+        }
+      }
+      const result = [];
+      for (const bucket of merged.values()) {
+        for (const entry of bucket.values()) {
+          if (Number(entry.amount || 0) > 0) result.push(entry);
+        }
+      }
+      return result.sort((a, b) => String(a.displayName || '').localeCompare(String(b.displayName || ''), undefined, { sensitivity: 'base' }) || String(a.ownerLabel || '').localeCompare(String(b.ownerLabel || '')));
+    }
+
+    function adminDisplayRows() {
+      // 未加载过（勾选切换先于首次查询）时兜底空数组，避免 forEach 崩。
+      return state.adminShulkerBoxView ? (state.adminInventoryItems || []) : (state.adminBulkItems || [])
     }
 
     function loadAdminInventorySelectionState() {
@@ -5588,12 +5802,15 @@ const HTML = `<!doctype html>
         const data = await api('/api/admin/inventory', { owner, item: $('adminInvItem').value });
         if (loadId !== state.adminInventoryLoadId) return;
         renderStats('adminInvStats', { '仓库数': data.stats?.owners || 0, '物品种类': data.stats?.itemTypes || 0, '物品总数': data.stats?.totalAmount || 0 });
+        state.adminInventoryItems = data.rows || [];
+        state.adminBulkItems = flattenAdminBulkItems(state.adminInventoryItems);
+        // 转账/别名都操作"这页当前展示的行"；散装视图下展示行是聚合行。
+        const rows = adminDisplayRows();
         state.adminInventoryRows = new Map();
         state.adminSelected.clear();
-        const rows = data.rows || [];
         rows.forEach((row, index) => state.adminInventoryRows.set(String(index), row));
         $('adminInvGrid').innerHTML = rows.length ? '<div class="compact-admin-grid">' + rows.map((row, index) => compactAdminItemHtml(row, String(index))).join('') + '</div>' : '<p class="muted" style="text-align:center">没有库存。</p>';
-        $('adminInvStatus').textContent = '已加载 ' + rows.length + ' 种 · ' + Math.round(performance.now() - startedAt) + 'ms';
+        $('adminInvStatus').textContent = '已加载 ' + rows.length + ' 种 · ' + Math.round(performance.now() - startedAt) + 'ms' + (data.truncated ? '（超过 2 万行，仅显示前 2 万种，请按仓库筛选）' : '');
         renderAdminTransferSelection();
         bindAdminInventoryTooltips();
       } catch (error) {
@@ -5606,6 +5823,18 @@ const HTML = `<!doctype html>
           $('adminInvGrid').style.opacity = '';
         }
       }
+    }
+
+    // 散装视图切换：重新按当前数据算展示行，清掉勾选（潜影盒行被聚合后
+    // itemKey 对不上，旧选择会指向不存在的行）。
+    function applyAdminShulkerBoxView() {
+      state.adminSelected.clear();
+      const rows = adminDisplayRows();
+      state.adminInventoryRows = new Map();
+      rows.forEach((row, index) => state.adminInventoryRows.set(String(index), row));
+      $('adminInvGrid').innerHTML = rows.length ? '<div class="compact-admin-grid">' + rows.map((row, index) => compactAdminItemHtml(row, String(index))).join('') + '</div>' : '<p class="muted" style="text-align:center">没有库存。</p>';
+      renderAdminTransferSelection();
+      bindAdminInventoryTooltips();
     }
 
     async function loadAdminMismatches() {
@@ -5759,7 +5988,15 @@ const HTML = `<!doctype html>
     }
 
     async function loadAdminTransactions() {
-      const data = await api('/api/admin/transactions', { q: $('adminTxQ').value, owner: $('adminTxOwner').value, type: $('adminTxType').value, operator: $('adminTxOperator').value, item: $('adminTxItem').value, status: $('adminTxStatus').value, dateFrom: $('adminTxFrom').value, dateTo: $('adminTxTo').value, page: state.adminTxPage, pageSize: 30 });
+      const data = await api('/api/admin/transactions', { q: $('adminTxQ').value, owner: $('adminTxOwner').value, type: $('adminTxType').value, operator: $('adminTxOperator').value, item: $('adminTxItem').value, status: $('adminTxStatus').value, dateFrom: $('adminTxFrom').value, dateTo: $('adminTxTo').value, view: state.adminTxView, page: state.adminTxPage, pageSize: 30 });
+      const summaryMode = state.adminTxView === 'summary';
+      $('adminTxTable').classList.toggle('hidden', summaryMode);
+      $('adminTxPage').parentElement.classList.toggle('hidden', summaryMode);
+      $('adminTxSummary').classList.toggle('hidden', !summaryMode);
+      if (summaryMode) {
+        renderTxSummary('adminTxSummary', data.owners || [], { ownerFilter: $('adminTxOwner').value || $('adminTxQ').value });
+        return;
+      }
       state.adminTxPage = data.page || 1;
       state.adminTxTotalPages = data.totalPages || 1;
       $('adminTxPage').textContent = '第 ' + state.adminTxPage + ' / ' + state.adminTxTotalPages + ' 页，共 ' + num(data.total || 0) + ' 条';
@@ -6465,6 +6702,7 @@ const HTML = `<!doctype html>
     $('litematicPick').addEventListener('click', () => $('litematicFile').click());
     $('litematicFile').addEventListener('change', uploadLitematic);
     $('txLoad').addEventListener('click', () => { state.txPage = 1; loadTransactions().catch(error => toast(error.message)); });
+    $('txView').addEventListener('change', () => { state.txView = $('txView').value; state.txPage = 1; loadTransactions().catch(error => toast(error.message)); });
     $('txRefresh').addEventListener('click', event => {
       runButtonTask(event.currentTarget, '刷新中...', '交易记录已刷新', () => loadTransactions()).catch(error => toast(error.message));
     });
@@ -6520,12 +6758,21 @@ const HTML = `<!doctype html>
       updateAdminMmBatchCount();
     }));
     $('adminTransferRun').addEventListener('click', () => runAdminTransfer().catch(error => toast(error.message)));
+    try { state.adminShulkerBoxView = localStorage.getItem('adminShulkerBoxView') === '1'; } catch { }
+    $('adminShulkerBoxView').checked = state.adminShulkerBoxView;
+    $('adminShulkerBoxView').addEventListener('change', () => {
+      state.adminShulkerBoxView = $('adminShulkerBoxView').checked;
+      try { localStorage.setItem('adminShulkerBoxView', state.adminShulkerBoxView ? '1' : '0'); } catch { }
+      hideTip();
+      applyAdminShulkerBoxView();
+    });
     $('adminAliasMode').addEventListener('click', () => setAdminAliasMode(!state.adminAliasMode));
     $('globalAliasSave').addEventListener('click', () => saveGlobalAliasFromModal().catch(error => toast(error.message)));
     $('globalAliasInput').addEventListener('keydown', event => { if (event.key === 'Enter') saveGlobalAliasFromModal().catch(error => toast(error.message)); });
     $('adminPersonalWarehouseCreate').addEventListener('click', () => createAdminPersonalWarehouse().catch(error => toast(error.message)));
     $('adminOrganizationWarehouseCreate').addEventListener('click', () => createAdminOrganizationWarehouse().catch(error => toast(error.message)));
     $('adminTxLoad').addEventListener('click', () => { state.adminTxPage = 1; loadAdminTransactions().catch(error => toast(error.message)); });
+    $('adminTxView').addEventListener('change', () => { state.adminTxView = $('adminTxView').value; state.adminTxPage = 1; loadAdminTransactions().catch(error => toast(error.message)); });
     $('adminTxPrev').addEventListener('click', () => { if (state.adminTxPage > 1) state.adminTxPage--; loadAdminTransactions().catch(error => toast(error.message)); });
     $('adminTxNext').addEventListener('click', () => { if (state.adminTxPage < state.adminTxTotalPages) state.adminTxPage++; loadAdminTransactions().catch(error => toast(error.message)); });
     $('adminCommandLoad').addEventListener('click', () => { state.adminCommandPage = 1; loadAdminCommands().catch(error => toast(error.message)); });
@@ -6872,7 +7119,10 @@ const HTML = `<!doctype html>
           if (state.adminSelected.has(key)) {
             state.adminSelected.delete(key);
           } else {
-            state.adminSelected.set(key, { ...row, selectionKey: key, selectedAmount: Math.max(1, Math.min(Number(row.amount || 1), 64)) });
+            // 散装视图的聚合行 looseAmount 才是能直接转走的部分（盒内的
+            // 得先取盒拆包），默认选中数量不能超过散装量。
+            const transferable = Math.max(0, Number(row.looseAmount !== undefined ? row.looseAmount : row.amount || 0));
+            state.adminSelected.set(key, { ...row, selectionKey: key, selectedAmount: Math.max(1, Math.min(transferable || 1, 64)) });
           }
           adminCard.classList.toggle('selected', state.adminSelected.has(key));
           renderAdminTransferSelection();
@@ -6892,7 +7142,9 @@ const HTML = `<!doctype html>
         const key = adminAmount.closest('[data-admin-pick]').dataset.adminPick;
         const row = state.adminSelected.get(key);
         if (row) {
-          row.selectedAmount = Math.max(1, Math.min(Number(row.amount || 1), Number.parseInt(adminAmount.value, 10) || 1));
+          // 转账上限同样是散装量（聚合行）；潜影盒原始行的上限就是它自身数量。
+          const maxAmount = Math.max(1, Number(row.looseAmount !== undefined ? row.looseAmount : row.amount || 1));
+          row.selectedAmount = Math.max(1, Math.min(maxAmount, Number.parseInt(adminAmount.value, 10) || 1));
           adminAmount.value = row.selectedAmount;
         }
         return;
