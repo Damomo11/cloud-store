@@ -28,13 +28,14 @@ function item (value, label = 'item') {
   }
 }
 
-function items (values, label) {
+function items (values, label, preserveSources = false) {
   if (!Array.isArray(values)) throw new Error(`${label} must be an array`)
   const grouped = new Map()
   for (const value of values || []) {
     const next = item(value, label)
-    const current = grouped.get(next.itemKey)
-    grouped.set(next.itemKey, current ? { ...current, amount: integer(current.amount + next.amount, `${label}.amount`) } : next)
+    const key = preserveSources && next.withdrawMode === 'shulker_extract' ? `${next.itemKey}\u0000${next.sourceShulkerItemKey}` : next.itemKey
+    const current = grouped.get(key)
+    grouped.set(key, current ? { ...current, amount: integer(current.amount + next.amount, `${label}.amount`) } : next)
   }
   return [...grouped.values()]
 }
@@ -148,7 +149,7 @@ class CraftLedger {
     const owner = this.normalizeOwner(input.owner)
     const actor = String(input.actor || input.actorUsername || '')
     const target = clone(input.target || {})
-    const allocations = items(input.allocations || [], 'allocation')
+    const allocations = items(input.allocations || [], 'allocation', true)
     for (const allocation of allocations) {
       if (allocation.ownerUuid && allocation.ownerUuid !== owner.uuid) throw new Error('craft allocation owner does not match operation owner')
     }
@@ -169,12 +170,15 @@ class CraftLedger {
   }
 
   reserveRaw (reservationId, ownerUuid, values) {
-    this.db.reserveInventory(reservationId, items(values, 'reservation').map(value => ({
-      ...value,
-      ownerUuid,
-      reservationItemKey: value.reservationItemKey || value.itemKey,
-      reservationAmount: value.reservationAmount || value.amount
-    })))
+    const grouped = new Map()
+    for (const value of items(values, 'reservation', true)) {
+      const itemKey = value.reservationItemKey || value.itemKey
+      const amount = value.reservationAmount || value.amount
+      const previous = grouped.get(itemKey)?.amount || 0
+      // Different ingredients in the same mixed boxes share their shells.
+      grouped.set(itemKey, { ownerUuid, itemKey, amount: value.withdrawMode === 'shulker_extract' ? Math.max(previous, amount) : previous + amount })
+    }
+    this.db.reserveInventory(reservationId, [...grouped.values()])
   }
 
   decodeOperation (row) {
@@ -228,17 +232,13 @@ class CraftLedger {
   }
 
   getCraftAvailableItems (ownerUuid) {
-    return this.db.db.prepare(`
-      SELECT b.owner_uuid AS ownerUuid, b.item_key AS itemKey,
-             b.amount - COALESCE((SELECT SUM(r.amount) FROM inventory_reservations r
-               WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) AS amount,
-             i.item_id AS itemId, i.display_name AS displayName,
-             i.nbt_json AS nbtJson, i.meta_json AS metaJson
-      FROM balances b JOIN items i ON i.item_key = b.item_key
-      WHERE b.owner_uuid = ? AND b.amount - COALESCE((SELECT SUM(r.amount)
-        FROM inventory_reservations r WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) > 0
-      ORDER BY i.item_id, i.created_at
-    `).all(String(ownerUuid || ''))
+    return this.db.getCraftAvailableItems(ownerUuid, { includeBoxed: true })
+  }
+
+  getCraftReservedItems (id) {
+    const operation = this.getCraftOperation(id)
+    if (!operation) throw new Error(`craft operation not found: ${id}`)
+    return this.db.getCraftAvailableItems(operation.owner.uuid, { includeBoxed: true, reservationId: id })
   }
 
   getCraftProgress (id) {

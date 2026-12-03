@@ -1416,6 +1416,9 @@ class Warehouse {
     for (const allocation of allocations || []) {
       if (allocation.withdrawMode === 'shulker_extract') {
         const ownerUuid = String(allocation.ownerUuid || '')
+        if (this.db.isQuickShulkerExtractionEnabled && !this.db.isQuickShulkerExtractionEnabled(ownerUuid)) {
+          throw new Error('本仓库未启用快捷潜影盒取料，已停止合成取料。')
+        }
         const sourceKey = String(allocation.sourceShulkerItemKey || '')
         const reservedKey = String(allocation.reservationItemKey || sourceKey)
         const sourceCount = Number(allocation.sourceBoxCount)
@@ -1426,20 +1429,35 @@ class Warehouse {
           throw new Error('合成盒装取料缺少操作、所有者或源盒预留信息。')
         }
         if (!this.db.assertInventoryReservation) throw new Error('数据库不支持合成盒装取料预留校验。')
-        this.db.assertInventoryReservation(operationId, ownerUuid, sourceKey, sourceCount)
-        const extract = () => this.withdrawFromShulkerBoxes({
-          ...allocation,
-          ownerUuid,
-          allowSourceFallback: false,
-          reservationContext: { reservationId: operationId }
-        })
-        const contextStore = this.db.transactionContext
-        const currentContext = contextStore?.getStore?.() || {}
-        const result = contextStore?.run
-          ? await contextStore.run({ ...currentContext, craftOperationId: operationId, botId: this.botId }, extract)
-          : await extract()
-        withdrawn.push(...(result.withdrawn || []))
-        missing.push(...(result.missing || []))
+        let sources = [allocation]
+        if (Number.isSafeInteger(allocation.sourceContainedAmountPerBox) && this.db.getCraftAvailableItems) {
+          // Earlier ingredients may have changed a mixed box's fingerprint.
+          // Rebind only within this operation's reserved boxes, never free stock.
+          let remaining = allocation.amount
+          sources = []
+          for (const row of this.db.getCraftAvailableItems(ownerUuid, { includeBoxed: true, reservationId: operationId })) {
+            if (!remaining || row.withdrawMode !== 'shulker_extract' || row.itemKey !== allocation.itemKey) continue
+            const amount = Math.min(row.amount, remaining)
+            const boxes = Math.ceil(amount / row.sourceContainedAmountPerBox)
+            sources.push({ ...row, amount, sourceBoxCount: boxes, reservationAmount: boxes })
+            remaining -= amount
+          }
+          if (remaining) throw new Error('合成盒内原料预留不足，停止取料并保留原单。')
+        }
+        for (const source of sources) {
+          this.db.assertInventoryReservation(operationId, ownerUuid, source.sourceShulkerItemKey, source.sourceBoxCount)
+          const extract = () => this.withdrawFromShulkerBoxes({
+            ...source, ownerUuid, allowSourceFallback: false,
+            reservationContext: { reservationId: operationId, retainSourceBox: true }
+          })
+          const contextStore = this.db.transactionContext
+          const currentContext = contextStore?.getStore?.() || {}
+          const result = contextStore?.run
+            ? await contextStore.run({ ...currentContext, craftOperationId: operationId, botId: this.botId }, extract)
+            : await extract()
+          withdrawn.push(...(result.withdrawn || []))
+          missing.push(...(result.missing || []))
+        }
         continue
       }
       const amount = Number(allocation.amount || 0)

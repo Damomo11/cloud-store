@@ -1804,17 +1804,16 @@ class CloudStoreService {
       if (allocation?.ownerUuid) ownerUuids.add(String(allocation.ownerUuid))
     }
 
-    // CraftLedger exposes loose balances with their exact item keys. Remove
-    // only the keys/amounts assigned to this withdrawal before aggregating by
-    // item id, so a planned pickup cannot also become a craft input.
+    // Exclude pending pickups before aggregating crafting stock. A reserved
+    // source shell also excludes all of its contents from another craft plan.
     const consumedByKey = new Map()
     if (!reservationsAlreadyApplied) {
       for (const allocation of allocations || []) {
-        if (allocation?.withdrawMode === 'shulker_extract') continue
-        const itemKey = String(allocation?.itemKey || '')
+        const boxed = allocation?.withdrawMode === 'shulker_extract'
+        const itemKey = String(boxed ? allocation.sourceShulkerItemKey || '' : allocation?.itemKey || '')
         if (!itemKey) continue
         const ownerUuid = String(allocation?.ownerUuid || primaryOwnerUuid || '')
-        const amount = Number(allocation?.amount || 0)
+        const amount = Number(boxed ? allocation.reservationAmount || allocation.sourceBoxCount || 0 : allocation?.amount || 0)
         if (!ownerUuid || !Number.isFinite(amount) || amount <= 0) continue
         const key = `${ownerUuid}\u0000${itemKey}`
         consumedByKey.set(key, Number(consumedByKey.get(key) || 0) + amount)
@@ -1831,7 +1830,7 @@ class CloudStoreService {
       let rows = []
       try {
         rows = typeof this.db.getCraftAvailableItems === 'function'
-          ? this.db.getCraftAvailableItems(ownerUuid) || []
+          ? this.db.getCraftAvailableItems(ownerUuid, { includeBoxed: true }) || []
           : this.craftLedger().getCraftAvailableItems(ownerUuid) || []
       } catch {
         // Lightweight service fixtures may not provide a CraftLedger DB. An
@@ -1844,10 +1843,13 @@ class CloudStoreService {
         const amount = Number(row?.amount || 0)
         if (!itemId || !Number.isFinite(amount) || amount <= 0) continue
         const rowOwner = String(row?.ownerUuid || ownerUuid)
-        const consumedKey = `${rowOwner}\u0000${itemKey}`
-        const consumed = Number(ownerConsumedByKey.get(consumedKey) || 0)
+        const boxed = row.withdrawMode === 'shulker_extract'
+        const consumedKey = `${rowOwner}\u0000${boxed ? row.sourceShulkerItemKey : itemKey}`
+        const consumed = boxed
+          ? Number(consumedByKey.get(consumedKey) || 0) * row.sourceContainedAmountPerBox
+          : Number(ownerConsumedByKey.get(consumedKey) || 0)
         const remaining = Math.max(0, amount - consumed)
-        if (ownerConsumedByKey.has(consumedKey)) ownerConsumedByKey.set(consumedKey, Math.max(0, consumed - amount))
+        if (!boxed && ownerConsumedByKey.has(consumedKey)) ownerConsumedByKey.set(consumedKey, Math.max(0, consumed - amount))
         if (!remaining) continue
         const name = itemId.replace(/^minecraft:/, '')
         availableCraftStock[name] = Number(availableCraftStock[name] || 0) + remaining
@@ -2303,7 +2305,7 @@ class CloudStoreService {
       recordShortagePlan(
         plan.allocations,
         { reservationsAlreadyApplied: false },
-        '没有可直接取出的库存，按当前散装库存计算缺口合成候选（仅记录，不执行合成）'
+        '没有可直接取出的库存，按本仓库可用原料计算缺口合成候选（仅记录，不执行合成）'
       )
       if (deliveryToOther) {
         msgTarget(deliveryMode === 'repair'
@@ -2327,7 +2329,7 @@ class CloudStoreService {
     recordShortagePlan(
       plan.allocations,
       { reservationsAlreadyApplied: true },
-      '取货预留已建立，按当前散装库存重新计算缺口合成候选（仅记录，不执行合成）'
+      '取货预留已建立，按本仓库可用原料重新计算缺口合成候选（仅记录，不执行合成）'
     )
 
     const batches = this.splitAllocationsIntoInventoryBatches(plan.allocations, 36)
@@ -2977,10 +2979,10 @@ class CloudStoreService {
   describeCraftRejection (planned, parsed) {
     const details = this.formatCraftPlanRejection(planned.plan)
     if (planned.reason === 'needs_collection') {
-      return '仓库内原料不足，无法合成 ' + parsed.itemName + details + '（只使用已登记散装库存，不会自动采集）。'
+      return '仓库内原料不足，无法合成 ' + parsed.itemName + details + '（只使用本仓库可用的散装或盒内原料，不会自动采集）。'
     }
     if (planned.reason === 'already_in_warehouse') return '仓库里已有足够 ' + parsed.itemName + '，无需合成。'
-    return '无法合成 ' + parsed.itemName + '：配方不可达、原料不足或合成配置无效' + details + '（只使用已登记散装库存，不会自动采集）。'
+    return '无法合成 ' + parsed.itemName + '：配方不可达、原料不足或合成配置无效' + details + '（只使用本仓库可用的散装或盒内原料，不会自动采集）。'
   }
 
   summarizeCraftPlanRejection (plan) {

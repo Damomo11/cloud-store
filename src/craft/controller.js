@@ -333,20 +333,26 @@ class CraftController {
   }
 
   allocate (uses, rows) {
-    const pool = rows.map(item => ({ ...item }))
+    const pool = rows.map(item => ({ ...item })).sort((a, b) =>
+      Number(a.withdrawMode === 'shulker_extract') - Number(b.withdrawMode === 'shulker_extract'))
     const allocations = []
     for (const use of uses) {
       let remaining = use.quantity
       for (const row of pool) {
         if (row.itemId !== `minecraft:${use.name}` || !row.amount || !remaining) continue
         const amount = Math.min(row.amount, remaining)
-        allocations.push({ ...row, amount })
+        const allocation = { ...row, amount }
+        if (row.withdrawMode === 'shulker_extract') {
+          allocation.sourceBoxCount = Math.ceil(amount / row.sourceContainedAmountPerBox)
+          allocation.reservationAmount = allocation.sourceBoxCount
+        }
+        allocations.push(allocation)
         row.amount -= amount
         remaining -= amount
       }
       if (remaining) throw new Error(`仓库原料不足或已被预留：${use.name} ×${remaining}`)
     }
-    return merge(allocations)
+    return allocations
   }
 
   physicalTotals () {
@@ -379,7 +385,13 @@ class CraftController {
     const amount = new Map(this.db.getOwnerBalances(owner.uuid).map(row => [row.itemKey, { ...row }]))
     // Simulate the same concrete reservations and item-key order used at runtime.
     // A final-only estimate misses peaks while some inputs still occupy slots.
-    const reserved = new Map(this.allocate(plan.inventoryUses, this.availableItems(owner.uuid)).map(row => [row.itemKey, { ...row }]))
+    const allocations = this.allocate(plan.inventoryUses, this.availableItems(owner.uuid))
+    const reserved = new Map(merge(allocations).map(row => [row.itemKey, { ...row }]))
+    const loose = new Map(merge(allocations.filter(row => row.withdrawMode !== 'shulker_extract')).map(row => [row.itemKey, row.amount]))
+    const checkSpace = () => {
+      const used = [...amount.values()].reduce((sum, item) => sum + Math.ceil(item.amount / Math.max(1, this.catalog.getStackSize(item.itemId))), 0)
+      if (quota && used > quota.quotaSlots) throw new Error(`合成过程中的仓库占用超出额度（${used}/${quota.quotaSlots} 槽）。`)
+    }
     for (const step of plan.craftSteps) {
       // Batch granularity mirrors execution: each batch deducts its full input
       // set at once, then credits outputs after the batch's triggers complete.
@@ -388,6 +400,15 @@ class CraftController {
         const pool = [...reserved.values()].filter(item => item.amount > 0).sort((a, b) => a.itemKey.localeCompare(b.itemKey))
         const triggers = Math.min(this.maxTriggersPerBatch(step, pool, remaining), remaining)
         const inputs = this.allocate(step.inputs.map(input => ({ name: input.names[0], quantity: input.count * triggers })), pool)
+        for (const input of inputs) {
+          const fromLoose = Math.min(loose.get(input.itemKey) || 0, input.amount)
+          loose.set(input.itemKey, (loose.get(input.itemKey) || 0) - fromLoose)
+          const extracted = input.amount - fromLoose
+          const previous = amount.get(input.itemKey)
+          amount.set(input.itemKey, { ...input, amount: (previous?.amount || 0) + extracted })
+        }
+        // Extraction briefly adds loose balances while the source shell remains.
+        checkSpace()
         for (const input of inputs) {
           amount.get(input.itemKey).amount -= input.amount
           reserved.get(input.itemKey).amount -= input.amount
@@ -399,9 +420,9 @@ class CraftController {
             const previous = pool.get(item.itemKey)
             pool.set(item.itemKey, { ...item, amount: (previous?.amount || 0) + output.count * triggers })
           }
+          loose.set(item.itemKey, (loose.get(item.itemKey) || 0) + output.count * triggers)
         }
-        const used = [...amount.values()].reduce((sum, item) => sum + Math.ceil(item.amount / Math.max(1, this.catalog.getStackSize(item.itemId))), 0)
-        if (quota && used > quota.quotaSlots) throw new Error(`合成过程中的仓库占用超出额度（${used}/${quota.quotaSlots} 槽）。`)
+        checkSpace()
         start += triggers
       }
     }
@@ -481,7 +502,7 @@ class CraftController {
     for (let triggers = supplyLimit; triggers >= 1; triggers--) {
       let allocatedInputs
       try {
-        allocatedInputs = this.allocate(requirements.map(input => ({ name: input.name, quantity: input.count * triggers })), pool)
+        allocatedInputs = merge(this.allocate(requirements.map(input => ({ name: input.name, quantity: input.count * triggers })), pool))
       } catch { continue }
       const inputSlots = layoutSlots(allocatedInputs)
       const remainingInputs = new Map(allocatedInputs.map(item => [item.itemKey, { ...item }]))
@@ -599,7 +620,7 @@ class CraftController {
           // already_in_warehouse for zero-craft-step plans, but any other
           // rejection (missing inputs, unreachable recipe) stops the order.
           if (planned.reason === 'already_in_warehouse') return { status: 'already_sufficient' }
-          const failure = new Error('仓库原料不足或配方不可达；合成仅使用散装库存。')
+          const failure = new Error('仓库原料不足或配方不可达；合成仅使用本仓库可用原料。')
           failure.reason = planned.reason
           throw failure
         }
@@ -644,8 +665,7 @@ class CraftController {
               check()
               this.assertCleanInventory()
               const remaining = step.times - trigger
-              const heldAllocations = this.ledger.listCraftReservations(id)
-                .map(row => ({ ...this.db.getItemByKey(row.itemKey), amount: row.amount }))
+              const heldAllocations = this.ledger.getCraftReservedItems(id)
                 .sort((a, b) => a.itemKey.localeCompare(b.itemKey))
               const triggers = Math.min(this.maxTriggersPerBatch(step, heldAllocations, remaining), remaining)
               const budget = this.batchBudget(step, heldAllocations, triggers)
@@ -883,6 +903,7 @@ class CraftController {
         const resumeData = { ...operation.data }
         delete resumeData.recoveryIntent
         delete resumeData.recoveryBaseline
+        delete resumeData.recoveryLedgerBaseline
         delete resumeData.recoveryPhase
         delete resumeData.recoveryReconciled
         operation = this.ledger.checkpoint(id, 'ready', resumeData)
@@ -897,8 +918,7 @@ class CraftController {
             check()
             this.assertCleanInventory()
             const remaining = step.times - trigger
-            const heldAllocations = this.ledger.listCraftReservations(id)
-              .map(row => ({ ...this.db.getItemByKey(row.itemKey), amount: row.amount }))
+            const heldAllocations = this.ledger.getCraftReservedItems(id)
               .sort((a, b) => a.itemKey.localeCompare(b.itemKey))
             const triggers = Math.min(this.maxTriggersPerBatch(step, heldAllocations, remaining), remaining)
             const inputs = this.allocate(step.inputs.map(input => ({ name: input.names[0], quantity: input.count * triggers })), heldAllocations)

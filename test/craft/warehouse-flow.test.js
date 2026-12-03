@@ -140,6 +140,175 @@ function fixture () {
     counts: () => ({ withdrawCalls, depositCalls }) }
 }
 
+// Physical box opening is a seam; reservations, fingerprint changes, conversion,
+// strict return confirmation and the controller's complete chain are real.
+function withBoxedStock (f) {
+  const Warehouse = require('../../src/warehouse')
+  const Item = require('prismarine-item')(f.catalog.mcData)
+  f.db.setCatalog(f.catalog)
+  const box = (owner, entries, color = 'blue') => {
+    const value = f.make(`${color}_shulker_box`, 1)
+    value.components = [{ type: 'container', data: { contents: Object.entries(entries).flatMap(([name, amount]) => {
+      const slots = []
+      while (amount > 0) { const n = Math.min(64, amount); slots.push(Item.toNotch(f.make(name, n))); amount -= n }
+      return slots
+    }) } }]
+    const row = f.catalog.fromPrismarineItem(value)
+    f.db.addBalanceItems(owner, [row])
+    f.stored.set(row.itemKey, value)
+    f.refresh()
+    return row
+  }
+  const original = f.warehouse.withdrawAllocationsLocked
+  const extracted = []
+  f.warehouse.db = f.db
+  f.warehouse.bot = f.bot
+  f.warehouse.botId = 'bot-a'
+  f.warehouse.mergeItems = Warehouse.prototype.mergeItems
+  f.warehouse.withdrawFromShulkerBoxes = async allocation => {
+    extracted.push(allocation)
+    const source = f.stored.get(allocation.sourceShulkerItemKey)
+    assert.ok(source?.count, 'must use the current reserved source fingerprint')
+    const changed = f.make(source.name, 1)
+    changed.components = structuredClone(source.components)
+    const contents = changed.components.find(c => c.type === 'container').data.contents
+    let need = allocation.amount
+    const added = []
+    for (let slot = 0; slot < contents.length && need; slot++) {
+      const item = Item.fromNotch(contents[slot])
+      if (!item || f.catalog.fromPrismarineItem(item).itemKey !== allocation.itemKey) continue
+      const taken = Math.min(item.count, need)
+      added.push(f.make(item.name, taken))
+      item.count -= taken; need -= taken
+      contents[slot] = Item.toNotch(item.count ? item : null)
+    }
+    assert.equal(need, 0)
+    const product = f.catalog.fromPrismarineItem(changed)
+    const withdrawn = f.catalog.aggregatePrismarineItems(added)
+    f.db.applyShulkerExtraction(allocation.ownerUuid, allocation.sourceShulkerItemKey, product, withdrawn,
+      '', '', allocation.reservationContext)
+    source.count--
+    if (!source.count) f.stored.delete(allocation.sourceShulkerItemKey)
+    f.stored.set(product.itemKey, changed)
+    f.setInventory([...f.getInventory(), ...added])
+    f.refresh()
+    return { withdrawn, missing: [] }
+  }
+  f.warehouse.withdrawAllocationsLocked = async (allocations, options) => {
+    const withdrawn = []
+    for (const allocation of allocations) {
+      const result = allocation.withdrawMode === 'shulker_extract'
+        ? await Warehouse.prototype.withdrawCraftBatchAllocationsLocked.call(f.warehouse, [allocation], options)
+        : await original([allocation], options)
+      withdrawn.push(...result.withdrawn)
+    }
+    return { withdrawn, missing: [] }
+  }
+  return { box, extracted }
+}
+
+test('boxed ink-to-dye-to-dark-prismarine runs across batches and releases the correct remaining boxes', async t => {
+  const { CraftController } = require('../../src/craft/controller')
+  const f = fixture(); t.after(() => f.db.close())
+  const boxes = withBoxedStock(f)
+  boxes.box('alice', { prismarine_shard: 1024, ink_sac: 128 })
+  const foreign = boxes.box('other', { prismarine_shard: 64 }, 'red')
+  const controller = new CraftController({ ...f, botId: 'bot-a' })
+  const max = controller.maxTriggersPerBatch.bind(controller)
+  controller.maxTriggersPerBatch = (step, rows, limit) => Math.min(64, max(step, rows, limit))
+  const result = await controller.run({ actor: 'Alice', owner: { uuid: 'alice' }, item: 'dark_prismarine', quantity: 128 })
+  assert.equal(result.status, 'complete')
+  assert.equal(f.db.getOwnerTotalByItemId('alice', 'minecraft:dark_prismarine'), 128)
+  assert.equal(f.db.getOwnerTotalByItemId('alice', 'minecraft:black_dye'), 0)
+  assert.equal(f.db.getBalance('other', foreign.itemKey), 1)
+  assert.equal(boxes.extracted.length, 4)
+  assert.equal(new Set(boxes.extracted.map(a => a.sourceShulkerItemKey)).size, 4)
+  assert.equal(controller.ledger.listCraftReservations(result.operationId).length, 0)
+  assert.equal(f.db.getOwnerTotalByItemId('alice', 'minecraft:blue_shulker_box'), 1)
+  assert.deepEqual(f.getInventory(), [])
+})
+
+test('two ingredients in one mixed box rebind after the first changes its fingerprint', async t => {
+  const { CraftController } = require('../../src/craft/controller')
+  const f = fixture(); t.after(() => f.db.close())
+  const boxes = withBoxedStock(f)
+  boxes.box('alice', { prismarine_shard: 512, black_dye: 64 })
+  const controller = new CraftController({ ...f, botId: 'bot-a' })
+  const result = await controller.run({ actor: 'Alice', owner: { uuid: 'alice' }, item: 'dark_prismarine', quantity: 64 })
+  assert.equal(result.status, 'complete')
+  assert.equal(boxes.extracted.length, 2)
+  assert.notEqual(boxes.extracted[0].sourceShulkerItemKey, boxes.extracted[1].sourceShulkerItemKey)
+  assert.equal(f.db.getOwnerTotalByItemId('alice', 'minecraft:dark_prismarine'), 64)
+})
+
+test('same material from different source boxes remains separately reserved and fits one batch', async t => {
+  const { CraftController } = require('../../src/craft/controller')
+  const f = fixture(); t.after(() => f.db.close())
+  const boxes = withBoxedStock(f)
+  boxes.box('alice', { prismarine_shard: 256 })
+  boxes.box('alice', { prismarine_shard: 256 }, 'red')
+  f.seed('alice', 'black_dye', 64)
+  const controller = new CraftController({ ...f, botId: 'bot-a' })
+  const result = await controller.run({ actor: 'Alice', owner: { uuid: 'alice' }, item: 'dark_prismarine', quantity: 64 })
+  assert.equal(result.status, 'complete')
+  assert.equal(boxes.extracted.length, 2)
+  assert.equal(f.db.getOwnerTotalByItemId('alice', 'minecraft:dark_prismarine'), 64)
+})
+
+test('quota accounts for extracted inputs while the remaining source shell is still owned', async t => {
+  const { CraftController } = require('../../src/craft/controller')
+  const f = fixture(); t.after(() => f.db.close())
+  const boxes = withBoxedStock(f)
+  boxes.box('alice', { prismarine_shard: 512, black_dye: 64 })
+  const controller = new CraftController({ ...f, botId: 'bot-a', quota: () => ({ quotaSlots: 2 }) })
+  await assert.rejects(controller.run({ actor: 'Alice', owner: { uuid: 'alice' }, item: 'dark_prismarine', quantity: 64 }), /额度/)
+  assert.equal(boxes.extracted.length, 0)
+  assert.equal(controller.ledger.pending().length, 0)
+})
+
+test('a cancelled boxed chain resumes the original order with reserved remaining-box fingerprints', async t => {
+  const { CraftController } = require('../../src/craft/controller')
+  const f = fixture(); t.after(() => f.db.close())
+  const boxes = withBoxedStock(f)
+  boxes.box('alice', { prismarine_shard: 1024, ink_sac: 128 })
+  const controller = new CraftController({ ...f, botId: 'bot-a' })
+  const max = controller.maxTriggersPerBatch.bind(controller)
+  controller.maxTriggersPerBatch = (step, rows, limit) => Math.min(64, max(step, rows, limit))
+  const request = { actor: 'Alice', owner: { uuid: 'alice' }, item: 'dark_prismarine', quantity: 128 }
+  await assert.rejects(controller.run({ ...request, onProgress: () => controller.cancel('boxed chain interrupted') }), /boxed chain interrupted/)
+  const pending = controller.ledger.pending()[0]
+  assert.ok(pending)
+  assert.equal(controller.ledger.getCraftAvailableItems('alice').length, 0)
+  const recovered = await controller.recover()
+  assert.equal(recovered.status, 'resumable')
+  const result = await controller.resume(recovered.operationId)
+  assert.equal(result.status, 'complete')
+  assert.equal(result.operationId, pending.id)
+  assert.equal(f.db.getOwnerTotalByItemId('alice', 'minecraft:dark_prismarine'), 128)
+  assert.equal(f.db.getOwnerTotalByItemId('alice', 'minecraft:black_dye'), 0)
+  assert.deepEqual(controller.ledger.pending(), [])
+})
+
+test('interruption immediately after a confirmed extraction preserves ownership and resumes without a false mismatch', async t => {
+  const { CraftController } = require('../../src/craft/controller')
+  const f = fixture(); t.after(() => f.db.close())
+  withBoxedStock(f).box('alice', { prismarine_shard: 512, ink_sac: 64 })
+  const controller = new CraftController({ ...f, botId: 'bot-a' })
+  const extract = f.warehouse.withdrawFromShulkerBoxes
+  let interrupt = true
+  f.warehouse.withdrawFromShulkerBoxes = async allocation => {
+    const result = await extract(allocation)
+    if (interrupt) { interrupt = false; controller.cancel('confirmed extraction interrupted'); throw new Error('confirmed extraction interrupted') }
+    return result
+  }
+  await assert.rejects(controller.run({ actor: 'Alice', owner: { uuid: 'alice' }, item: 'dark_prismarine', quantity: 64 }), /confirmed extraction interrupted/)
+  const recovered = await controller.recover()
+  assert.equal(recovered.status, 'resumable')
+  assert.equal((await controller.resume(recovered.operationId)).status, 'complete')
+  assert.equal(f.db.getOwnerTotalByItemId('alice', 'minecraft:dark_prismarine'), 64)
+  assert.equal(f.db.getOwnerBalances(f.db.momoOwner).length, 0)
+})
+
 test('forced template duplication reuses reserved seeds across real controller batches and credits only net growth', async t => {
   const { CraftController } = require('../../src/craft/controller')
   const f = fixture(); t.after(() => f.db.close())

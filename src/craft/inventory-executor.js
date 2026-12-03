@@ -651,6 +651,10 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
     if (waveLimit === 1) return baseline
     let best = baseline
     let bestActions = baseline.reduce((sum, wave) => sum + wave.clickCount + 1, 0)
+    // Each nonempty cell needs at least pickup + placement; every wave needs
+    // one result shift. An already optimal baseline needs no alternate search.
+    const minimumWaveActions = cells.length * 2 + 1
+    if (bestActions === Math.ceil(triggers / waveLimit) * minimumWaveActions) return baseline
 
     // Try one alternate wave at each greedy boundary, then finish it greedily.
     // Inventory and outputs are re-simulated so stack variants and capacity
@@ -672,6 +676,8 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
         if (!plan) continue
         const clickCount = placementClickCount(plan)
         if (clickCount > MAX_SAFE_FRAGMENTED_PLACEMENT_CLICKS) continue
+        const minimumTail = Math.ceil((triggers - completed - candidate) / waveLimit) * minimumWaveActions
+        if (prefixActions + clickCount + 1 + minimumTail >= bestActions) continue
         const candidateState = cloneInventoryWindow(state)
         try {
           applyWave(candidateState, plan, candidate)

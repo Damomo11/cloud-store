@@ -45,7 +45,11 @@ Local adaptations include:
   seams with warehouse database access, craft reservations, and local event handling.
   Materials and outputs belong to the selected cloud warehouse. Only synthesis
   runs here; collection and hauling capabilities retained in the planner are not
-  dispatched. Stock inside shulker boxes is excluded from crafting for now.
+  dispatched. Craft snapshots include available owned shulker contents; exact
+  source boxes are reserved and unpacked through the warehouse's confirmed
+  extraction/recovery path. Packing snapshots remain loose-only. Alternative
+  recipes may split demand across stocked inputs, such as ink sacs and wither
+  roses supplying the same black-dye order.
 - Physical operations whose outcome is uncertain keep their affected assets
   blocked for recovery instead of making them immediately available again.
 
