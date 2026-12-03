@@ -347,6 +347,7 @@ class CloudStoreWebServer {
       owners: this.db.listWebOwnersForUser(user),
       defaultOwnerUuid: this.db.getEffectiveDefaultOwnerUuid(user.uuid),
       active: this.activeSnapshot(),
+      ownActive: this.activeSnapshot(user),
       wallet: subscriptionData?.wallet || null,
       subscriptions: subscriptionData,
       autoRegistrationMessage
@@ -705,7 +706,7 @@ class CloudStoreWebServer {
     const message = Array.isArray(body.items)
       ? service.startWebWithdrawMany(user, ownerUuid, body.items, body.targetUsername)
       : service.startWebWithdraw(user, ownerUuid, body.item, body.amount, body.targetUsername)
-    return { ok: true, message, active: this.activeSnapshot() }
+    return { ok: true, message, active: this.activeSnapshot(), ownActive: this.activeSnapshot(user) }
   }
 
   // 存取组合（对应游戏内 !存取）：取完物品机器人留在玩家身边，接着收存玩家丢的物品。
@@ -735,7 +736,7 @@ class CloudStoreWebServer {
     if (targetUsername && !/^[A-Za-z0-9_]{3,16}$/.test(targetUsername)) throw new Error('目标玩家 ID 格式不正确。')
     const service = this.requireService()
     const plan = service.previewWithdrawShortage(user, ownerUuid, items)
-    return { ok: true, ...plan, active: this.activeSnapshot() }
+    return { ok: true, ...plan, active: this.activeSnapshot(), ownActive: this.activeSnapshot(user) }
   }
 
   apiDefaultOwner (session, body) {
@@ -3005,21 +3006,23 @@ class CloudStoreWebServer {
     return Math.max(1, Math.min(max, parsed))
   }
 
-  activeSnapshot () {
+  activeSnapshot (user = null) {
     const service = this.serviceProvider()
     const pool = service?.taskPool?.snapshot()
-    const active = pool?.active?.[0] || service?.active
-    if (!active && !pool?.queued?.length) return null
+    const matches = task => Boolean(task) && (!user || this.isSameUsername(task.username, user.username) || this.isSameUsername(task.targetUsername, user.username))
+    const active = pool?.active?.find(matches) || (matches(service?.active) ? service.active : null)
+    const queuedTasks = (pool?.queued || []).filter(matches)
+    if (!active && !queuedTasks.length) return null
     if (!active) {
-      const queued = pool.queued[0]
+      const queued = queuedTasks[0]
       return {
         type: queued.type,
         username: queued.username,
-        targetUsername: queued.username,
+        targetUsername: queued.targetUsername || queued.username,
         phase: 'queued',
-        queuedCount: pool.queued.length,
+        queuedCount: queuedTasks.length,
         botName: '',
-        message: `任务排队中（共 ${pool.queued.length} 个）`
+        message: `任务排队中（共 ${queuedTasks.length} 个）`
       }
     }
     return {
@@ -3030,7 +3033,7 @@ class CloudStoreWebServer {
       batchIndex: active.batchIndex || 0,
       totalBatches: active.totalBatches || 0,
       botName: active.botName || service?.bot?.username || '',
-      queuedCount: pool?.queued?.length || 0,
+      queuedCount: queuedTasks.length,
       message: this.activePhaseMessage(active)
     }
   }
