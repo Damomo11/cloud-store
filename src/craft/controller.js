@@ -18,6 +18,29 @@ function merge (items) {
   return [...totals.values()]
 }
 
+function mergeAllocations (items) {
+  const totals = new Map()
+  for (const item of items || []) {
+    if (!item?.itemKey || !Number.isSafeInteger(item.amount) || item.amount <= 0) throw new Error('invalid craft withdrawal allocation')
+    const identity = JSON.stringify([
+      item.itemKey,
+      String(item.withdrawMode || ''),
+      String(item.sourceShulkerItemKey || ''),
+      String(item.reservationItemKey || '')
+    ])
+    const previous = totals.get(identity)
+    const amount = (previous?.amount || 0) + item.amount
+    if (!Number.isSafeInteger(amount)) throw new Error('invalid craft withdrawal allocation total')
+    const merged = { ...item, amount }
+    if (item.withdrawMode === 'shulker_extract' && previous) {
+      merged.sourceBoxCount = Math.max(Number(previous.sourceBoxCount || 0), Number(item.sourceBoxCount || 0))
+      merged.reservationAmount = Math.max(Number(previous.reservationAmount || 0), Number(item.reservationAmount || 0))
+    }
+    totals.set(identity, merged)
+  }
+  return [...totals.values()]
+}
+
 function same (left, right) {
   const a = new Map(merge(left).map(item => [item.itemKey, item.amount]))
   const b = new Map(merge(right).map(item => [item.itemKey, item.amount]))
@@ -322,7 +345,11 @@ class CraftController {
     if (this.hasInventoryResidue()) throw new Error(`需先处理机器人背包、窗口、光标或合成格残留物品。当前残留：${this.residueDescription()}`)
   }
 
-  availableItems (ownerUuid) { return this.ledger.getCraftAvailableItems(ownerUuid) }
+  availableItems (ownerUuid) {
+    return typeof this.ledger.getCraftAvailableRows === 'function'
+      ? this.ledger.getCraftAvailableRows(ownerUuid)
+      : this.ledger.getCraftAvailableItems(ownerUuid)
+  }
   availableStock (ownerUuid) {
     const totals = {}
     for (const item of this.availableItems(ownerUuid)) {
@@ -340,13 +367,114 @@ class CraftController {
       for (const row of pool) {
         if (row.itemId !== `minecraft:${use.name}` || !row.amount || !remaining) continue
         const amount = Math.min(row.amount, remaining)
-        allocations.push({ ...row, amount })
+        const allocation = { ...row, amount }
+        if (row.withdrawMode === 'shulker_extract') {
+          const perBox = Number(row.sourceContainedAmountPerBox)
+          if (!Number.isSafeInteger(perBox) || perBox <= 0) {
+            throw new Error(`潜影盒内容数量无效：${row.sourceShulkerItemKey || row.itemKey}`)
+          }
+          const sourceBoxCount = Math.ceil(amount / perBox)
+          if (Number.isSafeInteger(row.sourceBoxesAvailable) &&
+              sourceBoxCount > Number(row.sourceBoxesAvailable)) {
+            throw new Error(`潜影盒源盒数量不足：${row.sourceShulkerItemKey || row.itemKey}`)
+          }
+          allocation.sourceBoxCount = sourceBoxCount
+          allocation.reservationItemKey = row.sourceShulkerItemKey
+          allocation.reservationAmount = sourceBoxCount
+        }
+        allocations.push(allocation)
         row.amount -= amount
         remaining -= amount
       }
       if (remaining) throw new Error(`仓库原料不足或已被预留：${use.name} ×${remaining}`)
     }
-    return merge(allocations)
+    return mergeAllocations(allocations)
+  }
+
+  batchInputUses (step, triggers) {
+    const totals = new Map()
+    for (const input of step.inputs || []) {
+      const name = String(input.names?.[0] || '')
+      const quantity = Number(input.count) * Number(triggers)
+      if (!name || !Number.isSafeInteger(quantity) || quantity <= 0) throw new Error('合成配方原料数量无效。')
+      totals.set(name, Number(totals.get(name) || 0) + quantity)
+    }
+    return [...totals.entries()].map(([name, quantity]) => ({ name, quantity }))
+  }
+
+  unusedReservedRows (operation) {
+    const remaining = new Map()
+    for (const item of this.inventory()) remaining.set(item.itemKey, Number(item.amount || 0))
+    return this.ledger.getReservedCraftRows(operation).map(item => {
+      const used = Math.min(item.amount, Number(remaining.get(item.itemKey) || 0))
+      if (used > 0) remaining.set(item.itemKey, Number(remaining.get(item.itemKey) || 0) - used)
+      return { ...item, amount: item.amount - used }
+    }).filter(item => item.amount > 0)
+  }
+
+  async withdrawBatchInputs (operation, step, triggers, check, resumed = false) {
+    let current = operation
+    const uses = this.batchInputUses(step, triggers)
+    const allAllocations = this.allocate(uses, this.unusedReservedRows(current))
+    const sourceAllocationCounts = new Map()
+    for (const allocation of allAllocations) {
+      if (!allocation.sourceShulkerItemKey) continue
+      const key = allocation.sourceShulkerItemKey
+      sourceAllocationCounts.set(key, Number(sourceAllocationCounts.get(key) || 0) + 1)
+    }
+    const sequentialSources = [...sourceAllocationCounts.values()].some(count => count > 1)
+    const inputs = []
+    const withdrawn = []
+    const missing = []
+    const withdraw = async allocations => {
+      check()
+      this.debug('controller.withdraw_requirement', {
+        operationId: current.id,
+        item: sequentialSources ? allocations[0].itemId : 'batch',
+        amount: allocations.reduce((sum, item) => sum + item.amount, 0),
+        allocations: allocations.map(item => ({
+          ...this.summarizeItems([item])[0],
+          sourceKey: item.sourceShulkerItemKey ? shortKey(item.sourceShulkerItemKey) : null,
+          sourceBoxes: Number(item.sourceBoxCount || 0)
+        })),
+        resumed
+      })
+      const result = await this.warehouse.withdrawAllocationsLocked(allocations, {
+        requireServerEvidence: true,
+        craftBatch: true,
+        operationId: current.id
+      })
+      inputs.push(...allocations)
+      withdrawn.push(...(result.withdrawn || []))
+      missing.push(...(result.missing || []))
+      current = this.ledger.get(current.id) || current
+      return result
+    }
+
+    if (!sequentialSources) {
+      await withdraw(allAllocations)
+    } else {
+      let blocked = false
+      for (const use of uses) {
+        let remaining = use.quantity
+        while (remaining > 0 && !blocked) {
+          const allocation = this.allocate(
+            [{ name: use.name, quantity: remaining }],
+            this.unusedReservedRows(current)
+          )[0]
+          if (!allocation) throw new Error(`仓库原料不足或已被预留：${use.name} ×${remaining}`)
+          const result = await withdraw([allocation])
+          remaining -= allocation.amount
+          blocked = (result.missing || []).some(item => Number(item.amount || 0) > 0)
+        }
+        if (blocked) break
+      }
+    }
+    return {
+      operation: current,
+      inputs: mergeAllocations(inputs),
+      withdrawal: { withdrawn, missing }
+    }
   }
 
   physicalTotals () {
@@ -379,7 +507,13 @@ class CraftController {
     const amount = new Map(this.db.getOwnerBalances(owner.uuid).map(row => [row.itemKey, { ...row }]))
     // Simulate the same concrete reservations and item-key order used at runtime.
     // A final-only estimate misses peaks while some inputs still occupy slots.
-    const reserved = new Map(this.allocate(plan.inventoryUses, this.availableItems(owner.uuid)).map(row => [row.itemKey, { ...row }]))
+    const reserved = new Map()
+    for (const row of this.allocate(plan.inventoryUses, this.availableItems(owner.uuid))) {
+      const previous = reserved.get(row.itemKey)
+      reserved.set(row.itemKey, previous
+        ? { ...previous, amount: previous.amount + row.amount }
+        : { ...row })
+    }
     for (const step of plan.craftSteps) {
       // Batch granularity mirrors execution: each batch deducts its full input
       // set at once, then credits outputs after the batch's triggers complete.
@@ -389,7 +523,8 @@ class CraftController {
         const triggers = Math.min(this.maxTriggersPerBatch(step, pool, remaining), remaining)
         const inputs = this.allocate(step.inputs.map(input => ({ name: input.names[0], quantity: input.count * triggers })), pool)
         for (const input of inputs) {
-          amount.get(input.itemKey).amount -= input.amount
+          const current = amount.get(input.itemKey)
+          if (current) current.amount -= input.amount
           reserved.get(input.itemKey).amount -= input.amount
         }
         for (const output of step.outputs?.length ? step.outputs : [step.result]) {
@@ -599,7 +734,7 @@ class CraftController {
           // already_in_warehouse for zero-craft-step plans, but any other
           // rejection (missing inputs, unreachable recipe) stops the order.
           if (planned.reason === 'already_in_warehouse') return { status: 'already_sufficient' }
-          const failure = new Error('仓库原料不足或配方不可达；合成仅使用散装库存。')
+          const failure = new Error('仓库原料不足或配方不可达；合成仅使用已登记的散装库存和可定位潜影盒内容。')
           failure.reason = planned.reason
           throw failure
         }
@@ -623,7 +758,8 @@ class CraftController {
         const id = `craft:${randomUUID()}`
         let operation = this.ledger.begin({ id, botId: this.botId, owner: request.owner, actor: request.actor, target: planned.command.target, allocations,
           data: { held: [], pending: null, physicalTotals: this.physicalTotals(), accountTotalsAtStart: this.db.getLedgerTotals(), stepIndex: 0,
-            progress: { stepIndex: 0, nextTrigger: 0 }, plan: planned.command } })
+            progress: { stepIndex: 0, nextTrigger: 0 }, plan: planned.command,
+            boxReservations: this.ledger.boxReservations(allocations) } })
         this.debug('controller.operation_started', {
           operationId: id,
           target: planned.command.target,
@@ -644,13 +780,11 @@ class CraftController {
               check()
               this.assertCleanInventory()
               const remaining = step.times - trigger
-              const heldAllocations = this.ledger.listCraftReservations(id)
-                .map(row => ({ ...this.db.getItemByKey(row.itemKey), amount: row.amount }))
-                .sort((a, b) => a.itemKey.localeCompare(b.itemKey))
+              const heldAllocations = this.ledger.getReservedCraftRows(operation)
               const triggers = Math.min(this.maxTriggersPerBatch(step, heldAllocations, remaining), remaining)
               const budget = this.batchBudget(step, heldAllocations, triggers)
               this.warehouse.debug?.(`craft batch budget item=${step.result.name} triggers=${triggers} inputSlots=${budget.inputSlots} outputSlots=${budget.outputSlots} usedSlots=${budget.usedSlots}/36 reserve=1 freeSlots=${budget.freeSlots} gridStackLimit=${budget.gridStackLimit}`)
-              const inputs = this.allocate(step.inputs.map(input => ({ name: input.names[0], quantity: input.count * triggers })), heldAllocations)
+              const plannedInputs = this.allocate(this.batchInputUses(step, triggers), heldAllocations)
               const stepId = `${index}:${trigger}+${triggers}`
               this.debug('controller.batch_budget', {
                 operationId: id,
@@ -664,18 +798,21 @@ class CraftController {
                 freeSlots: budget.freeSlots,
                 reserveSlots: 1,
                 gridStackLimit: budget.gridStackLimit,
-                inputs: this.summarizeItems(inputs)
+                inputs: this.summarizeItems(plannedInputs)
               })
               const progressBefore = { stepIndex: index, nextTrigger: trigger }
               const progressAfter = trigger + triggers >= step.times
                 ? { stepIndex: index + 1, nextTrigger: 0 }
                 : { stepIndex: index, nextTrigger: trigger + triggers }
-              const data = { ...operation.data, held: [], pending: null, physicalTotals: this.physicalTotals(), inputs,
+              const data = { ...operation.data, held: [], pending: null, physicalTotals: this.physicalTotals(), inputs: plannedInputs,
                 stepIndex: index, trigger, progress: progressBefore }
               operation = this.ledger.checkpoint(id, 'withdrawing', data)
-              this.debug('controller.withdraw_start', { operationId: id, stepId, items: this.summarizeItems(inputs) })
-              const withdrawal = await this.measurePhase('withdraw', { operationId: id, stepId },
-                () => this.warehouse.withdrawAllocationsLocked(inputs, { requireServerEvidence: true, craftBatch: true, operationId: id }))
+              this.debug('controller.withdraw_start', { operationId: id, stepId, items: this.summarizeItems(plannedInputs) })
+              const withdrawalBundle = await this.measurePhase('withdraw', { operationId: id, stepId },
+                () => this.withdrawBatchInputs(operation, step, triggers, check))
+              operation = withdrawalBundle.operation
+              const inputs = withdrawalBundle.inputs
+              const withdrawal = withdrawalBundle.withdrawal
               const before = this.inventory()
               this.debug('controller.withdraw_confirmed', {
                 operationId: id,
@@ -690,7 +827,7 @@ class CraftController {
                 expectedConsumed: before,
                 expectedProduced: [{ itemId: `minecraft:${step.result.name}`, amount: step.result.count * triggers }]
               }
-              operation = this.ledger.checkpoint(id, 'crafting', { ...data, held: before,
+              operation = this.ledger.checkpoint(id, 'crafting', { ...operation.data, held: before, inputs,
                 physicalTotals: this.physicalTotals(), pending: { stepId, before, ...intent, triggers,
                   progressBefore, progressAfter } })
               this.debug('controller.batch_start', {
@@ -897,21 +1034,22 @@ class CraftController {
             check()
             this.assertCleanInventory()
             const remaining = step.times - trigger
-            const heldAllocations = this.ledger.listCraftReservations(id)
-              .map(row => ({ ...this.db.getItemByKey(row.itemKey), amount: row.amount }))
-              .sort((a, b) => a.itemKey.localeCompare(b.itemKey))
+            const heldAllocations = this.ledger.getReservedCraftRows(operation)
             const triggers = Math.min(this.maxTriggersPerBatch(step, heldAllocations, remaining), remaining)
-            const inputs = this.allocate(step.inputs.map(input => ({ name: input.names[0], quantity: input.count * triggers })), heldAllocations)
+            const plannedInputs = this.allocate(this.batchInputUses(step, triggers), heldAllocations)
             const stepId = `${index}:${trigger}+${triggers}`
             const progressBefore = { stepIndex: index, nextTrigger: trigger }
             const progressAfter = trigger + triggers >= step.times
               ? { stepIndex: index + 1, nextTrigger: 0 }
               : { stepIndex: index, nextTrigger: trigger + triggers }
-            const data = { ...operation.data, held: [], pending: null, physicalTotals: this.physicalTotals(), inputs,
+            const data = { ...operation.data, held: [], pending: null, physicalTotals: this.physicalTotals(), inputs: plannedInputs,
               stepIndex: index, trigger, progress: progressBefore }
             operation = this.ledger.checkpoint(id, 'withdrawing', data)
-            const withdrawal = await this.measurePhase('withdraw', { operationId: id, stepId, resumed: true },
-              () => this.warehouse.withdrawAllocationsLocked(inputs, { requireServerEvidence: true, craftBatch: true, operationId: id }))
+            const withdrawalBundle = await this.measurePhase('withdraw', { operationId: id, stepId, resumed: true },
+              () => this.withdrawBatchInputs(operation, step, triggers, check, true))
+            operation = withdrawalBundle.operation
+            const inputs = withdrawalBundle.inputs
+            const withdrawal = withdrawalBundle.withdrawal
             const before = this.inventory()
             assertWithdrawnInputs(before, inputs, withdrawal)
             check()
@@ -919,7 +1057,7 @@ class CraftController {
               expectedConsumed: before,
               expectedProduced: [{ itemId: `minecraft:${step.result.name}`, amount: step.result.count * triggers }]
             }
-            operation = this.ledger.checkpoint(id, 'crafting', { ...data, held: before,
+            operation = this.ledger.checkpoint(id, 'crafting', { ...operation.data, held: before, inputs,
               physicalTotals: this.physicalTotals(), pending: { stepId, before, ...intent, triggers, progressBefore, progressAfter } })
             try {
               const result = await this.measurePhase('execute', { operationId: id, stepId, resumed: true },

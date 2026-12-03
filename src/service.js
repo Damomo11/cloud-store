@@ -1771,6 +1771,19 @@ class CloudStoreService {
     })
   }
 
+  craftAvailableRows (ownerUuid) {
+    if (typeof this.db.getCraftAvailableRows === 'function') {
+      return this.db.getCraftAvailableRows(ownerUuid) || []
+    }
+    if (typeof this.db.getCraftAvailableItems === 'function') {
+      return this.db.getCraftAvailableItems(ownerUuid) || []
+    }
+    const ledger = this.craftLedger()
+    return typeof ledger.getCraftAvailableRows === 'function'
+      ? ledger.getCraftAvailableRows(ownerUuid) || []
+      : ledger.getCraftAvailableItems(ownerUuid) || []
+  }
+
   // Read-only withdrawal planning shared by Web previews and the execution path.
   // It deliberately stops before reservation, deduction, or any other mutation.
   previewWithdrawShortage (user, ownerUuid, webRequests) {
@@ -1804,13 +1817,13 @@ class CloudStoreService {
       if (allocation?.ownerUuid) ownerUuids.add(String(allocation.ownerUuid))
     }
 
-    // CraftLedger exposes loose balances with their exact item keys. Remove
-    // only the keys/amounts assigned to this withdrawal before aggregating by
-    // item id, so a planned pickup cannot also become a craft input.
+    // CraftLedger exposes loose balances and located shulker contents with
+    // their exact item keys. Remove only the keys/amounts assigned to this
+    // withdrawal before aggregating by item id, so a planned pickup cannot also
+    // become a craft input, whether it is loose or boxed.
     const consumedByKey = new Map()
     if (!reservationsAlreadyApplied) {
       for (const allocation of allocations || []) {
-        if (allocation?.withdrawMode === 'shulker_extract') continue
         const itemKey = String(allocation?.itemKey || '')
         if (!itemKey) continue
         const ownerUuid = String(allocation?.ownerUuid || primaryOwnerUuid || '')
@@ -1830,9 +1843,7 @@ class CloudStoreService {
       }
       let rows = []
       try {
-        rows = typeof this.db.getCraftAvailableItems === 'function'
-          ? this.db.getCraftAvailableItems(ownerUuid) || []
-          : this.craftLedger().getCraftAvailableItems(ownerUuid) || []
+        rows = this.craftAvailableRows(ownerUuid)
       } catch {
         // Lightweight service fixtures may not provide a CraftLedger DB. An
         // empty snapshot keeps preview/read-only semantics intact.
@@ -2967,7 +2978,7 @@ class CloudStoreService {
 
   availableCraftStock (ownerUuid) {
     const available = {}
-    for (const row of this.craftLedger().getCraftAvailableItems(ownerUuid)) {
+    for (const row of this.craftAvailableRows(ownerUuid)) {
       const baseName = row.itemId.replace(/^minecraft:/, '')
       available[baseName] = (available[baseName] || 0) + row.amount
     }
@@ -2977,10 +2988,10 @@ class CloudStoreService {
   describeCraftRejection (planned, parsed) {
     const details = this.formatCraftPlanRejection(planned.plan)
     if (planned.reason === 'needs_collection') {
-      return '仓库内原料不足，无法合成 ' + parsed.itemName + details + '（只使用已登记散装库存，不会自动采集）。'
+      return '仓库内原料不足，无法合成 ' + parsed.itemName + details + '（只使用已登记的散装库存和可定位潜影盒内容，不会自动采集）。'
     }
     if (planned.reason === 'already_in_warehouse') return '仓库里已有足够 ' + parsed.itemName + '，无需合成。'
-    return '无法合成 ' + parsed.itemName + '：配方不可达、原料不足或合成配置无效' + details + '（只使用已登记散装库存，不会自动采集）。'
+    return '无法合成 ' + parsed.itemName + '：配方不可达、原料不足或合成配置无效' + details + '（只使用已登记的散装库存和可定位潜影盒内容，不会自动采集）。'
   }
 
   summarizeCraftPlanRejection (plan) {

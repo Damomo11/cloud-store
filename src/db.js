@@ -1198,6 +1198,79 @@ class StoreDb {
     return next
   }
 
+  recordCraftBoxSourceChange (reservationId, ownerUuid, oldBoxItemKey, newBoxItemKey) {
+    const id = String(reservationId || '')
+    const owner = String(ownerUuid || '')
+    const oldKey = String(oldBoxItemKey || '')
+    const newKey = String(newBoxItemKey || '')
+    if (!id.startsWith('craft:') || !owner || !oldKey || !newKey || oldKey === newKey) {
+      throw new Error('invalid craft source-box transition')
+    }
+    const row = this.db.prepare(`
+      SELECT owner_json AS ownerJson, data_json AS dataJson,
+             reservations_json AS reservationsJson
+      FROM craft_operations
+      WHERE id = ? AND state NOT IN ('completed','complete','failed')
+    `).get(id)
+    if (!row) throw new Error(`craft operation not found for source-box transition: ${id}`)
+    let ownerJson
+    let data
+    try {
+      ownerJson = JSON.parse(row.ownerJson || '{}')
+      data = JSON.parse(row.dataJson || '{}')
+    } catch (error) {
+      throw new Error(`craft source-box transition has invalid operation JSON: ${error.message}`)
+    }
+    if (String(ownerJson.uuid || '') !== owner) throw new Error('craft source-box owner does not match operation')
+    if (!Array.isArray(data.boxReservations)) {
+      let allocations
+      try {
+        allocations = JSON.parse(row.reservationsJson || '[]')
+      } catch (error) {
+        throw new Error(`craft source-box allocation JSON is invalid: ${error.message}`)
+      }
+      const derived = new Map()
+      for (const allocation of Array.isArray(allocations) ? allocations : []) {
+        if (allocation?.withdrawMode !== 'shulker_extract') continue
+        const itemKey = String(allocation.sourceShulkerItemKey || '')
+        const amount = Number(allocation.reservationAmount || allocation.sourceBoxCount)
+        if (!itemKey || !Number.isSafeInteger(amount) || amount <= 0) continue
+        derived.set(itemKey, Math.max(Number(derived.get(itemKey) || 0), amount))
+      }
+      data.boxReservations = [...derived.entries()].map(([itemKey, amount]) => ({ itemKey, amount }))
+    }
+    if (!data.boxReservations.length) throw new Error('craft operation is missing source-box reservations')
+
+    const next = new Map()
+    for (const value of data.boxReservations) {
+      const itemKey = String(value?.itemKey || '')
+      const amount = Number(value?.amount || 0)
+      if (!itemKey || !Number.isSafeInteger(amount) || amount <= 0) {
+        throw new Error('craft source-box reservations are invalid')
+      }
+      next.set(itemKey, Number(next.get(itemKey) || 0) + amount)
+    }
+    const oldAmount = Number(next.get(oldKey) || 0)
+    if (oldAmount < 1) throw new Error(`craft source-box reservation is missing: ${oldKey}`)
+    if (oldAmount === 1) next.delete(oldKey)
+    else next.set(oldKey, oldAmount - 1)
+    next.set(newKey, Number(next.get(newKey) || 0) + 1)
+    data.boxReservations = [...next.entries()]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([itemKey, amount]) => ({ itemKey, amount }))
+
+    const reservations = this.db.prepare(`
+      SELECT reservation_id AS reservationId, owner_uuid AS ownerUuid,
+             item_key AS itemKey, amount
+      FROM inventory_reservations WHERE reservation_id = ? ORDER BY item_key
+    `).all(id)
+    this.db.prepare(`
+      UPDATE craft_operations
+      SET data_json = ?, reservations_json = ?, updated_at = CURRENT_TIMESTAMP
+      WHERE id = ?
+    `).run(JSON.stringify(data), JSON.stringify(reservations), id)
+  }
+
   assertInventoryReservation (reservationId, ownerUuid, itemKey, amount = 1) {
     const required = Number(amount)
     if (!Number.isSafeInteger(required) || required <= 0) throw new Error('invalid inventory reservation requirement')
@@ -3192,6 +3265,10 @@ class StoreDb {
       for (const item of extracted) {
         this.adjustInventoryReservation(reservationId, ownerUuid, item.itemKey, Number(item.amount || 0))
       }
+      if (reservationContext?.sourceBox === true) {
+        this.adjustInventoryReservation(reservationId, ownerUuid, newBoxItem.itemKey, 1)
+        this.recordCraftBoxSourceChange(reservationId, ownerUuid, oldBoxItemKey, newBoxItem.itemKey)
+      }
     }
     this.addTransaction('shulker_repack', 'ok', ownerUuid, username || this.ownerLabel(ownerUuid), extracted,
       message || `old_box=${oldBoxItemKey}, new_box=${newBoxItem.itemKey}`)
@@ -3600,6 +3677,75 @@ class StoreDb {
         AND sc.amount > 0
       ORDER BY totalContainedAmount DESC, box.display_name COLLATE NOCASE ASC
     `).all(ownerUuid, itemKey)
+  }
+
+  getOwnerCraftShulkerContents (ownerUuid) {
+    return this.db.prepare(`
+      SELECT b.owner_uuid AS ownerUuid,
+             sc.shulker_item_key AS sourceShulkerItemKey,
+             box.item_id AS sourceShulkerItemId,
+             box.display_name AS sourceShulkerDisplayName,
+             box.nbt_json AS sourceShulkerNbtJson,
+             box.meta_json AS sourceShulkerMetaJson,
+             sc.contained_item_key AS itemKey,
+             sc.contained_item_id AS itemId,
+             sc.amount AS sourceContainedAmountPerBox,
+             sc.slot_count AS slotCount,
+             b.amount - COALESCE((SELECT SUM(r.amount) FROM inventory_reservations r
+               WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) AS sourceBoxCount,
+             contained.display_name AS displayName,
+             contained.nbt_json AS nbtJson,
+             contained.meta_json AS metaJson
+      FROM shulker_contents sc
+      JOIN balances b ON b.item_key = sc.shulker_item_key
+      JOIN items box ON box.item_key = sc.shulker_item_key
+      JOIN items contained ON contained.item_key = sc.contained_item_key
+      WHERE b.owner_uuid = ?
+        AND box.item_id LIKE '%shulker_box'
+        AND sc.amount > 0
+        AND b.amount - COALESCE((SELECT SUM(r.amount) FROM inventory_reservations r
+          WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) > 0
+        AND EXISTS (
+          SELECT 1 FROM chest_slots cs
+          WHERE cs.item_key = sc.shulker_item_key AND cs.amount > 0
+        )
+      ORDER BY contained.item_id, sc.amount DESC, sc.shulker_item_key
+    `).all(String(ownerUuid || ''))
+  }
+
+  getCraftAvailableRows (ownerUuid) {
+    const owner = String(ownerUuid || '')
+    const loose = this.getCraftAvailableItems(owner)
+    const boxed = this.getOwnerCraftShulkerContents(owner).map(row => {
+      const perBox = Number(row.sourceContainedAmountPerBox)
+      const boxes = Number(row.sourceBoxCount)
+      const amount = perBox * boxes
+      if (!Number.isSafeInteger(perBox) || perBox <= 0 ||
+          !Number.isSafeInteger(boxes) || boxes <= 0 ||
+          !Number.isSafeInteger(amount) || amount <= 0) {
+        throw new Error(`invalid available shulker contents for craft: ${row.itemKey}`)
+      }
+      return {
+        ownerUuid: row.ownerUuid,
+        itemKey: row.itemKey,
+        itemId: row.itemId,
+        displayName: row.displayName,
+        nbtJson: row.nbtJson || '',
+        metaJson: row.metaJson || '',
+        amount,
+        withdrawMode: 'shulker_extract',
+        sourceShulkerItemKey: row.sourceShulkerItemKey,
+        sourceShulkerItemId: row.sourceShulkerItemId,
+        sourceShulkerDisplayName: row.sourceShulkerDisplayName,
+        sourceShulkerNbtJson: row.sourceShulkerNbtJson || '',
+        sourceShulkerMetaJson: row.sourceShulkerMetaJson || '',
+        sourceContainedAmountPerBox: perBox,
+        sourceBoxesAvailable: boxes,
+        reservationItemKey: row.sourceShulkerItemKey,
+        reservationAmount: boxes
+      }
+    })
+    return [...loose, ...boxed]
   }
 
   findOwnerShulkersByContainedDisplayQuery (ownerUuid, query) {

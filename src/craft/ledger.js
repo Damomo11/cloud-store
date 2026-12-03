@@ -39,6 +39,32 @@ function items (values, label) {
   return [...grouped.values()]
 }
 
+function allocationItems (values, label) {
+  if (!Array.isArray(values)) throw new Error(`${label} must be an array`)
+  const grouped = new Map()
+  for (const value of values || []) {
+    const next = item(value, label)
+    const identity = JSON.stringify([
+      next.itemKey,
+      String(next.withdrawMode || ''),
+      String(next.sourceShulkerItemKey || ''),
+      String(next.reservationItemKey || '')
+    ])
+    const current = grouped.get(identity)
+    if (!current) {
+      grouped.set(identity, next)
+      continue
+    }
+    const merged = { ...current, amount: integer(current.amount + next.amount, `${label}.amount`) }
+    if (next.withdrawMode === 'shulker_extract') {
+      merged.sourceBoxCount = Math.max(Number(current.sourceBoxCount || 0), Number(next.sourceBoxCount || 0))
+      merged.reservationAmount = Math.max(Number(current.reservationAmount || 0), Number(next.reservationAmount || 0))
+    }
+    grouped.set(identity, merged)
+  }
+  return [...grouped.values()]
+}
+
 function byIdAmount (values) {
   if (!Array.isArray(values)) throw new Error('expected produced items must be an array')
   const totals = new Map()
@@ -148,7 +174,7 @@ class CraftLedger {
     const owner = this.normalizeOwner(input.owner)
     const actor = String(input.actor || input.actorUsername || '')
     const target = clone(input.target || {})
-    const allocations = items(input.allocations || [], 'allocation')
+    const allocations = allocationItems(input.allocations || [], 'allocation')
     for (const allocation of allocations) {
       if (allocation.ownerUuid && allocation.ownerUuid !== owner.uuid) throw new Error('craft allocation owner does not match operation owner')
     }
@@ -169,12 +195,41 @@ class CraftLedger {
   }
 
   reserveRaw (reservationId, ownerUuid, values) {
-    this.db.reserveInventory(reservationId, items(values, 'reservation').map(value => ({
-      ...value,
-      ownerUuid,
-      reservationItemKey: value.reservationItemKey || value.itemKey,
-      reservationAmount: value.reservationAmount || value.amount
+    const rows = new Map()
+    for (const value of allocationItems(values, 'reservation')) {
+      const boxed = value.withdrawMode === 'shulker_extract'
+      const reservationKey = String(value.reservationItemKey || value.itemKey)
+      if (boxed && reservationKey !== String(value.sourceShulkerItemKey || '')) {
+        throw new Error('craft source-box reservation does not match its source item')
+      }
+      const amount = Number(value.reservationAmount || value.amount)
+      if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error('reservation.amount must be a positive integer')
+      const key = `${ownerUuid}\u0000${reservationKey}`
+      const current = rows.get(key) || { ownerUuid, itemKey: reservationKey, sourceAmount: 0, directAmount: 0 }
+      if (boxed) current.sourceAmount = Math.max(current.sourceAmount, amount)
+      else current.directAmount += Number(value.amount)
+      rows.set(key, current)
+    }
+    this.db.reserveInventory(reservationId, [...rows.values()].map(row => ({
+      ownerUuid: row.ownerUuid,
+      itemKey: row.itemKey,
+      reservationItemKey: row.itemKey,
+      reservationAmount: row.sourceAmount + row.directAmount
     })))
+  }
+
+  boxReservations (allocations) {
+    const boxes = new Map()
+    for (const value of allocationItems(allocations || [], 'allocation')) {
+      if (value.withdrawMode !== 'shulker_extract') continue
+      const itemKey = String(value.sourceShulkerItemKey || '')
+      const amount = Number(value.reservationAmount || value.sourceBoxCount)
+      if (!itemKey || !Number.isSafeInteger(amount) || amount <= 0) throw new Error('invalid craft source-box allocation')
+      boxes.set(itemKey, Math.max(Number(boxes.get(itemKey) || 0), amount))
+    }
+    return [...boxes.entries()]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([itemKey, amount]) => ({ itemKey, amount }))
   }
 
   decodeOperation (row) {
@@ -239,6 +294,70 @@ class CraftLedger {
         FROM inventory_reservations r WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) > 0
       ORDER BY i.item_id, i.created_at
     `).all(String(ownerUuid || ''))
+  }
+
+  getCraftAvailableRows (ownerUuid) {
+    return this.db.getCraftAvailableRows(ownerUuid)
+  }
+
+  getReservedCraftRows (operation) {
+    const id = String(operation?.id || '')
+    const ownerUuid = String(operation?.owner?.uuid || '')
+    if (!id || !ownerUuid) throw new Error('craft operation is missing id or owner')
+    const reserved = new Map(this.listCraftReservations(id).map(row => [row.itemKey, Number(row.amount)]))
+    const boxReservations = Array.isArray(operation.data?.boxReservations)
+      ? operation.data.boxReservations
+      : this.boxReservations(operation?.reservations || [])
+    const boxCounts = new Map()
+    for (const value of boxReservations) {
+      const itemKey = String(value?.itemKey || '')
+      const amount = Number(value?.amount || 0)
+      if (!itemKey || !Number.isSafeInteger(amount) || amount <= 0) throw new Error('invalid persisted craft source-box reservation')
+      if (Number(reserved.get(itemKey) || 0) < amount) {
+        throw new Error(`craft source-box reservation is missing from inventory: ${itemKey}`)
+      }
+      boxCounts.set(itemKey, amount)
+    }
+
+    const direct = []
+    for (const [itemKey, amount] of reserved) {
+      const remaining = amount - Number(boxCounts.get(itemKey) || 0)
+      if (remaining <= 0) continue
+      const item = this.db.getItemByKey(itemKey)
+      if (!item) throw new Error(`craft reservation references an unknown item: ${itemKey}`)
+      direct.push({ ownerUuid, ...item, amount: remaining })
+    }
+
+    const boxContents = this.db.getShulkerContentsByBox([...boxCounts.keys()])
+    const boxed = []
+    for (const [sourceKey, boxCount] of boxCounts) {
+      const source = this.db.getItemByKey(sourceKey)
+      if (!source) throw new Error(`craft source box is missing from the item catalog: ${sourceKey}`)
+      for (const content of boxContents.get(sourceKey) || []) {
+        const amount = Number(content.amount) * boxCount
+        if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error(`invalid craft source-box content amount: ${sourceKey}`)
+        boxed.push({
+          ownerUuid,
+          itemKey: content.itemKey,
+          itemId: content.itemId,
+          displayName: content.displayName,
+          nbtJson: content.nbtJson || '',
+          metaJson: content.metaJson || '',
+          amount,
+          withdrawMode: 'shulker_extract',
+          sourceShulkerItemKey: sourceKey,
+          sourceShulkerItemId: source.itemId,
+          sourceShulkerDisplayName: source.displayName,
+          sourceShulkerNbtJson: source.nbtJson || '',
+          sourceShulkerMetaJson: source.metaJson || '',
+          sourceContainedAmountPerBox: Number(content.amount),
+          sourceBoxesAvailable: boxCount,
+          reservationItemKey: sourceKey,
+          reservationAmount: boxCount
+        })
+      }
+    }
+    return [...direct, ...boxed]
   }
 
   getCraftProgress (id) {
