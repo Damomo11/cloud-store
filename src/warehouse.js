@@ -2828,6 +2828,20 @@ class Warehouse {
     return [...enough, ...rest]
   }
 
+  withdrawAmountExceededError ({ requested, observed, pass = null, context = 'ordinary withdrawal' }) {
+    const error = new Error(
+      `${context} observed ${observed} items leave the container for a request capped at ${requested}; refusing to credit an over-withdrawal.`
+    )
+    error.code = 'WITHDRAW_AMOUNT_EXCEEDED'
+    error.uncertainTransfer = true
+    error.withdrawAmountExceeded = true
+    error.requestedMoved = requested
+    error.observedMoved = observed
+    error.excessMoved = observed - requested
+    if (pass !== null) error.pass = pass
+    return error
+  }
+
   async tryWithdrawExactFrom (container, itemKey, amount, preferredSlots = [], options = {}) {
     let movedTotal = 0
     let remaining = amount
@@ -3028,7 +3042,26 @@ class Warehouse {
       }
 
       await sleep(Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250)))
-      const moved = Math.max(0, containerBefore - this.countContainerItem(container, itemKey))
+      const observedMoved = Math.max(0, containerBefore - this.countContainerItem(container, itemKey))
+      if (observedMoved > expectedTake) {
+        this.trace('error', 'take_pass_amount_exceeded', {
+          pass: pass + 1,
+          itemKey,
+          keyTail: shortKey(itemKey),
+          requested: expectedTake,
+          observed: observedMoved,
+          excess: observedMoved - expectedTake,
+          planned,
+          decision: '本轮容器净减少量超过允许数量，停止取货并保留现场等待对账'
+        })
+        throw this.withdrawAmountExceededError({
+          requested: expectedTake,
+          observed: observedMoved,
+          pass: pass + 1,
+          context: `withdrawing ${itemKey}`
+        })
+      }
+      const moved = observedMoved
       if (moved <= 0) {
         this.debug(`withdraw batch pass ${pass + 1} moved nothing for ${itemKey}`)
         this.trace('take', 'take_pass_no_progress', {
@@ -3043,7 +3076,7 @@ class Warehouse {
         break
       }
       movedTotal += moved
-      remaining -= moved
+      remaining = Math.max(0, remaining - moved)
       this.trace('take', 'take_pass_result', {
         pass: pass + 1,
         moved,
