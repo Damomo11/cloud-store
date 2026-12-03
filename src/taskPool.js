@@ -46,7 +46,8 @@ class BotTaskPool {
       ttlMs: config.travel?.cushion?.leaseTtlMs
     })
     this.warehouseMutex = new AsyncMutex()
-    // barrelSlotLeases：chestId -> Map<botId, Set<槽位号>>，散装取货的格子级租约。
+    // barrelSlotLeases：chestId -> Map<botId, Set<槽位号>>，散装取货登记的
+    // 任务占用：精确到桶内槽位，归登记的 bot 专用，任务结束即解除。
     this.warehouseState = { revision: 0, chestRevisions: new Map(), barrelSlotLeases: new Map() }
   }
 
@@ -145,6 +146,42 @@ class BotTaskPool {
     }
     this.resolveFuseDrain()
     return result
+  }
+
+  // 管理员同步前的定点强停：只停业务占仓任务（withdraw/deposit/craft/craft_recovery/
+  // packing/packing_recovery），不动 sync 与救援类，也不用 beginFuse 的全量熔断
+  // （熔断会把 sync 自己也拦下）。排队中的直接取消并结算；进行中的走
+  // worker.cancelActiveTask（AbortController 中止，任务自身 finally 解除任务占用），
+  // 之后轮询等 inFlight 清空——格子占用由任务自己释放，这里不代删。
+  async cancelAndDrainWarehouseTasks (reason = 'admin sync') {
+    const targets = new Set(['withdraw', 'deposit', 'craft', 'craft_recovery', 'packing', 'packing_recovery'])
+    const isTarget = task => targets.has(task?.type)
+    const cancelledQueued = []
+    this.queue = this.queue.filter(task => {
+      if (!isTarget(task)) return true
+      cancelledQueued.push(task)
+      notifyTaskCancelled(task, reason)
+      task.resolve?.(null)
+      return false
+    })
+    this.dispatch()
+    let stopRequested = 0
+    for (const [worker, task] of this.inFlight) {
+      if (!isTarget(task)) continue
+      try {
+        if (worker.cancelActiveTask?.(reason)) stopRequested++
+      } catch (error) {
+        console.warn(`[task-fuse] failed to stop ${worker.botId || worker.bot?.username || 'worker'}: ${error.message}`)
+      }
+    }
+    const deadline = Date.now() + 30000
+    while (Date.now() < deadline) {
+      if (![...this.inFlight.values()].some(isTarget)) {
+        return { cancelledQueued: cancelledQueued.length, stopRequested, drained: true }
+      }
+      await new Promise(resolve => setTimeout(resolve, 200))
+    }
+    return { cancelledQueued: cancelledQueued.length, stopRequested, drained: false }
   }
 
   resolveFuseDrain () {

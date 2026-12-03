@@ -36,7 +36,8 @@ class Warehouse {
     // 桶级租约：存桶段允许多只 bot 并行（各存各的桶）。租约登记在共享
     // warehouseState 上，选桶（锁内）时跳过他 bot 正在存的桶，杜绝撞桶。
     if (!this.warehouseState.barrelLeases) this.warehouseState.barrelLeases = new Map()
-    // 格子级租约（chestId -> Map<botId, Set<槽位号>>），与桶级租约并存兜底初始化。
+    // 任务占用（chestId -> Map<botId, Set<槽位号>>）：散装取货登记、精确到桶内
+    // 槽位，归登记的 bot 专用，任务结束即解除；与桶级租约并存兜底初始化。
     if (!this.warehouseState.barrelSlotLeases) this.warehouseState.barrelSlotLeases = new Map()
     this.botId = String(config.server?.botName || config.server?.username || bot.username || 'bot').toLowerCase()
     this.chestNames = new Set(config.warehouse.chestBlockNames || ['barrel'])
@@ -706,7 +707,7 @@ class Warehouse {
     }
   }
 
-  // ---- 格子级租约（散装取货并行，与桶级租约并存） ----
+  // ---- 任务占用（散装取货登记，精确到桶内槽位；与桶级租约并存） ----
   leaseBarrelSlots (chestId, slots = []) {
     if (!chestId) return
     const perBot = this.warehouseState.barrelSlotLeases.get(chestId) || new Map()
@@ -726,6 +727,16 @@ class Warehouse {
     if (!perBot.size) this.warehouseState.barrelSlotLeases.delete(chestId)
   }
 
+  // 管理员同步前的兜底清理：清空全部任务占用（barrelLeases 独占租约 +
+  // barrelSlotLeases 桶内槽位占用）。正常路径下占用由任务自己的 finally 解除，
+  // 这里处理强停后的陈旧/漏网条目；warehouseState 是多 bot 共享对象，
+  // 任意一个 bot 实例清的就是同一份。
+  clearAllWarehouseOccupations () {
+    this.warehouseState.barrelLeases.clear()
+    this.warehouseState.barrelSlotLeases.clear()
+    this.debug('admin sync cleared all warehouse occupations (barrelLeases + barrelSlotLeases)')
+  }
+
   isSlotLeasedByOther (chestId, slot) {
     const perBot = this.warehouseState.barrelSlotLeases?.get(chestId)
     if (!perBot) return false
@@ -736,7 +747,7 @@ class Warehouse {
     return false
   }
 
-  // slots 为空时表示"存在他 bot 的任何格子租约"。
+  // slots 为空时表示"存在他 bot 登记的任何任务占用"。
   hasForeignSlotLeases (chestId, slots = []) {
     const perBot = this.warehouseState.barrelSlotLeases?.get(chestId)
     if (!perBot) return false
@@ -750,9 +761,9 @@ class Warehouse {
     return false
   }
 
-  // 等待条件 = 无他 bot 独占租约（barrelLeases）且目标格子无他 bot 格子租约；
+  // 等待条件 = 无他 bot 独占租约（barrelLeases）且目标格子无他 bot 登记的任务占用；
   // 超时后照旧往下走（与 waitBarrelLeaseRelease 的闯入语义一致），连接断开尽快返回。
-  // 返回 true = 等待期间观察到过他 bot 的独占租约或目标格子租约（窗口内容可能
+  // 返回 true = 等待期间观察到过他 bot 的独占租约或目标格子的任务占用（窗口内容可能
   // 已被他 bot 改动，调用方需要关窗重读）。
   async waitBarrelSlotsFree (chestId, slots = [], timeoutMs = 8000) {
     const start = Date.now()
@@ -1278,8 +1289,8 @@ class Warehouse {
           decision: `定位到木桶 ${this.describeChest(chest)}（账本 ${group.recordedAmount} 个），走去打开`
         })
         // 开桶前等他 bot 的独占租约（存货/合成证据）放租。散装取货不再整桶
-        // 独占：窗口内容确认后只对目标物品所在格子登记格子级租约，多只 bot
-        // 可在同一桶并行取不同物品；异常路径在 finally 放租。
+        // 独占：窗口内容确认后只对目标物品所在格子登记任务占用，多只 bot
+        // 可在同一桶并行取不同物品；任务结束即解除（异常路径在 finally 放租）。
         // requireServerEvidence（合成取料）走全窗对 DB 比对，必须整桶独占，
         // 维持原有 waitBarrelLeaseRelease + leaseBarrel + releaseBarrel 行为。
         await this.waitBarrelLeaseRelease(chestId)
@@ -1348,11 +1359,11 @@ class Warehouse {
             missingBarrelHops++
             continue
           }
-          // 格子级租约：收集窗口里所有装着目标物品的格子，等他 bot 的独占租约
-          // 与这些格子的格子租约都放租后再登记给本 bot。等待期间他 bot 可能已
+          // 任务占用：收集窗口里所有装着目标物品的格子，等他 bot 的独占租约
+          // 与这些格子的任务占用都解除后再登记给本 bot。等待期间他 bot 可能已
           // 搬动窗口内容，观察到过阻塞就关窗重开一次重新收集（复用上面的空窗
           // 重开模式）；重读仍是空桶按服务器卡顿跳过，避免把空窗刷成空账本。
-          // requireServerEvidence 路径整桶独占，不走格子租约。
+          // requireServerEvidence 路径整桶独占，不登记任务占用。
           if (!options.requireServerEvidence) {
             const collectTargetSlots = () => {
               const slots = []
@@ -1387,7 +1398,7 @@ class Warehouse {
                 chest: this.describeChest(chest),
                 slots: slotsToLease,
                 waitMs: Date.now() - slotsLeaseWaitStart,
-                decision: `格子级租约已登记：目标物品槽位 [${slotsToLease.join(', ')}]，等待他 bot 放租耗时 ${Date.now() - slotsLeaseWaitStart}ms`
+                decision: `任务占用已登记：目标物品槽位 [${slotsToLease.join(', ')}]，等待他 bot 解除耗时 ${Date.now() - slotsLeaseWaitStart}ms`
               })
             }
           }
@@ -1411,8 +1422,8 @@ class Warehouse {
           transferAttempted = true
           const withdrawOptions = { ...options, confirmServerClicks: true }
           if (!options.requireServerEvidence) {
-            // 确认点击放行他 bot 租约内的容器格：那些格子的中间态来自并行取货的
-            // 其他 bot，不参与本 bot 的整窗比对；背包区格子永远严格比对。
+            // 确认点击放行他 bot 任务占用内的容器格：那些格子正被登记占用的
+            // 其他 bot 搬运，不参与本 bot 的整窗比对；背包区格子永远严格比对。
             withdrawOptions.foreignSlotCheck = slotIndex =>
               slotIndex < (container.inventoryStart ?? 27) && this.isSlotLeasedByOther(chestId, slotIndex)
           }
@@ -1438,9 +1449,10 @@ class Warehouse {
             })
           }
           // 实物比记录少（含物品被换成别的东西）时，当场把这一个木桶的记录刷新成实际内容。
-          // 格子级并行时他 bot 可能仍在桶内搬运（物品已上他光标，窗口里表现为被取走）：
-          // 先短暂等他 bot 的格子租约放租再刷账本，防止把他 bot 的在途物品记错；超时
-          // 照旧刷新（闯入语义），残余偏差由缺货刷新/多余划 momo/!同步兜底。
+          // 并行取货的他 bot 仍登记着任务占用时，可能仍在桶内搬运（物品已上他光标，
+          // 窗口里表现为被取走）：先短暂等他 bot 的任务占用解除再刷账本，防止把他
+          // bot 的在途物品记错；超时照旧刷新（闯入语义），残余偏差由缺货刷新/多余
+          // 划 momo/!同步兜底。
           await this.waitBarrelSlotsFree(chestId, [], 2000)
           this.refreshChestSnapshot(chest, container)
           if (available < group.recordedAmount) {

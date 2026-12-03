@@ -135,7 +135,7 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
         if (packet.slot !== -1) invalidate('legacy_cursor_slot', { event, windowId: id, slot: packet.slot })
         else compare(packet.item, current => current.rawCarried, { event, windowId: id, slot: -1 })
       } else if (id === window.id) {
-        // 他 bot 格子租约内的增量是他 bot 的并行中间态：直接忽略，不参与本 bot 确认。
+        // 他 bot 任务占用内的增量来自他 bot 正在进行的取货：直接忽略，不参与本 bot 确认。
         if (!ignoredWindowSlots.has(packet.slot) && !(toleratedSlot && toleratedSlot(packet.slot))) {
           compareSlot(packet.item, packet.slot, { event, windowId: id, slot: packet.slot })
         }
@@ -164,8 +164,8 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
   const click = async function (window, slot, mouseButton, mode, check, accept) {
     check()
     const quickSourceSlot = options.quickSourceSlot
-    // 他 bot 格子租约放行：返回 true 的窗口槽位（window.slots 下标）跳过严格比对，
-    // 视为并行取货的他 bot 中间态。光标与副手校验不经过这里，始终严格。
+    // 他 bot 任务占用放行：返回 true 的窗口槽位（window.slots 下标）跳过严格比对，
+    // 视为他 bot 正在搬运的临时变化。光标与副手校验不经过这里，始终严格。
     const toleratedSlot = typeof options.toleratedSlot === 'function' ? options.toleratedSlot : null
     const quickBox = quickSourceSlot !== undefined
     if (quickBox && (!Number.isInteger(quickSourceSlot) || quickSourceSlot < window.inventoryStart ||

@@ -3777,6 +3777,18 @@ class CloudStoreService {
     return [coordinator, ...picked]
   }
 
+  // 管理员同步入口的前置流程：先强停全池的存取/合成/打包业务任务并等它们退出
+  // （格子占用由任务自身 finally 解除），再清掉共享 warehouseState 上的陈旧/漏网
+  // 占用条目。必须在管理员校验通过之后调用；notify=false 供 Web 路径静默执行。
+  async forceStopWarehouseTasksBeforeSync (username, label, { notify = true } = {}) {
+    const drain = await this.taskPool?.cancelAndDrainWarehouseTasks('admin sync')
+    const stopped = (drain?.cancelledQueued || 0) + (drain?.stopRequested || 0)
+    if (notify && stopped > 0) {
+      this.msg(username, `已停止 ${stopped} 个进行中的存取/合成任务（${label}），占用状态已清空，开始同步。`)
+    }
+    this.warehouse.clearAllWarehouseOccupations()
+  }
+
   async syncWarehouseWithTeam (coordinator, radius, trace, options = {}) {
     const blocks = await coordinator.warehouse.prepareSyncBlocks(radius, options)
     // Servux 隔空模式只派一只 bot：扫描不跑路不开箱，借别的 bot 并行没有意义，
@@ -4086,6 +4098,8 @@ class CloudStoreService {
       return
     }
 
+    // 同步前置：强停在跑/排队的存取与合成任务并清任务占用，保证对账读到稳定状态。
+    await this.forceStopWarehouseTasksBeforeSync(username, '全仓同步')
     await this.enqueueTask(username, 'sync', async worker => {
       const parts = text.split(/\s+/).filter(Boolean)
       // "强制" 用于确属拆除木桶后的缩量重扫，跳过缩量守卫（守卫默认开启，
@@ -4176,6 +4190,8 @@ class CloudStoreService {
       return
     }
 
+    // 同步前置：同全仓同步，先强停业务任务并清任务占用再排 sync。
+    await this.forceStopWarehouseTasksBeforeSync(username, '同步木桶')
     await this.enqueueTask(username, 'sync', async worker => {
       const chestLabel = `${coords.x},${coords.y},${coords.z}`
       const trace = startTrace({
@@ -4211,7 +4227,9 @@ class CloudStoreService {
   // 但不向游戏内发消息，结果直接回给面板。专用排他任务，避免与存取/全仓同步并发。
   resyncBarrelForAdmin (coords, admin) {
     const actor = String(admin?.username || 'web-admin')
-    return this.enqueueTask(actor, 'sync', async worker => {
+    // 同步前置：强停业务任务并清任务占用；不发游戏内消息，结果走 Web 回传。
+    return this.forceStopWarehouseTasksBeforeSync(actor, '网页单桶重读', { notify: false })
+      .then(() => this.enqueueTask(actor, 'sync', async worker => {
       const chestLabel = `${coords.x},${coords.y},${coords.z}`
       const trace = startTrace({
         bot: this.botId,
@@ -4232,7 +4250,7 @@ class CloudStoreService {
       } finally {
         this.detachWarehouseTrace()
       }
-    }, { exclusive: true })
+    }, { exclusive: true }))
   }
 
   formatBarrelDetailLines (detail) {
