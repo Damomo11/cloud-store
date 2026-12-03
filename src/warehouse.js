@@ -1257,14 +1257,10 @@ class Warehouse {
       const sourceCount = Math.max(0, Number(sourceWindowItem.count || 0))
       if (!sourceCount) continue
       const stackSize = stackSizeOf(item)
-      const keyFree = [...slotFree.values()]
-        .filter(info => info.key === key)
-        .reduce((sum, info) => sum + info.free, 0)
-      if (sourceCount > keyFree + empties.length * stackSize) {
-        this.debug(`deposit planned skip ${item.name} x${sourceCount}: merge=${keyFree} empty=${empties.length}`)
-        continue
-      }
-      // 规划落点序列：先并自己同 key 的部分堆（free 大的先），余下开自己的空格
+      // 规划落点序列：先并自己同 key 的部分堆（free 大的先），余下开自己的空格。
+      // 装不满整叠也照规划部分落账（这桶能吃多少吃多少，剩余光标放回源格
+      // 留给下一桶——桶 A 只有 34 可叠+0 空格时，64 沙子也该落 34 而不是
+      // 整叠跳过白跑一趟）。
       const dests = []
       let left = sourceCount
       for (const [slot, info] of [...slotFree.entries()]
@@ -1283,7 +1279,11 @@ class Warehouse {
         left -= take
         if (stackSize - take > 0) slotFree.set(slot, { key, free: stackSize - take })
       }
-      entries.push({ item, windowSlot, sourceCount, key, dests })
+      if (!dests.length) {
+        this.debug(`deposit planned skip ${item.name} x${sourceCount}: no own-slot capacity`)
+        continue
+      }
+      entries.push({ item, windowSlot, sourceCount, key, dests, leftover: left })
     }
     if (!entries.length) return { moved: 0, attempted: 0, deposited: [] }
 
@@ -1294,14 +1294,6 @@ class Warehouse {
         await sleep(25)
       }
       return !container.selectedItem
-    }
-    const sourceCleared = async windowSlot => {
-      const deadline = Date.now() + 800
-      while (Date.now() < deadline) {
-        if (!container.slots?.[windowSlot]) return true
-        await sleep(25)
-      }
-      return !container.slots?.[windowSlot]
     }
 
     let moved = 0
@@ -1320,23 +1312,31 @@ class Warehouse {
           if (!picked) await sleep(25)
         }
         if (!picked) continue
-        let placedAll = true
+        // 串行放完全部规划落点（mode 0 点击由服务器按自身状态按包序结算，
+        // 客户端预测滞后不影响正确性）。装满整叠时最后一下光标清空；部分
+        // 落账的剩余（规划时的 leftover）预期也停在光标上。
         for (const dest of entry.dests) {
           await this.bot.clickWindow(dest.slot, 0, 0)
-          if (!(await cursorEmpty(800))) { placedAll = false; break }
         }
-        if (!placedAll) {
-          // 规划外失败（被拒/吞包）：把光标剩余放回源格，物品留给下一桶
+        if (container.selectedItem) {
+          // 部分落账的剩余或规划外失败：放回源格，物品留给下一桶
           await this.bot.clickWindow(entry.windowSlot, 0, 0)
           await cursorEmpty(800)
-          this.debug(`deposit planned rollback ${entry.item.name} x${entry.sourceCount} back to source`)
+        }
+        if (container.selectedItem) {
+          this.debug(`deposit planned cursor stuck for ${entry.item.name}: no credit`)
           continue
         }
-        if (await sourceCleared(entry.windowSlot)) {
-          moved += entry.sourceCount
-          deposited.push({ ...this.catalog.fromPrismarineItem(entry.item), amount: entry.sourceCount })
+        // 记账：按源格实际剩余算落账量（部分落账记差额；整叠时源格清空、
+        // sourceCount 全落）。光标已清空，不存在在途歧义。
+        const remaining = Number(container.slots?.[entry.windowSlot]?.count || 0)
+        const movedCount = entry.sourceCount - remaining
+        if (movedCount > 0) {
+          moved += movedCount
+          deposited.push({ ...this.catalog.fromPrismarineItem(entry.item), amount: movedCount })
+          if (remaining > 0) this.debug(`deposit planned partial ${entry.item.name}: placed ${movedCount}, back ${remaining}`)
         } else {
-          this.debug(`deposit planned source not cleared ${entry.item.name}@${entry.windowSlot}`)
+          this.debug(`deposit planned zero for ${entry.item.name}@${entry.windowSlot}`)
         }
       } catch (error) {
         this.debug(`deposit planned ${entry.item.name} failed: ${error?.message || error}`)
