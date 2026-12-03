@@ -97,6 +97,32 @@ test('tryWithdrawExactFrom takes an exact partial amount and leaves the rest', a
   assert.equal(container.selectedItem, null)
 })
 
+test('quick-box raw clicks retain pacing through a 106-item split withdrawal', async () => {
+  const warehouse = createWarehouse({ clickWindow: async () => {} })
+  warehouse.config.timing.containerClickIntervalMs = 12
+  warehouse.config.timing.withdrawConfirmPasses = 1
+  warehouse.config.timing.withdrawUncertainRetries = 0
+  const container = createContainer([
+    { name: 'stone', count: 64, slot: 0, itemKey: 'k' },
+    { name: 'stone', count: 64, slot: 1, itemKey: 'k' }
+  ])
+  const apply = createContainerClicker(container)
+  let nextAccepted = 0
+  warehouse.bot.clickWindow = async (...args) => {
+    // A server that has not processed its previous cursor update rejects the
+    // next click; a resolved client prediction alone is not an acknowledgement.
+    const now = performance.now()
+    if (now < nextAccepted) throw new Error('server has not processed previous cursor update')
+    nextAccepted = now + 5
+    return apply(...args)
+  }
+  const moved = await warehouse.tryWithdrawExactFrom(container, 'k', 106, [], { confirmServerClicks: false })
+  assert.equal(moved, 106)
+  assert.equal(warehouse.countContainerItem(container, 'k'), 22)
+  assert.equal(warehouse.windowInventoryCountByItemKey(container, 'k'), 106)
+  assert.equal(container.selectedItem, null)
+})
+
 test('tryWithdrawExactFrom re-takes a shortfall in the next pass', async () => {
   const warehouse = createWarehouse({ clickWindow: async () => {} })
   const container = createContainer([

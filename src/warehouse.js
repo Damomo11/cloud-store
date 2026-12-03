@@ -3055,7 +3055,13 @@ class Warehouse {
       ? (slot, mouseButton, mode) => confirmedClick(container, slot, mouseButton, mode,
         () => this.assertConnectionHealthy())
       : null
-    const rawClickWindow = (slot, mouseButton, mode) => this.bot.clickWindow(slot, mouseButton, mode)
+    const rawClickWindow = async (slot, mouseButton, mode) => {
+      // The helpers skip their own delays when given a click function. Only
+      // confirmed clicks can safely do that; quick-box predictions still need
+      // the configured interval, including between adjacent source stacks.
+      await sleep(Math.max(0, Number(this.config.timing?.containerClickIntervalMs ?? 50)))
+      return this.bot.clickWindow(slot, mouseButton, mode)
+    }
     const preferredOrder = new Map(preferredSlots.map((slot, index) => [slot, index]))
     const maxPasses = Math.max(1, Number(this.config.timing?.withdrawConfirmPasses ?? 2))
     const maxUncertainRetries = Math.max(0, Number(this.config.timing?.withdrawUncertainRetries ?? 2))
