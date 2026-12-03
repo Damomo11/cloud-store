@@ -1059,7 +1059,10 @@ class Warehouse {
     const unlocated = []
     let searchedUnlocatedBarrels = 0
 
-    for (const allocation of allocations) {
+    // 路线排序：多个分配按"当前位置 → 最近源桶"做最近邻链，避免按规划顺序
+    // 满场折返跑（2026-12-03 黏液块 3862 单：同一木桶折返三趟、全场 zigzag）。
+    const orderedAllocations = this.orderAllocationsByRoute(allocations)
+    for (const allocation of orderedAllocations) {
       if (allocation.withdrawMode === 'shulker_extract') {
         if (options.requireServerEvidence) throw new Error('合成取料只支持已登记的散装库存。')
         const result = await this.withdrawFromShulkerBoxes(allocation)
@@ -2869,6 +2872,67 @@ class Warehouse {
   // 1) 有“整桶记录量 ≥ 剩余需求”的桶时，其中最近的排最前（一趟拿够，少开桶）；
   // 2) 其余桶按 记录量 ÷ (1 + 距离) 择优：近且货多的先去，远而货少的垫后；
   // 3) 拿不到位置或只有一个桶时维持原序。
+  // 取货分配的最近邻路线排序：从机器人当前位置出发，每步挑"源桶最近"的分配。
+  // 没有槽位记录的分配（搜货模式）排到最后，保持原相对顺序。
+  orderAllocationsByRoute (allocations) {
+    if (!Array.isArray(allocations) || allocations.length < 2) return allocations
+    const pos = this.bot?.entity?.position
+    if (!pos) return allocations
+    const chests = this.db.listChests()
+    const cache = new Map()
+    const keyOf = allocation => (allocation.withdrawMode === 'shulker_extract'
+      ? allocation.sourceShulkerItemKey
+      : allocation.itemKey)
+    const chestPositionFor = allocation => {
+      const key = keyOf(allocation)
+      if (!key) return null
+      if (cache.has(key)) return cache.get(key)
+      let result = null
+      try {
+        const groups = this.groupSlotsForWithdrawal(this.db.listSlotsForItemKey(key))
+        let best = null
+        for (const group of groups) {
+          const chest = chests.find(c => c.chestId === group.chestId)
+          if (!chest || typeof chest.x !== 'number') continue
+          const d = Math.abs(chest.x - pos.x) + Math.abs(chest.y - pos.y) + Math.abs(chest.z - pos.z)
+          if (!best || d < best.d) best = { d, chest }
+        }
+        result = best ? best.chest : null
+      } catch {
+        result = null
+      }
+      cache.set(key, result)
+      return result
+    }
+    const remaining = [...allocations]
+    const ordered = []
+    let current = pos
+    while (remaining.length) {
+      let bestIndex = -1
+      let bestDist = Infinity
+      for (let i = 0; i < remaining.length; i++) {
+        const chest = chestPositionFor(remaining[i])
+        if (!chest) continue
+        const d = Math.abs(chest.x - current.x) + Math.abs(chest.y - current.y) + Math.abs(chest.z - current.z)
+        if (d < bestDist) {
+          bestDist = d
+          bestIndex = i
+        }
+      }
+      if (bestIndex < 0) {
+        // 剩下的都没有位置记录：保持原顺序垫后
+        ordered.push(...remaining)
+        break
+      }
+      const [next] = remaining.splice(bestIndex, 1)
+      ordered.push(next)
+      const chest = chestPositionFor(next)
+      if (chest) current = { x: chest.x, y: chest.y, z: chest.z }
+    }
+    this.debug(`withdraw route order: ${ordered.map(a => shortKey(keyOf(a))).join(' → ')}`)
+    return ordered
+  }
+
   orderChestGroupsForWithdrawal (groups, remainingNeed) {
     if (!Array.isArray(groups) || groups.length <= 1) return groups
     const pos = this.bot?.entity?.position || this.homePosition
