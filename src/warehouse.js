@@ -288,6 +288,17 @@ class Warehouse {
     let fullAttempts = 0
     let stopReason = ''
     const deposited = []
+    // Each transfer is already click-confirmed. A filled barrel is a normal
+    // checkpoint, not a terminal error: finish the remaining registered route
+    // first, then independently verify every barrel that was actually touched.
+    const craftVerificationQueue = new Map()
+    const verifyQueuedCraftContainers = async () => {
+      while (craftVerificationQueue.size) {
+        const chest = craftVerificationQueue.values().next().value
+        craftVerificationQueue.delete(chest.chestId)
+        await this.verifyCraftContainer(chest)
+      }
+    }
     const craftVisited = options.craftBatch ? new Set() : null
     let craftRoutePosition = options.craftBatch
       ? (this.bot.entity?.position || this.homePosition || null)
@@ -313,6 +324,7 @@ class Warehouse {
           })
         : this.nextDepositChest(skipped, nextChestArgs)
       if (!chest) {
+        await verifyQueuedCraftContainers()
         stopReason = `没有本地记录可用的入库木桶；已尝试空槽木桶 ${emptyAttempts} 个、满记录木桶 ${fullAttempts} 个。请管理员执行 !同步 后再试。`
         this.debug('deposit no local candidate chest left')
         this.trace('decision', 'deposit_stop', {
@@ -434,7 +446,18 @@ class Warehouse {
         craftRoutePosition = { x: chest.x, y: chest.y, z: chest.z }
       }
 
-      if (options.requireServerEvidence) await this.verifyCraftContainer(chest)
+      if (options.requireServerEvidence) {
+        craftVerificationQueue.set(chest.chestId, chest)
+        if (this.bot.inventory.items().length) {
+          this.trace('deposit', 'deposit_verification_deferred', {
+            chest: this.describeChest(chest),
+            remainingChests: craftVerificationQueue.size,
+            decision: '该木桶已处理完毕但背包仍有物品，先使用下一个已登记木桶，整批存入结束后再逐桶复核'
+          })
+        } else {
+          await verifyQueuedCraftContainers()
+        }
+      }
       if (returnEvidencePending) options.onPendingReturnChest(null)
       options.check?.()
 
@@ -458,6 +481,7 @@ class Warehouse {
       }
     }
 
+    await verifyQueuedCraftContainers()
     return { stopReason, deposited: this.mergeItems(deposited) }
   }
 
