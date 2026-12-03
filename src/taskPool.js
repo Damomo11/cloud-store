@@ -46,7 +46,8 @@ class BotTaskPool {
       ttlMs: config.travel?.cushion?.leaseTtlMs
     })
     this.warehouseMutex = new AsyncMutex()
-    this.warehouseState = { revision: 0, chestRevisions: new Map() }
+    // barrelSlotLeases：chestId -> Map<botId, Set<槽位号>>，散装取货的格子级租约。
+    this.warehouseState = { revision: 0, chestRevisions: new Map(), barrelSlotLeases: new Map() }
   }
 
   register (service) {

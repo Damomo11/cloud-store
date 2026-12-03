@@ -36,6 +36,8 @@ class Warehouse {
     // 桶级租约：存桶段允许多只 bot 并行（各存各的桶）。租约登记在共享
     // warehouseState 上，选桶（锁内）时跳过他 bot 正在存的桶，杜绝撞桶。
     if (!this.warehouseState.barrelLeases) this.warehouseState.barrelLeases = new Map()
+    // 格子级租约（chestId -> Map<botId, Set<槽位号>>），与桶级租约并存兜底初始化。
+    if (!this.warehouseState.barrelSlotLeases) this.warehouseState.barrelSlotLeases = new Map()
     this.botId = String(config.server?.botName || config.server?.username || bot.username || 'bot').toLowerCase()
     this.chestNames = new Set(config.warehouse.chestBlockNames || ['barrel'])
     this.homePosition = null
@@ -704,6 +706,67 @@ class Warehouse {
     }
   }
 
+  // ---- 格子级租约（散装取货并行，与桶级租约并存） ----
+  leaseBarrelSlots (chestId, slots = []) {
+    if (!chestId) return
+    const perBot = this.warehouseState.barrelSlotLeases.get(chestId) || new Map()
+    const own = perBot.get(this.botId) || new Set()
+    for (const slot of slots) {
+      if (Number.isInteger(slot) && slot >= 0) own.add(slot)
+    }
+    perBot.set(this.botId, own)
+    this.warehouseState.barrelSlotLeases.set(chestId, perBot)
+  }
+
+  releaseBarrelSlots (chestId) {
+    if (!chestId) return
+    const perBot = this.warehouseState.barrelSlotLeases.get(chestId)
+    if (!perBot) return
+    perBot.delete(this.botId)
+    if (!perBot.size) this.warehouseState.barrelSlotLeases.delete(chestId)
+  }
+
+  isSlotLeasedByOther (chestId, slot) {
+    const perBot = this.warehouseState.barrelSlotLeases?.get(chestId)
+    if (!perBot) return false
+    for (const [botId, leased] of perBot) {
+      if (botId === this.botId) continue
+      if (leased?.has(slot)) return true
+    }
+    return false
+  }
+
+  // slots 为空时表示"存在他 bot 的任何格子租约"。
+  hasForeignSlotLeases (chestId, slots = []) {
+    const perBot = this.warehouseState.barrelSlotLeases?.get(chestId)
+    if (!perBot) return false
+    for (const [botId, leased] of perBot) {
+      if (botId === this.botId || !leased?.size) continue
+      if (!slots.length) return true
+      for (const slot of slots) {
+        if (leased.has(slot)) return true
+      }
+    }
+    return false
+  }
+
+  // 等待条件 = 无他 bot 独占租约（barrelLeases）且目标格子无他 bot 格子租约；
+  // 超时后照旧往下走（与 waitBarrelLeaseRelease 的闯入语义一致），连接断开尽快返回。
+  // 返回 true = 等待期间观察到过他 bot 的独占租约或目标格子租约（窗口内容可能
+  // 已被他 bot 改动，调用方需要关窗重读）。
+  async waitBarrelSlotsFree (chestId, slots = [], timeoutMs = 8000) {
+    const start = Date.now()
+    let sawForeignBlock = false
+    while (Date.now() - start < timeoutMs && !this.isClientClosed()) {
+      const lease = this.warehouseState.barrelLeases.get(chestId)
+      const foreignExclusive = Boolean(lease && lease.bot !== this.botId)
+      if (!foreignExclusive && !this.hasForeignSlotLeases(chestId, slots)) return sawForeignBlock
+      sawForeignBlock = true
+      await sleep(200)
+    }
+    return sawForeignBlock
+  }
+
   nextDepositChest (skipped = new Set(), options = {}) {
     const containerSlots = this.config.warehouse?.containerSlots || 27
     const inventorySpace = this.currentDepositSpaceByItemKey()
@@ -734,7 +797,8 @@ class Warehouse {
     }
 
     const candidates = [...chests.values()]
-      .filter(chest => !skipped.has(chest.chestId) && !this.warehouseState.barrelLeases.has(chest.chestId))
+      .filter(chest => !skipped.has(chest.chestId) && !this.warehouseState.barrelLeases.has(chest.chestId) &&
+        !this.hasForeignSlotLeases(chest.chestId))
       .map(chest => {
         const emptySlots = Math.max(0, containerSlots - chest.usedSlots.size)
         return {
@@ -745,7 +809,8 @@ class Warehouse {
       })
       .filter(chest => chest.sameItemFree > 0 || chest.emptySlots > 0)
     const fullRecordCandidates = [...chests.values()]
-      .filter(chest => !skipped.has(chest.chestId) && !this.warehouseState.barrelLeases.has(chest.chestId))
+      .filter(chest => !skipped.has(chest.chestId) && !this.warehouseState.barrelLeases.has(chest.chestId) &&
+        !this.hasForeignSlotLeases(chest.chestId))
       .map(chest => {
         const emptySlots = Math.max(0, containerSlots - chest.usedSlots.size)
         return { ...chest, emptySlots, score: 0 }
@@ -1212,11 +1277,13 @@ class Warehouse {
           hop: missingBarrelHops,
           decision: `定位到木桶 ${this.describeChest(chest)}（账本 ${group.recordedAmount} 个），走去打开`
         })
-        // 桶级租约：开桶前等他 bot 放租再登记本 bot 的租约，从开桶到关窗的
-        // 整段处理（含异常路径）都在租约保护下进行，finally 放租；与存货的
-        // 桶级并行模式一致，多只 bot 的取货/合成取料 sweep 互不阻塞。
+        // 开桶前等他 bot 的独占租约（存货/合成证据）放租。散装取货不再整桶
+        // 独占：窗口内容确认后只对目标物品所在格子登记格子级租约，多只 bot
+        // 可在同一桶并行取不同物品；异常路径在 finally 放租。
+        // requireServerEvidence（合成取料）走全窗对 DB 比对，必须整桶独占，
+        // 维持原有 waitBarrelLeaseRelease + leaseBarrel + releaseBarrel 行为。
         await this.waitBarrelLeaseRelease(chestId)
-        this.leaseBarrel(chestId)
+        if (options.requireServerEvidence) this.leaseBarrel(chestId)
         let container
         let transferAttempted = false
         try {
@@ -1281,6 +1348,49 @@ class Warehouse {
             missingBarrelHops++
             continue
           }
+          // 格子级租约：收集窗口里所有装着目标物品的格子，等他 bot 的独占租约
+          // 与这些格子的格子租约都放租后再登记给本 bot。等待期间他 bot 可能已
+          // 搬动窗口内容，观察到过阻塞就关窗重开一次重新收集（复用上面的空窗
+          // 重开模式）；重读仍是空桶按服务器卡顿跳过，避免把空窗刷成空账本。
+          // requireServerEvidence 路径整桶独占，不走格子租约。
+          if (!options.requireServerEvidence) {
+            const collectTargetSlots = () => {
+              const slots = []
+              for (let slot = 0; slot < container.inventoryStart; slot++) {
+                const item = container.slots[slot]
+                if (item && this.catalog.fromPrismarineItem(item).itemKey === allocation.itemKey) slots.push(slot)
+              }
+              return slots
+            }
+            const slotsLeaseWaitStart = Date.now()
+            let slotsToLease = collectTargetSlots()
+            if (await this.waitBarrelSlotsFree(chestId, slotsToLease)) {
+              this.closeContainerQuietly(container)
+              await sleep(Math.max(0, Number(this.config.timing.containerSettleMs ?? 250)))
+              container = await this.openContainerAt(chest)
+              if (this.containerContentItems(container).reduce((sum, item) => sum + Number(item.count || 0), 0) === 0) {
+                missingBarrelHops++
+                this.trace('decision', 'barrel_slots_lease_reread_empty', {
+                  chest: this.describeChest(chest),
+                  waitMs: Date.now() - slotsLeaseWaitStart,
+                  decision: '等租重开后仍读到空桶，按服务器卡顿处理：保留原记录，跳过该木桶'
+                })
+                continue
+              }
+              slotsToLease = collectTargetSlots()
+              await this.waitBarrelSlotsFree(chestId, slotsToLease)
+              available = this.countContainerItem(container, allocation.itemKey)
+            }
+            if (slotsToLease.length) {
+              this.leaseBarrelSlots(chestId, slotsToLease)
+              this.trace('take', 'barrel_slots_leased', {
+                chest: this.describeChest(chest),
+                slots: slotsToLease,
+                waitMs: Date.now() - slotsLeaseWaitStart,
+                decision: `格子级租约已登记：目标物品槽位 [${slotsToLease.join(', ')}]，等待他 bot 放租耗时 ${Date.now() - slotsLeaseWaitStart}ms`
+              })
+            }
+          }
           this.debug(`window slots container=0..${container.inventoryStart - 1} inventory=${container.inventoryStart}..${container.inventoryEnd - 1}`)
           const toTake = Math.min(remaining, available)
           if (options.requireServerEvidence && available !== group.recordedAmount) {
@@ -1299,7 +1409,14 @@ class Warehouse {
             decision: `打开木桶：目标物品实际 ${available} 个（账本 ${group.recordedAmount}），本次计划取 ${toTake}`
           })
           transferAttempted = true
-          const moved = await this.tryWithdrawExactFrom(container, allocation.itemKey, toTake, group.slots.map(row => row.slot), { ...options, confirmServerClicks: true })
+          const withdrawOptions = { ...options, confirmServerClicks: true }
+          if (!options.requireServerEvidence) {
+            // 确认点击放行他 bot 租约内的容器格：那些格子的中间态来自并行取货的
+            // 其他 bot，不参与本 bot 的整窗比对；背包区格子永远严格比对。
+            withdrawOptions.foreignSlotCheck = slotIndex =>
+              slotIndex < (container.inventoryStart ?? 27) && this.isSlotLeasedByOther(chestId, slotIndex)
+          }
+          const moved = await this.tryWithdrawExactFrom(container, allocation.itemKey, toTake, group.slots.map(row => row.slot), withdrawOptions)
           if (moved > 0) {
             withdrawn.push({ ...itemInfo, amount: moved })
             remaining -= moved
@@ -1320,7 +1437,11 @@ class Warehouse {
               decision: '点击后没有确认到任何物品进入背包'
             })
           }
-          // 实物比记录少（含物品被换成别的东西）时，当场把这一个木桶的记录刷新成实际内容
+          // 实物比记录少（含物品被换成别的东西）时，当场把这一个木桶的记录刷新成实际内容。
+          // 格子级并行时他 bot 可能仍在桶内搬运（物品已上他光标，窗口里表现为被取走）：
+          // 先短暂等他 bot 的格子租约放租再刷账本，防止把他 bot 的在途物品记错；超时
+          // 照旧刷新（闯入语义），残余偏差由缺货刷新/多余划 momo/!同步兜底。
+          await this.waitBarrelSlotsFree(chestId, [], 2000)
           this.refreshChestSnapshot(chest, container)
           if (available < group.recordedAmount) {
             missingBarrelHops++
@@ -1381,7 +1502,8 @@ class Warehouse {
           throw error
         } finally {
           this.closeContainerQuietly(container)
-          this.releaseBarrel(chestId)
+          if (options.requireServerEvidence) this.releaseBarrel(chestId)
+          else this.releaseBarrelSlots(chestId)
         }
         if (options.requireServerEvidence && transferAttempted) await this.verifyCraftContainer(chest)
       }
@@ -3054,7 +3176,8 @@ class Warehouse {
         (event, details) => this.trace('take', event, details), {
           allowContainer: true,
           resyncInvalidatedConfirmation: true,
-          ...(options.quickSourceSlot === undefined ? {} : { quickSourceSlot: options.quickSourceSlot })
+          ...(options.quickSourceSlot === undefined ? {} : { quickSourceSlot: options.quickSourceSlot }),
+          ...(typeof options.foreignSlotCheck === 'function' ? { toleratedSlot: options.foreignSlotCheck } : {})
         })
       : null
     if (options.requireServerEvidence && !confirmedClick) {

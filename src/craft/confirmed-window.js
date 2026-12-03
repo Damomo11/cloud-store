@@ -83,7 +83,7 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
   const matchesOffhand = (offhand, raw) => offhand.known &&
     (emptyOffhandSlot(raw) ? emptyOffhandSlot(offhand.raw) :
       validRawSlot(raw) && isDeepStrictEqual(raw, offhand.raw))
-  const incrementalListeners = (window, snapshot, invalidate, ignoredWindowSlots = new Set(), offhand = null) => {
+  const incrementalListeners = (window, snapshot, invalidate, ignoredWindowSlots = new Set(), offhand = null, toleratedSlot = null) => {
     // A repeated value does not supersede a complete server snapshot. Changed,
     // malformed or unrepresented values still require a fresh full response.
     const compare = (raw, select, context) => {
@@ -135,7 +135,8 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
         if (packet.slot !== -1) invalidate('legacy_cursor_slot', { event, windowId: id, slot: packet.slot })
         else compare(packet.item, current => current.rawCarried, { event, windowId: id, slot: -1 })
       } else if (id === window.id) {
-        if (!ignoredWindowSlots.has(packet.slot)) {
+        // 他 bot 格子租约内的增量是他 bot 的并行中间态：直接忽略，不参与本 bot 确认。
+        if (!ignoredWindowSlots.has(packet.slot) && !(toleratedSlot && toleratedSlot(packet.slot))) {
           compareSlot(packet.item, packet.slot, { event, windowId: id, slot: packet.slot })
         }
       } else if (id === 0) {
@@ -163,6 +164,9 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
   const click = async function (window, slot, mouseButton, mode, check, accept) {
     check()
     const quickSourceSlot = options.quickSourceSlot
+    // 他 bot 格子租约放行：返回 true 的窗口槽位（window.slots 下标）跳过严格比对，
+    // 视为并行取货的他 bot 中间态。光标与副手校验不经过这里，始终严格。
+    const toleratedSlot = typeof options.toleratedSlot === 'function' ? options.toleratedSlot : null
     const quickBox = quickSourceSlot !== undefined
     if (quickBox && (!Number.isInteger(quickSourceSlot) || quickSourceSlot < window.inventoryStart ||
       quickSourceSlot >= window.inventoryEnd || !boxShell(window.slots[quickSourceSlot]) || slot === quickSourceSlot)) {
@@ -240,7 +244,8 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
         else if (!equal(cursor, lastRejected.carried)) {
           lastMismatch = { reason: 'cursor', expected: summarize(cursor), observed: summarize(lastRejected.carried) }
         } else {
-          const index = expected.findIndex((value, index) => index !== 0 && !slotEqual(value, lastRejected.slots[index], index))
+          const index = expected.findIndex((value, index) => index !== 0 &&
+            !(toleratedSlot && toleratedSlot(index)) && !slotEqual(value, lastRejected.slots[index], index))
           if (index >= 0) lastMismatch = { reason: 'slot', slot: index, expected: summarize(expected[index]), observed: summarize(lastRejected.slots[index]) }
         }
       }
@@ -307,7 +312,8 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
         const matches = mode === 1
           ? accept(slots, carried)
           : equal(cursor, carried) && expected.every((value, index) =>
-            (ignoredRecipePreview && index === 0) || slotEqual(value, slots[index], index))
+            (ignoredRecipePreview && index === 0) || (toleratedSlot && toleratedSlot(index)) ||
+            slotEqual(value, slots[index], index))
         if (matches && (!offhand || !offhand.mismatch)) {
           confirmed = { slots, carried, stateId: packet.stateId,
             rawSlots: deserialize(serialize(raw)), rawCarried: deserialize(serialize(packet.carriedItem)) }
@@ -327,7 +333,7 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
       // slot 0. The result slot remains strict for every other click and is
       // validated separately after the whole wave is staged.
       ...incrementalListeners(window, () => confirmed, invalidate,
-        ignoredRecipePreview ? new Set([0]) : new Set(), offhand)
+        ignoredRecipePreview ? new Set([0]) : new Set(), offhand, toleratedSlot)
     ]
     for (const [name, listener] of listeners) bot._client.on(name, listener)
     const expires = Date.now() + timeoutMs
