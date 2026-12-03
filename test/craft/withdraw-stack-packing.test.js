@@ -92,6 +92,23 @@ test('craft withdrawal packs fragmented inputs for 240 pistons into the budgeted
   assert.equal(f.warehouse.emptyInventorySlotCount(), 1)
 })
 
+test('quick-box craft inputs pack fragmented stacks without the ordinary snapshot contract', async () => {
+  const f = fixture()
+  f.warehouse.config.timing.inventoryUpdateTimeoutMs = 1
+  f.warehouse.config.timing.withdrawConfirmPasses = 1
+  f.warehouse.config.timing.withdrawUncertainRetries = 0
+  for (const [name, counts] of pistonInputs) {
+    f.load(name, counts)
+    const amount = counts.reduce((sum, count) => sum + count, 0)
+    assert.equal(await f.warehouse.tryWithdrawExactFrom(f.window, f.key(name), amount, [], {
+      confirmServerClicks: false, packStacks: true
+    }), amount, name)
+    assert.equal(f.window.selectedItem, null)
+  }
+  assert.equal(f.inventory.items().length, 35)
+  assert.equal(f.warehouse.emptyInventorySlotCount(), 1)
+})
+
 test('ordinary withdrawal retains its existing transfer path for fragmented stacks', async () => {
   const f = fixture()
   for (const [name, counts] of pistonInputs) {

@@ -2043,7 +2043,9 @@ class Warehouse {
             // The quick-open plugin also changes the source box fingerprint in
             // the player inventory. Its repack/NBT reconciliation below verifies
             // that extra change, outside the ordinary click snapshot contract.
-            let moved = await this.tryWithdrawExactFrom(quickWindow, allocation.itemKey, toTake, [], { confirmServerClicks: false })
+            let moved = await this.tryWithdrawExactFrom(quickWindow, allocation.itemKey, toTake, [], {
+              confirmServerClicks: false, packStacks: Boolean(allocation.reservationContext?.sourceBox)
+            })
             this.debug(`shulker extract open source=${sourceKey} available=${available} moved=${moved} remaining=${remaining}`)
             this.trace('take', 'shulker_take_result', {
               sourceBox: { key: sourceKey, keyTail: shortKey(sourceKey) },
@@ -2616,7 +2618,9 @@ class Warehouse {
           const windowLeft = this.countContainerItem(window, allocation.itemKey)
           const topUp = Math.min(shortfall, windowLeft)
           if (topUp > 0) {
-            const topped = await this.tryWithdrawExactFrom(window, allocation.itemKey, topUp, [], { confirmServerClicks: false })
+            const topped = await this.tryWithdrawExactFrom(window, allocation.itemKey, topUp, [], {
+              confirmServerClicks: false, packStacks: Boolean(allocation.reservationContext?.sourceBox)
+            })
             this.trace('take', 'shulker_recheck_topup', {
               shortfall,
               topUp,
@@ -3012,7 +3016,7 @@ class Warehouse {
       // 能多领；被拒/吞包的组留在桶里，差额由下方逐槽循环补取（少取无
       // 损失）。shift-click 不碰光标可安全并发；craft 证据路径保持逐次
       // 确认不走并发。权威计数仍以 pass 末容器净减量为准（不双计）。
-      if (!options.requireServerEvidence && !confirmedClick) {
+      if (!options.requireServerEvidence && !options.packStacks && !confirmedClick) {
         const sortedSlots = this.containerContentItems(container)
           .filter(entry => this.catalog.fromPrismarineItem(entry).itemKey === itemKey)
           .sort((a, b) => {
@@ -3082,7 +3086,7 @@ class Warehouse {
         let take = Math.min(item.count, expectedTake - planned)
         // Craft batches budget fully packed inputs. Fill existing headroom
         // before opening another slot, even when the source does not fit whole.
-        if (options.requireServerEvidence) {
+        if (options.requireServerEvidence || options.packStacks) {
           const mergeSlot = this.windowMergeSlotForItem(container, itemKey, 1)
           if (mergeSlot !== null) {
             const target = container.slots[mergeSlot]
