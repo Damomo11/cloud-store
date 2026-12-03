@@ -442,7 +442,8 @@ class CraftController {
       const result = await this.warehouse.withdrawAllocationsLocked(allocations, {
         requireServerEvidence: true,
         craftBatch: true,
-        operationId: current.id
+        operationId: current.id,
+        prepareInputs: () => this.executor.prepareInputs?.(check)
       })
       inputs.push(...allocations)
       withdrawn.push(...(result.withdrawn || []))

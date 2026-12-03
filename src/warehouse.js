@@ -1441,6 +1441,7 @@ class Warehouse {
         const result = contextStore?.run
           ? await contextStore.run({ ...currentContext, craftOperationId: operationId, botId: this.botId }, extract)
           : await extract()
+        await options.prepareInputs?.()
         withdrawn.push(...(result.withdrawn || []))
         missing.push(...(result.missing || []))
         continue

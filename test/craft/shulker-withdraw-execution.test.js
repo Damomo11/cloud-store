@@ -56,7 +56,8 @@ test('craft batch delegates reserved shulker allocations to the confirmed extrac
   }], {
     requireServerEvidence: true,
     craftBatch: true,
-    operationId: 'craft:test'
+    operationId: 'craft:test',
+    prepareInputs: async () => { calls.push({ type: 'prepare' }) }
   })
 
   assert.deepEqual(result, {
@@ -65,7 +66,7 @@ test('craft batch delegates reserved shulker allocations to the confirmed extrac
     unlocated: [],
     searchedUnlocatedBarrels: 0
   })
-  assert.deepEqual(calls.map(call => call.type), ['reservation', 'extract'])
+  assert.deepEqual(calls.map(call => call.type), ['reservation', 'extract', 'prepare'])
   assert.deepEqual(calls[0].args, ['craft:test', 'alice', box.itemKey, 1])
   assert.equal(calls[1].allocation.allowSourceFallback, false)
   assert.deepEqual(calls[1].allocation.reservationContext, { reservationId: 'craft:test', sourceBox: true })
@@ -225,4 +226,27 @@ test('craft extraction stops before touching a reserved box when the owner disab
     sourceShulkerItemKey: box.itemKey, sourceBoxCount: 1,
     reservationItemKey: box.itemKey, reservationAmount: 1
   }], { requireServerEvidence: true, operationId: 'craft:disabled' }), /关闭快捷潜影盒取料/)
+})
+
+test('an unconfirmed player-menu handoff stops before the next loose withdrawal', async () => {
+  let extracted = false
+  const warehouse = {
+    db: {
+      assertInventoryReservation: () => {},
+      getItemByKey: () => assert.fail('loose withdrawal must wait for menu confirmation')
+    },
+    withdrawFromShulkerBoxes: async () => {
+      extracted = true
+      return { withdrawn: [{ ...ingot, amount: 5 }], missing: [] }
+    }
+  }
+  await assert.rejects(Warehouse.prototype.withdrawCraftBatchAllocationsLocked.call(warehouse, [{
+    ...ingot, ownerUuid: 'alice', amount: 5, withdrawMode: 'shulker_extract',
+    sourceShulkerItemKey: box.itemKey, sourceBoxCount: 1,
+    reservationItemKey: box.itemKey, reservationAmount: 1
+  }, { ...ingot, amount: 1 }], {
+    requireServerEvidence: true, operationId: 'craft:unconfirmed-menu',
+    prepareInputs: async () => { throw new Error('no server menu confirmation') }
+  }), /no server menu confirmation/)
+  assert.equal(extracted, true)
 })
