@@ -885,11 +885,13 @@ test('shulker extraction returns the changed box to its source chest before upda
   let inventory = [oldBox]
   let returnedTo = null
   let balanceUpdate = null
+  let preparedDetails = null
   const operations = []
   const db = {
     getItemByKey: key => key === target.itemKey ? target : (key === oldBoxInfo.itemKey ? oldBoxInfo : null),
+    getBalance: () => 1,
     listSlotsForItemKey: () => [{ chestId: '1,2,3', x: 1, y: 2, z: 3, blockName: 'barrel', slot: 4, amount: 1 }],
-    beginShulkerRepackRecovery: () => { operations.push('prepared') },
+    beginShulkerRepackRecovery: (botId, details) => { operations.push('prepared'); preparedDetails = details },
     markShulkerRepackPhysicalChange: (...args) => { operations.push('physical_changed'); balanceUpdate = args },
     commitShulkerRepackRecovery: () => { operations.push('committed') },
     clearShulkerRepackRecovery: () => {},
@@ -928,7 +930,8 @@ test('shulker extraction returns the changed box to its source chest before upda
     itemKey: target.itemKey,
     amount: 2,
     sourceShulkerItemKey: oldBoxInfo.itemKey,
-    sourceBoxCount: 1
+    sourceBoxCount: 1,
+    reservationContext: { reservationId: 'craft:test' }
   })
 
   assert.equal(result.withdrawn[0].amount, 2)
@@ -938,6 +941,7 @@ test('shulker extraction returns the changed box to its source chest before upda
   assert.equal(balanceUpdate[0], 'nankinz1')
   assert.equal(balanceUpdate[1].itemKey, newBoxInfo.itemKey)
   assert.equal(balanceUpdate[2][0].amount, 2)
+  assert.deepEqual(preparedDetails.reservationContext, { reservationId: 'craft:test' })
   assert.deepEqual(operations, ['prepared', 'physical_changed', 'returned', 'committed'])
 })
 
@@ -951,6 +955,7 @@ test('shulker extraction keeps the physical-change journal when the balance comm
   let recovery = null
   const db = {
     getItemByKey: key => key === target.itemKey ? target : (key === oldBoxInfo.itemKey ? oldBoxInfo : null),
+    getBalance: () => 1,
     listSlotsForItemKey: () => [{ chestId: '1,2,3', x: 1, y: 2, z: 3, blockName: 'barrel', slot: 4, amount: 1 }],
     beginShulkerRepackRecovery: (botId, details) => { recovery = { botId, state: 'prepared', ...details } },
     markShulkerRepackPhysicalChange: (botId, box, items) => { recovery = { ...recovery, state: 'physical_changed', newBoxItem: box, extractedItems: items } },
@@ -1006,6 +1011,7 @@ test('shulker extraction skips an unresolved recovery conflict without stopping 
   }
   const db = {
     getItemByKey: key => key === target.itemKey ? target : (key === oldBoxInfo.itemKey ? oldBoxInfo : null),
+    getBalance: () => 1,
     listSlotsForItemKey: () => [{ chestId: '1,2,3', x: 1, y: 2, z: 3, blockName: 'barrel', slot: 4, amount: 1 }],
     getShulkerRepackRecovery: () => recovery,
     clearShulkerRepackRecovery: () => { throw new Error('must not clear unresolved recovery') },
@@ -1055,6 +1061,7 @@ test('shulker extraction clears an unchanged prepared recovery before retrying',
   let inventory = [oldBox]
   const db = {
     getItemByKey: key => key === target.itemKey ? target : (key === oldBoxInfo.itemKey ? oldBoxInfo : null),
+    getBalance: () => 1,
     listSlotsForItemKey: () => [{ chestId: '1,2,3', x: 1, y: 2, z: 3, blockName: 'barrel', slot: 4, amount: 1 }],
     getShulkerRepackRecovery: () => recovery,
     clearShulkerRepackRecovery: () => { operations.push('cleared'); recovery = null },
@@ -1346,6 +1353,7 @@ test('quick shulker extraction retries opening when the server returns an empty 
   const operations = []
   const db = {
     getItemByKey: key => key === target.itemKey ? target : (key === oldBoxInfo.itemKey ? oldBoxInfo : null),
+    getBalance: () => 1,
     listSlotsForItemKey: () => [{ chestId: '1,2,3', x: 1, y: 2, z: 3, blockName: 'barrel', slot: 4, amount: 1 }],
     beginShulkerRepackRecovery: () => { operations.push('prepared') },
     markShulkerRepackPhysicalChange: () => { operations.push('physical_changed') },
@@ -1407,6 +1415,7 @@ test('a bad NBT frame after extraction is rechecked by reopening the box and com
   const operations = []
   const db = {
     getItemByKey: key => key === target.itemKey ? target : (key === oldBoxInfo.itemKey ? oldBoxInfo : null),
+    getBalance: () => 1,
     listSlotsForItemKey: () => [{ chestId: '1,2,3', x: 1, y: 2, z: 3, blockName: 'barrel', slot: 4, amount: 1 }],
     beginShulkerRepackRecovery: () => { operations.push('prepared') },
     markShulkerRepackPhysicalChange: () => { operations.push('physical_changed') },

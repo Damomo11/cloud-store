@@ -59,7 +59,7 @@ function createFixture ({ realBoxPhysical = true, realRow = true } = {}) {
     beginShulkerRepackRecovery: () => {},
     markShulkerRepackPhysicalChange: () => ({}),
     commitShulkerRepackRecovery: () => {},
-    getBalance: (ownerUuid, key) => key === STALE_BOX.itemKey ? 1 : 0,
+    getBalance: (ownerUuid, key) => key === STALE_BOX.itemKey || key === REAL_BOX.itemKey ? 1 : 0,
     hasOpenInventoryMismatch: () => false,
     addInventoryMismatch: (kind, ownerUuid, username, item, amount, note) => {
       mismatches.push({ kind, ownerUuid, username, itemKey: item.itemKey, amount, note })
@@ -122,6 +122,18 @@ test('planned source box without physical records falls back to another owned bo
   assert.equal(mismatches[0].itemKey, STALE_BOX.itemKey)
   assert.equal(mismatches[0].amount, 1)
   assert.equal(mismatches[0].ownerUuid, 'vault:椰汁橙')
+})
+
+test('strict craft extraction does not use an unreserved fallback box', async () => {
+  const { warehouse, mismatches, fallbackQueries } = createFixture()
+  const strictAllocation = { ...structuredClone(allocation), allowSourceFallback: false }
+
+  const result = await warehouse.withdrawFromShulkerBoxes(strictAllocation)
+
+  assert.deepEqual(fallbackQueries, [])
+  assert.equal(result.withdrawn.length, 0)
+  assert.deepEqual(result.missing.map(item => item.amount), [64])
+  assert.equal(mismatches.length, 1)
 })
 
 test('no physical box anywhere reports missing without throwing', async () => {

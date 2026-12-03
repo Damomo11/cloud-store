@@ -1408,8 +1408,37 @@ class Warehouse {
 
     const entries = []
     const missing = []
+    const withdrawn = []
+    const operationId = String(options.operationId || '')
     for (const allocation of allocations || []) {
-      if (allocation.withdrawMode === 'shulker_extract') throw new Error('合成取料只支持已登记的散装库存。')
+      if (allocation.withdrawMode === 'shulker_extract') {
+        const ownerUuid = String(allocation.ownerUuid || '')
+        const sourceKey = String(allocation.sourceShulkerItemKey || '')
+        const reservedKey = String(allocation.reservationItemKey || sourceKey)
+        const sourceCount = Number(allocation.sourceBoxCount)
+        const reservedCount = Number(allocation.reservationAmount)
+        if (!operationId || !ownerUuid || !sourceKey || reservedKey !== sourceKey ||
+            !Number.isSafeInteger(sourceCount) || sourceCount <= 0 ||
+            !Number.isSafeInteger(reservedCount) || reservedCount !== sourceCount) {
+          throw new Error('合成盒装取料缺少操作、所有者或源盒预留信息。')
+        }
+        if (!this.db.assertInventoryReservation) throw new Error('数据库不支持合成盒装取料预留校验。')
+        this.db.assertInventoryReservation(operationId, ownerUuid, sourceKey, sourceCount)
+        const extract = () => this.withdrawFromShulkerBoxes({
+          ...allocation,
+          ownerUuid,
+          allowSourceFallback: false,
+          reservationContext: { reservationId: operationId }
+        })
+        const contextStore = this.db.transactionContext
+        const currentContext = contextStore?.getStore?.() || {}
+        const result = contextStore?.run
+          ? await contextStore.run({ ...currentContext, craftOperationId: operationId, botId: this.botId }, extract)
+          : await extract()
+        withdrawn.push(...(result.withdrawn || []))
+        missing.push(...(result.missing || []))
+        continue
+      }
       const amount = Number(allocation.amount || 0)
       if (amount <= 0) continue
       const itemInfo = this.db.getItemByKey(allocation.itemKey)
@@ -1431,7 +1460,6 @@ class Warehouse {
     }
 
     const route = planCraftChestRoute(entries, this.bot.entity?.position || this.homePosition)
-    const withdrawn = []
     for (const routeGroup of route) {
       const slot = routeGroup.slots[0]
       const chest = { chestId: routeGroup.chestId, x: slot.x, y: slot.y, z: slot.z, blockName: slot.blockName }
@@ -1994,6 +2022,7 @@ class Warehouse {
                 targetItem,
                 beforeAmount: available,
                 requestedAmount: toTake,
+                reservationContext: allocation.reservationContext || {},
                 message: `source_chest=${chest.chestId}, old_box=${sourceKey}`
               })
               repackState = 'prepared'
@@ -2045,7 +2074,6 @@ class Warehouse {
               continue
             }
 
-            let boxToReturn = null
             let newBox = null
             try {
               boxToReturn = await this.waitForChangedShulkerItem(
@@ -2171,8 +2199,9 @@ class Warehouse {
     }
 
     const plannedGroupCount = await extractFromSource(sourceKey, sourceItem)
+    const needsFallback = remaining > 0
 
-    if (remaining > 0) {
+    if (needsFallback && allocation.allowSourceFallback !== false) {
       // 计划源盒没取够：按账本内容索引找同属该所有者、含目标物品的其他盒子，
       // 且必须真的有木桶位置记录，逐个回退直至取够或用尽。
       const fallbackRows = (typeof this.db.getOwnerShulkersContainingItemKey === 'function'
@@ -2206,8 +2235,8 @@ class Warehouse {
         })
         await extractFromSource(fallbackKey, fallbackItem)
       }
-      if (plannedGroupCount === 0) this.reportMissingSourceBoxRecord(allocation, sourceItem)
     }
+    if (needsFallback && plannedGroupCount === 0) this.reportMissingSourceBoxRecord(allocation, sourceItem)
 
     this.trace('result', 'shulker_extract_result', {
       item: targetItem.displayName || allocation.itemKey,

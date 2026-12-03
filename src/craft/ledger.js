@@ -172,8 +172,8 @@ class CraftLedger {
     this.db.reserveInventory(reservationId, items(values, 'reservation').map(value => ({
       ...value,
       ownerUuid,
-      reservationItemKey: value.itemKey,
-      reservationAmount: value.amount
+      reservationItemKey: value.reservationItemKey || value.itemKey,
+      reservationAmount: value.reservationAmount || value.amount
     })))
   }
 

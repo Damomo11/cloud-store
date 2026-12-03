@@ -11,6 +11,20 @@ const owner = { uuid: 'alice', username: 'Alice', scope: 'personal', vaultName: 
 const plank = { itemKey: 'oak|plain', itemId: 'minecraft:oak_planks', displayName: '橡木木板', nbtJson: '', metaJson: '' }
 const named = { ...plank, itemKey: 'oak|named', nbtJson: '{"name":"souvenir"}' }
 const stick = { itemKey: 'stick|plain', itemId: 'minecraft:stick', displayName: '木棍', nbtJson: '', metaJson: '' }
+const boxedPlank = {
+  itemKey: 'box|oak',
+  itemId: 'minecraft:shulker_box',
+  displayName: '潜影盒',
+  nbtJson: '',
+  metaJson: '{}'
+}
+const boxedDiamond = {
+  itemKey: 'diamond|plain',
+  itemId: 'minecraft:diamond',
+  displayName: '钻石',
+  nbtJson: '',
+  metaJson: ''
+}
 const qty = (item, amount) => ({ ...item, amount })
 
 function fixture () {
@@ -50,6 +64,116 @@ test('begin reserves the exact owner and itemKey without changing balances', () 
     assert.equal(f.db.getOwnerItemsByItemKey('vault:team', plank.itemKey)[0].amount, 6)
     assert.equal(f.ledger.pending('bot-a').length, 1)
     assert.equal(f.ledger.pending('bot-b').length, 0)
+  } finally { f.close() }
+})
+
+test('begin reserves the source shulker box for a boxed craft allocation', () => {
+  const f = fixture()
+  try {
+    f.db.addBalanceItems(owner.uuid, [qty(boxedPlank, 1)])
+    const op = f.ledger.begin(input({
+      allocations: [{
+        ...qty(boxedDiamond, 4),
+        withdrawMode: 'shulker_extract',
+        sourceShulkerItemKey: boxedPlank.itemKey,
+        sourceBoxCount: 1,
+        reservationItemKey: boxedPlank.itemKey,
+        reservationAmount: 1
+      }]
+    }))
+
+    assert.equal(op.state, 'running')
+    assert.equal(f.db.getBalance(owner.uuid, boxedPlank.itemKey), 1)
+    assert.equal(f.db.getBalance(owner.uuid, plank.itemKey), 8)
+    assert.deepEqual(
+      f.db.db.prepare('SELECT item_key AS itemKey, amount FROM inventory_reservations WHERE reservation_id = ?').all('craft:1'),
+      [{ itemKey: boxedPlank.itemKey, amount: 1 }]
+    )
+  } finally { f.close() }
+})
+
+test('confirmed shulker repack transfers the craft reservation to extracted materials', () => {
+  const f = fixture()
+  const remainingBox = { ...boxedPlank, itemKey: 'box|oak-remaining', metaJson: '{"contents":56}' }
+  try {
+    f.db.addBalanceItems(owner.uuid, [qty(boxedPlank, 1)])
+    f.ledger.begin(input({
+      allocations: [{
+        ...qty(stick, 4),
+        withdrawMode: 'shulker_extract',
+        sourceShulkerItemKey: boxedPlank.itemKey,
+        sourceBoxCount: 1,
+        reservationItemKey: boxedPlank.itemKey,
+        reservationAmount: 1
+      }]
+    }))
+    f.db.beginShulkerRepackRecovery('bot-a', {
+      ownerUuid: owner.uuid,
+      ownerUsername: owner.username,
+      oldBoxItemKey: boxedPlank.itemKey,
+      sourceChestId: 'chest-a',
+      targetItem: stick,
+      beforeAmount: 60,
+      requestedAmount: 4,
+      reservationContext: { reservationId: 'craft:1' }
+    })
+    f.db.markShulkerRepackPhysicalChange('bot-a', remainingBox, [qty(stick, 4)])
+
+    f.db.transactionContext.run({ botId: 'bot-a' }, () => f.db.commitShulkerRepackRecovery('bot-a'))
+
+    assert.deepEqual(
+      f.db.db.prepare('SELECT item_key AS itemKey, amount FROM inventory_reservations WHERE reservation_id = ? ORDER BY item_key').all('craft:1'),
+      [{ itemKey: stick.itemKey, amount: 4 }]
+    )
+    assert.equal(f.db.getBalance(owner.uuid, boxedPlank.itemKey), 0)
+    assert.equal(f.db.getBalance(owner.uuid, remainingBox.itemKey), 1)
+    assert.equal(f.db.getBalance(owner.uuid, stick.itemKey), 4)
+
+    const operation = f.ledger.get('craft:1')
+    f.ledger.checkpoint('craft:1', 'crafting', {
+      ...operation.data,
+      held: [qty(stick, 4)],
+      pending: {
+        stepId: 'boxed-step',
+        before: [qty(stick, 4)],
+        expectedConsumed: [qty(stick, 4)],
+        expectedProduced: [qty(plank, 4)]
+      }
+    })
+    f.ledger.confirm('craft:1', 'boxed-step', [qty(stick, 4)], [qty(plank, 4)], {
+      held: [qty(plank, 4)],
+      pending: null,
+      stepIndex: 1
+    })
+    assert.deepEqual(
+      f.db.db.prepare('SELECT item_key AS itemKey, amount FROM inventory_reservations WHERE reservation_id = ?').all('craft:1'),
+      [{ itemKey: plank.itemKey, amount: 4 }]
+    )
+  } finally { f.close() }
+})
+
+test('failed shulker reservation transfer rolls back the physical balance update', () => {
+  const f = fixture()
+  const remainingBox = { ...boxedPlank, itemKey: 'box|rollback-remaining', metaJson: '{"contents":56}' }
+  try {
+    f.db.addBalanceItems(owner.uuid, [qty(boxedPlank, 1)])
+    f.db.beginShulkerRepackRecovery('bot-a', {
+      ownerUuid: owner.uuid,
+      ownerUsername: owner.username,
+      oldBoxItemKey: boxedPlank.itemKey,
+      sourceChestId: 'chest-a',
+      targetItem: stick,
+      beforeAmount: 60,
+      requestedAmount: 4,
+      reservationContext: { reservationId: 'craft:missing' }
+    })
+    f.db.markShulkerRepackPhysicalChange('bot-a', remainingBox, [qty(stick, 4)])
+
+    assert.throws(() => f.db.commitShulkerRepackRecovery('bot-a'), /reservation|预留/)
+    assert.equal(f.db.getBalance(owner.uuid, boxedPlank.itemKey), 1)
+    assert.equal(f.db.getBalance(owner.uuid, remainingBox.itemKey), 0)
+    assert.equal(f.db.getBalance(owner.uuid, stick.itemKey), 0)
+    assert.equal(f.db.getShulkerRepackRecovery('bot-a').state, 'physical_changed')
   } finally { f.close() }
 })
 
