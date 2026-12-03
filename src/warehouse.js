@@ -55,7 +55,15 @@ class Warehouse {
   }
 
   withWarehouseLock (fn) {
-    return this.warehouseMutex ? this.warehouseMutex.run(fn) : fn()
+    // 大锁现在只剩少数短临界区在用；排队等锁超过 1 秒说明还有 sweep 在持锁干
+    // 重活，打一条 debug 把等待耗时暴露出来，便于发现“锁被长任务占住”的回归。
+    if (!this.warehouseMutex) return fn()
+    const startedAt = Date.now()
+    return this.warehouseMutex.run(async () => {
+      const waited = Date.now() - startedAt
+      if (waited > 1000) this.debug(`warehouse lock waited ${waited}ms`)
+      return fn()
+    })
   }
 
   debug (message) {
@@ -1038,8 +1046,12 @@ class Warehouse {
     return free
   }
 
+  // 取货 sweep 不再持全局仓库锁：改用桶级租约（与存货并行模式一致），
+  // 任一 bot 的取货/合成取料不再阻塞其他 bot 的仓库操作。安全性：
+  // 账本写入是 better-sqlite3 同步事务，天然原子；两 bot 并发扫同一桶时
+  // 后到者等租约，等不到就按“该桶实际没有货”计缺失——物理点击拿不走不存在的物品。
   async withdrawAllocations (allocations) {
-    return this.withWarehouseLock(() => this.withdrawAllocationsLocked(allocations))
+    return this.withdrawAllocationsLocked(allocations)
   }
 
   async withdrawAllocationsLocked (allocations, options = {}) {
@@ -1065,7 +1077,7 @@ class Warehouse {
     for (const allocation of orderedAllocations) {
       if (allocation.withdrawMode === 'shulker_extract') {
         if (options.requireServerEvidence) throw new Error('合成取料只支持已登记的散装库存。')
-        const result = await this.withdrawFromShulkerBoxes(allocation)
+        const result = await this.withdrawFromShulkerBoxes(allocation, { lease: true })
         withdrawn.push(...result.withdrawn)
         missing.push(...result.missing)
         continue
@@ -1200,34 +1212,39 @@ class Warehouse {
           hop: missingBarrelHops,
           decision: `定位到木桶 ${this.describeChest(chest)}（账本 ${group.recordedAmount} 个），走去打开`
         })
+        // 桶级租约：开桶前等他 bot 放租再登记本 bot 的租约，从开桶到关窗的
+        // 整段处理（含异常路径）都在租约保护下进行，finally 放租；与存货的
+        // 桶级并行模式一致，多只 bot 的取货/合成取料 sweep 互不阻塞。
+        await this.waitBarrelLeaseRelease(chestId)
+        this.leaseBarrel(chestId)
         let container
-        if (options.requireServerEvidence) {
-          let snapshot
-          try { snapshot = await openServerContainer(this, chest, this.catalog, this.bot) } catch (error) {
-            error.uncertainTransfer = true
-            throw error
-          }
-          container = snapshot.container
-          const recorded = this.db.listChestSlots().filter(row => row.chestId === chest.chestId && Number.isInteger(row.slot))
-            .map(row => ({ slot: row.slot, itemKey: row.itemKey, amount: Number(row.amount) }))
-          const localChest = this.containerContentItems(container).map(item => ({
-            ...this.catalog.fromPrismarineItem(item), slot: item.slot, amount: item.count
-          }))
-          const windowPlayer = this.catalog.aggregatePrismarineItems(container.items())
-          if (!this.sameCraftChestSlots(snapshot.chestSlots, recorded) || !this.sameCraftChestSlots(snapshot.chestSlots, localChest) ||
-            !this.sameCraftItems(snapshot.playerItems, windowPlayer) || !this.sameCraftItems(snapshot.playerItems, this.catalog.aggregatePrismarineItems(this.bot.inventory.items())) ||
-            container.selectedItem || this.bot.currentWindow !== container) {
-            this.closeContainerQuietly(container)
-            const error = new Error('合成取料开箱时服务端实物与背包记录不一致，等待人工核对。')
-            error.uncertainTransfer = true
-            throw error
-          }
-        } else container = await this.openContainerAt(chest)
         let transferAttempted = false
-        // 开窗前的该桶 revision：读窗期间若被其他流程改写（如紧急救援直写库存），
-        // 多出部分可能是在途物品，跳过自动入账留给 !同步，避免双重记账。
-        const revisionBeforeOpen = this.warehouseState?.chestRevisions?.get(chestId) || 0
         try {
+          if (options.requireServerEvidence) {
+            let snapshot
+            try { snapshot = await openServerContainer(this, chest, this.catalog, this.bot) } catch (error) {
+              error.uncertainTransfer = true
+              throw error
+            }
+            container = snapshot.container
+            const recorded = this.db.listChestSlots().filter(row => row.chestId === chest.chestId && Number.isInteger(row.slot))
+              .map(row => ({ slot: row.slot, itemKey: row.itemKey, amount: Number(row.amount) }))
+            const localChest = this.containerContentItems(container).map(item => ({
+              ...this.catalog.fromPrismarineItem(item), slot: item.slot, amount: item.count
+            }))
+            const windowPlayer = this.catalog.aggregatePrismarineItems(container.items())
+            if (!this.sameCraftChestSlots(snapshot.chestSlots, recorded) || !this.sameCraftChestSlots(snapshot.chestSlots, localChest) ||
+              !this.sameCraftItems(snapshot.playerItems, windowPlayer) || !this.sameCraftItems(snapshot.playerItems, this.catalog.aggregatePrismarineItems(this.bot.inventory.items())) ||
+              container.selectedItem || this.bot.currentWindow !== container) {
+              this.closeContainerQuietly(container)
+              const error = new Error('合成取料开箱时服务端实物与背包记录不一致，等待人工核对。')
+              error.uncertainTransfer = true
+              throw error
+            }
+          } else container = await this.openContainerAt(chest)
+          // 开窗前的该桶 revision：读窗期间若被其他流程改写（如紧急救援直写库存），
+          // 多出部分可能是在途物品，跳过自动入账留给 !同步，避免双重记账。
+          const revisionBeforeOpen = this.warehouseState?.chestRevisions?.get(chestId) || 0
           // 木桶整个读出来一个物品都没有，多半是服务器卡顿返回了空窗口，而不是真实缺货：
           // 关窗重开重读确认；重读仍为空就保留原记录并跳过该木桶，与真实缺货区分开。
           let available = 0
@@ -1367,6 +1384,7 @@ class Warehouse {
           throw error
         } finally {
           this.closeContainerQuietly(container)
+          this.releaseBarrel(chestId)
         }
         if (options.requireServerEvidence && transferAttempted) await this.verifyCraftContainer(chest)
       }
@@ -1435,7 +1453,7 @@ class Warehouse {
           ownerUuid,
           allowSourceFallback: false,
           reservationContext: { reservationId: operationId, sourceBox: true }
-        })
+        }, { lease: true })
         const contextStore = this.db.transactionContext
         const currentContext = contextStore?.getStore?.() || {}
         const result = contextStore?.run
@@ -1476,6 +1494,10 @@ class Warehouse {
         items: routeGroup.entries.map(entry => ({ item: entry.allocation.itemKey, amount: entry.remaining })),
         decision: '合成批次按当前位置路线合并同一木桶访问'
       })
+      // 桶级租约：合成批次逐桶开桶前等他 bot 放租并登记，处理完（含异常）在 finally 放租，
+      // 与取货 sweep 的桶级并行模式一致，多只 bot 的仓库操作互不阻塞。
+      await this.waitBarrelLeaseRelease(chest.chestId)
+      this.leaseBarrel(chest.chestId)
       let container
       let evidence
       let transferAttempted = false
@@ -1609,6 +1631,7 @@ class Warehouse {
       } finally {
         evidence?.dispose?.()
         if (this.bot.currentWindow === container) this.closeContainerQuietly(container)
+        this.releaseBarrel(chest.chestId)
       }
     }
 
@@ -1691,79 +1714,87 @@ class Warehouse {
       return { refused: false, empty: true, timeout: false, moved: 0, notBarrel: true }
     }
 
-    let container = null
+    // 桶级租约：搜货同样先等他 bot 放租再登记本 bot 的租约，从开桶到关窗的
+    // 整段处理（含各提前返回与异常路径）都在租约保护下进行，finally 放租。
+    await this.waitBarrelLeaseRelease(chest.chestId)
+    this.leaseBarrel(chest.chestId)
     try {
-      container = await this.openContainerBlock(block, waitMs)
-    } catch (error) {
-      if (error?.code === 'FATAL_PROTOCOL_READ' || this.connectionAbortController.signal.aborted) throw error
-      if (error?.openResult === 'refused') {
-        // 只收到 close_window：服务器拒绝了这次开箱，和桶里有多少东西无关，
-        // 不能当成空桶去写记录。
-        this.trace('open', 'unlocated_search_open_refused', {
+      let container = null
+      try {
+        container = await this.openContainerBlock(block, waitMs)
+      } catch (error) {
+        if (error?.code === 'FATAL_PROTOCOL_READ' || this.connectionAbortController.signal.aborted) throw error
+        if (error?.openResult === 'refused') {
+          // 只收到 close_window：服务器拒绝了这次开箱，和桶里有多少东西无关，
+          // 不能当成空桶去写记录。
+          this.trace('open', 'unlocated_search_open_refused', {
+            chest: this.describeChest(chest),
+            message: error.message,
+            decision: '只收到 close_window，服务器拒绝开箱，不计空桶、不写记录，继续下一个'
+          })
+          this.closeLingeringWindow()
+          return { refused: true, empty: false, timeout: false, moved: 0 }
+        }
+        this.trace('open', 'unlocated_search_open_timeout', {
           chest: this.describeChest(chest),
-          message: error.message,
-          decision: '只收到 close_window，服务器拒绝开箱，不计空桶、不写记录，继续下一个'
+          waitedMs: Date.now() - startedAt,
+          message: error?.message || String(error),
+          decision: '等待容器内容超时，按约定认定该木桶为空，继续下一个'
         })
         this.closeLingeringWindow()
-        return { refused: true, empty: false, timeout: false, moved: 0 }
+        return { refused: false, empty: false, timeout: true, moved: 0 }
       }
-      this.trace('open', 'unlocated_search_open_timeout', {
-        chest: this.describeChest(chest),
-        waitedMs: Date.now() - startedAt,
-        message: error?.message || String(error),
-        decision: '等待容器内容超时，按约定认定该木桶为空，继续下一个'
-      })
-      this.closeLingeringWindow()
-      return { refused: false, empty: false, timeout: true, moved: 0 }
-    }
 
-    if (!container) {
-      this.trace('open', 'unlocated_search_open_timeout', {
-        chest: this.describeChest(chest),
-        waitedMs: Date.now() - startedAt,
-        decision: '没有拿到容器窗口，按约定认定该木桶为空，继续下一个'
-      })
-      this.closeLingeringWindow()
-      return { refused: false, empty: false, timeout: true, moved: 0 }
-    }
-
-    try {
-      const contents = this.containerContentItems(container)
-      if (!contents.length) {
-        // 拿到了窗口但内容为空：真空桶。保留原记录，不做空读重读（省时间）。
-        this.trace('decision', 'unlocated_search_empty_barrel', {
+      if (!container) {
+        this.trace('open', 'unlocated_search_open_timeout', {
           chest: this.describeChest(chest),
-          decision: '木桶实测为空，保留原记录跳过'
+          waitedMs: Date.now() - startedAt,
+          decision: '没有拿到容器窗口，按约定认定该木桶为空，继续下一个'
         })
-        return { refused: false, empty: true, timeout: false, moved: 0 }
+        this.closeLingeringWindow()
+        return { refused: false, empty: false, timeout: true, moved: 0 }
       }
 
-      const available = this.countContainerItem(container, allocation.itemKey)
-      const toTake = Math.min(remaining, available)
-      let moved = 0
-      if (toTake > 0) {
-        moved = await this.tryWithdrawExactFrom(container, allocation.itemKey, toTake)
-        await sleep(Math.max(0, Number(this.config.timing.containerSettleMs ?? 250)))
-        this.trace('take', 'unlocated_search_take', {
+      try {
+        const contents = this.containerContentItems(container)
+        if (!contents.length) {
+          // 拿到了窗口但内容为空：真空桶。保留原记录，不做空读重读（省时间）。
+          this.trace('decision', 'unlocated_search_empty_barrel', {
+            chest: this.describeChest(chest),
+            decision: '木桶实测为空，保留原记录跳过'
+          })
+          return { refused: false, empty: true, timeout: false, moved: 0 }
+        }
+
+        const available = this.countContainerItem(container, allocation.itemKey)
+        const toTake = Math.min(remaining, available)
+        let moved = 0
+        if (toTake > 0) {
+          moved = await this.tryWithdrawExactFrom(container, allocation.itemKey, toTake)
+          await sleep(Math.max(0, Number(this.config.timing.containerSettleMs ?? 250)))
+          this.trace('take', 'unlocated_search_take', {
+            chest: this.describeChest(chest),
+            planned: toTake,
+            moved,
+            remaining: remaining - moved,
+            contents: this.snapshotContainerContents(container),
+            decision: `搜到目标物品 ${available} 个，本次取 ${moved} 个`
+          })
+        }
+
+        // 读到可信内容就按实测刷新该桶记录（先取后刷，写入的是取完后的真实剩余量）。
+        this.refreshChestSnapshot(chest, container)
+        this.trace('record', 'unlocated_search_refresh', {
           chest: this.describeChest(chest),
-          planned: toTake,
-          moved,
-          remaining: remaining - moved,
           contents: this.snapshotContainerContents(container),
-          decision: `搜到目标物品 ${available} 个，本次取 ${moved} 个`
+          decision: '已用实测内容刷新该木桶的本地槽位记录'
         })
+        return { refused: false, empty: false, timeout: false, moved }
+      } finally {
+        this.closeContainerQuietly(container)
       }
-
-      // 读到可信内容就按实测刷新该桶记录（先取后刷，写入的是取完后的真实剩余量）。
-      this.refreshChestSnapshot(chest, container)
-      this.trace('record', 'unlocated_search_refresh', {
-        chest: this.describeChest(chest),
-        contents: this.snapshotContainerContents(container),
-        decision: '已用实测内容刷新该木桶的本地槽位记录'
-      })
-      return { refused: false, empty: false, timeout: false, moved }
     } finally {
-      this.closeContainerQuietly(container)
+      this.releaseBarrel(chest.chestId)
     }
   }
 
@@ -1812,7 +1843,7 @@ class Warehouse {
     }
   }
 
-  async withdrawFromShulkerBoxes (allocation) {
+  async withdrawFromShulkerBoxes (allocation, { lease = false } = {}) {
     const targetItem = this.db.getItemByKey(allocation.itemKey)
     if (!targetItem) return { withdrawn: [], missing: [{ ...allocation }] }
     if (!allocation.ownerUuid) throw new Error('拆潜影盒取货缺少库存所有者。')
@@ -1902,7 +1933,7 @@ class Warehouse {
             })
             break
           }
-          const sourceBox = await this.takeOneShulkerFromChest(chest, sourceKey, group.slots.map(row => row.slot))
+          const sourceBox = await this.takeOneShulkerFromChest(chest, sourceKey, group.slots.map(row => row.slot), { lease })
           if (!sourceBox) {
             this.trace('decision', 'shulker_take_box_none', {
               chest: this.describeChest(chest),
@@ -2016,7 +2047,7 @@ class Warehouse {
                   quickWindow.close()
                   quickWindow = null
                   boxToReturn = liveSourceBox()
-                  await this.returnShulkerToChest(chest, boxToReturn)
+                  await this.returnShulkerToChest(chest, boxToReturn, { lease })
                   returned = true
                   continue
                 }
@@ -2076,7 +2107,7 @@ class Warehouse {
                 decision: '盒内取物失败：按盒子真实 NBT 重建内容记录后原样放回木桶'
               })
               this.syncShulkerBoxContents(boxToReturn)
-              await this.returnShulkerToChest(chest, boxToReturn)
+              await this.returnShulkerToChest(chest, boxToReturn, { lease })
               returned = true
               continue
             }
@@ -2116,7 +2147,7 @@ class Warehouse {
               })
               if (!recovery.resolved) {
                 // 确定异常：把背包中的该批物品放进木桶空槽位并刷新桶记录（库存与 Web 同步）
-                await this.dumpInventoryItemsToChest(chest, allocation, recovery.reason)
+                await this.dumpInventoryItemsToChest(chest, allocation, recovery.reason, { lease })
                 throw verifyError
               }
               moved = recovery.moved
@@ -2132,7 +2163,7 @@ class Warehouse {
             )
             repackState = 'physical_changed'
 
-            await this.returnShulkerToChest(chest, boxToReturn)
+            await this.returnShulkerToChest(chest, boxToReturn, { lease })
             returned = true
             this.db.commitShulkerRepackRecovery(this.botId)
             repackState = ''
@@ -2170,7 +2201,7 @@ class Warehouse {
             if (/already has a pending shulker repack recovery|unresolved shulker repack recovery/i.test(String(error?.message || ''))) {
               const recoverableBox = liveSourceBox()
               try {
-                await this.returnShulkerToChest(chest, recoverableBox)
+                await this.returnShulkerToChest(chest, recoverableBox, { lease })
                 returned = true
                 continue
               } catch (returnError) {
@@ -2192,7 +2223,7 @@ class Warehouse {
             if (!returned) {
               const recoverableBox = liveSourceBox()
               try {
-                await this.returnShulkerToChest(chest, recoverableBox)
+                await this.returnShulkerToChest(chest, recoverableBox, { lease })
               } catch (returnError) {
                 error.message += `；潜影盒放回失败：${returnError.message}`
               }
@@ -2298,8 +2329,19 @@ class Warehouse {
     }
   }
 
-  async takeOneShulkerFromChest (chest, itemKey, preferredSlots = []) {
-    const container = await this.openContainerAt(chest)
+  async takeOneShulkerFromChest (chest, itemKey, preferredSlots = [], { lease = false } = {}) {
+    // 桶级租约：开桶前等他 bot 放租再登记，取完盒关窗后在 finally 放租。
+    if (lease) {
+      await this.waitBarrelLeaseRelease(chest.chestId)
+      this.leaseBarrel(chest.chestId)
+    }
+    let container
+    try {
+      container = await this.openContainerAt(chest)
+    } catch (error) {
+      if (lease) this.releaseBarrel(chest.chestId)
+      throw error
+    }
     const occupied = new Set()
     let moved = 0
     try {
@@ -2327,6 +2369,7 @@ class Warehouse {
       this.refreshChestSnapshot(chest, container)
     } finally {
       this.closeContainerQuietly(container)
+      if (lease) this.releaseBarrel(chest.chestId)
       await sleep(Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250)))
     }
 
@@ -2358,7 +2401,7 @@ class Warehouse {
     return item
   }
 
-  async returnShulkerToChest (chest, item) {
+  async returnShulkerToChest (chest, item, { lease = false } = {}) {
     if (!item) throw new Error('机器人背包中找不到待放回的潜影盒。')
     const normalized = this.catalog.fromPrismarineItem(item)
     if (!this.catalog.isShulkerBox(normalized.itemId)) throw new Error(`待放回物品不是潜影盒：${normalized.displayName}`)
@@ -2369,7 +2412,18 @@ class Warehouse {
       boxContents: this.snapshotShulkerContents(normalized),
       decision: `把盒子（短码 ${shortKey(normalized.itemKey)}）放回 ${this.describeChest(chest)}`
     })
-    const container = await this.openContainerAt(chest)
+    // 桶级租约：开桶前等他 bot 放租再登记，放回盒子关窗后在 finally 放租。
+    if (lease) {
+      await this.waitBarrelLeaseRelease(chest.chestId)
+      this.leaseBarrel(chest.chestId)
+    }
+    let container
+    try {
+      container = await this.openContainerAt(chest)
+    } catch (error) {
+      if (lease) this.releaseBarrel(chest.chestId)
+      throw error
+    }
     try {
       let moved = await this.tryDepositInto(container, item)
       if (moved <= 0) {
@@ -2397,6 +2451,7 @@ class Warehouse {
       return normalized
     } finally {
       this.closeContainerQuietly(container)
+      if (lease) this.releaseBarrel(chest.chestId)
       await sleep(Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250)))
     }
   }
@@ -2689,10 +2744,21 @@ class Warehouse {
 
   // 确定异常后的兜底：把背包中的该批目标物品放进木桶空槽位，并刷新桶记录，
   // 让库存记录（含 Web 展示）与实物同步，物品不再滞留在 bot 身上。
-  async dumpInventoryItemsToChest (chest, allocation, reason = '') {
+  async dumpInventoryItemsToChest (chest, allocation, reason = '', { lease = false } = {}) {
     try {
       const settleMs = Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250))
-      const container = await this.openContainerAt(chest)
+      // 桶级租约：异常回存也要先等他 bot 放租再登记，关窗后在 finally 放租。
+      if (lease) {
+        await this.waitBarrelLeaseRelease(chest.chestId)
+        this.leaseBarrel(chest.chestId)
+      }
+      let container
+      try {
+        container = await this.openContainerAt(chest)
+      } catch (error) {
+        if (lease) this.releaseBarrel(chest.chestId)
+        throw error
+      }
       try {
         const dumped = await this.returnItemsIntoContainer(container, allocation.itemKey, Infinity)
         await sleep(settleMs)
@@ -2706,6 +2772,7 @@ class Warehouse {
         if (dumped > 0) this.debug(`shulker mismatch dumped ${dumped} ${allocation.itemKey} into chest ${chest.chestId}`)
       } finally {
         this.closeContainerQuietly(container)
+        if (lease) this.releaseBarrel(chest.chestId)
         await sleep(settleMs)
       }
     } catch (error) {
@@ -4632,6 +4699,7 @@ class Warehouse {
     this.debug(`stand candidates for ${x},${y},${z}: ${candidates.map(pos => this.describeGridPosition(pos)).join(' | ') || 'none'}`)
 
     for (const pos of candidates) {
+      const standStartedAt = Date.now()
       try {
         this.debug(`path try stand ${this.describeGridPosition(pos)} for target ${x},${y},${z}`)
         this.writeCushionTravelDebug('path_candidate_attempt', debugContext, {
@@ -4639,6 +4707,8 @@ class Warehouse {
           candidate: { x: pos.x, y: pos.y, z: pos.z }
         })
         await this.gotoGoalWithRecovery(new GoalBlock(pos.x, pos.y, pos.z), `stand ${this.describeGridPosition(pos)}`)
+        const standTookMs = Date.now() - standStartedAt
+        if (standTookMs > 3000) this.debug(`path try stand took ${standTookMs}ms`)
         this.writeCushionTravelDebug('path_finished', debugContext, {
           mode: 'path',
           outcome: 'success',
@@ -4646,6 +4716,8 @@ class Warehouse {
         })
         return
       } catch (error) {
+        const standTookMs = Date.now() - standStartedAt
+        if (standTookMs > 3000) this.debug(`path try stand took ${standTookMs}ms`)
         this.debug(`path candidate failed ${this.describeGridPosition(pos)}: ${error.message}`)
         this.writeCushionTravelDebug('path_candidate_failed', debugContext, {
           mode: 'path',

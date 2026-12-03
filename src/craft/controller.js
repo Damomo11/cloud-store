@@ -717,10 +717,9 @@ class CraftController {
     const lease = { abort }
     this.active = lease
     try {
-      this.debug('controller.lock_wait_start')
-      const lockRequestedAt = performance.now()
-      return await this.warehouse.withWarehouseLock(async () => {
-        this.debug('controller.lock_acquired', { waitMs: performance.now() - lockRequestedAt })
+      // 取料 sweep 已改桶级租约保护（warehouse.withdrawAllocationsLocked），合成流程
+      // 不再整段持全局仓库锁，避免一只 bot 的合成取料阻塞其他 bot 的仓库操作。
+      return await (async () => {
         await this.validateOwner?.(request.owner, request.actor)
         // 开工先自愈窗口/光标残留：多为上次取货/拆盒操作遗留的窗口未关或光标
         // 未归位（服务器包 staleness 的幻影），关窗重读即可纠正。之前直接断言
@@ -940,7 +939,7 @@ class CraftController {
           }
           throw error
         }
-      })
+      })()
     } catch (error) {
       // 合成失败若已留下恢复记录（markRecovery），趁本机器人仍在线立即自动
       // 恢复，不再等掉线重连/进程重启/人工 !合成恢复——恢复记录挂着期间
@@ -1023,10 +1022,8 @@ class CraftController {
     }
     const request = { owner: operation.owner, actor: operation.actor, onProgress }
     try {
-      this.debug('controller.lock_wait_start', { operationId: id, resumed: true })
-      const lockRequestedAt = performance.now()
-      return await this.warehouse.withWarehouseLock(async () => {
-        this.debug('controller.lock_acquired', { operationId: id, resumed: true, waitMs: performance.now() - lockRequestedAt })
+      // 同 run()：取料 sweep 已有桶级租约保护，不再整段持全局仓库锁。
+      return await (async () => {
         const resumeData = { ...operation.data }
         delete resumeData.recoveryIntent
         delete resumeData.recoveryBaseline
@@ -1115,7 +1112,7 @@ class CraftController {
         operation = this.ledger.finish(id, 'complete')
         this.debug('controller.operation_complete', { operationId: id, resumed: true, elapsedMs: performance.now() - requestStartedAt, target: plan.target })
         return { status: 'complete', operationId: id, target: operation.target }
-      })
+      })()
     } catch (error) {
       const reconciledTarget = this.targetChestReconciliation(error)
       if (lease.abort.signal.aborted) {
@@ -1159,6 +1156,8 @@ class CraftController {
 
   async depositReturn (operation, check) {
     const deposited = await this.warehouse.depositAllPossible({
+      // 合成流程不再持全局仓库锁（见 run()），回库改用与 !存 一致的桶级租约并行模式。
+      barrelLease: true,
       requireServerEvidence: true,
       craftBatch: true,
       onCraftDepositDebug: (event, details) => this.debug(event, { ...details, operationId: operation.id, transfer: 'deposit' }),
