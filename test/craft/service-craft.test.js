@@ -73,6 +73,33 @@ function giveStock (fixture, ownerUuid, itemId, count) {
   }])
 }
 
+function giveBoxStock (fixture, ownerUuid, itemId, count, { located = true, key = 'craft-box' } = {}) {
+  const content = { ...fixture.catalog.fromItemIdAmount(itemId, count) }
+  const box = {
+    itemKey: `minecraft:shulker_box|${key}`,
+    itemId: 'minecraft:shulker_box',
+    displayName: '潜影盒',
+    nbtJson: '',
+    metaJson: `{"${key}":true}`,
+    amount: 1
+  }
+  fixture.db.addBalanceItems(ownerUuid, [box])
+  fixture.db.upsertItem(content)
+  fixture.db.db.prepare(`
+    INSERT OR REPLACE INTO shulker_contents
+      (shulker_item_key, contained_item_key, contained_item_id, amount, slot_count)
+    VALUES (?, ?, ?, ?, 1)
+  `).run(box.itemKey, content.itemKey, content.itemId, content.amount)
+  if (located) {
+    fixture.db.upsertChest({ chestId: 'box-source', x: 0, y: 64, z: 0, blockName: 'barrel' })
+    fixture.db.db.prepare(`
+      INSERT OR REPLACE INTO chest_slots (chest_id, slot, item_key, amount)
+      VALUES ('box-source', 0, ?, 1)
+    `).run(box.itemKey)
+  }
+  return { box, content }
+}
+
 test('parseCraftRequest parses name, glued count and optional quantity', () => {
   const fixture = createFixture()
   try {
@@ -108,6 +135,34 @@ test('availableCraftStock sums balances by base name and excludes reservations',
     }])
     const available = fixture.service.availableCraftStock('uuid-alice')
     assert.equal(available.oak_planks, 8)
+  } finally {
+    fixture.close()
+  }
+})
+
+test('availableCraftStock includes located shulker contents and lets handleCraft queue the recipe', async () => {
+  const fixture = createFixture()
+  try {
+    giveBoxStock(fixture, 'uuid-alice', 'minecraft:oak_planks', 8)
+    assert.equal(fixture.service.availableCraftStock('uuid-alice').oak_planks, 8)
+
+    await fixture.service.handleCraft('Alice', '!合成 stick 4', { uuid: 'uuid-alice', scope: 'personal' })
+    assert.equal(fixture.tasks.length, 1)
+    assert.match(fixture.sent[fixture.sent.length - 1].text, /已提交/)
+  } finally {
+    fixture.close()
+  }
+})
+
+test('availableCraftStock ignores box contents whose source box has no registered slot', async () => {
+  const fixture = createFixture()
+  try {
+    giveBoxStock(fixture, 'uuid-alice', 'minecraft:oak_planks', 8, { located: false, key: 'missing' })
+    assert.equal(fixture.service.availableCraftStock('uuid-alice').oak_planks, undefined)
+
+    await fixture.service.handleCraft('Alice', '!合成 stick 4', { uuid: 'uuid-alice', scope: 'personal' })
+    assert.equal(fixture.tasks.length, 0)
+    assert.match(fixture.sent[fixture.sent.length - 1].text, /原料不足/)
   } finally {
     fixture.close()
   }

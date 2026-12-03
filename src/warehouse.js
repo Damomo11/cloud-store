@@ -1431,7 +1431,7 @@ class Warehouse {
           ...allocation,
           ownerUuid,
           allowSourceFallback: false,
-          reservationContext: { reservationId: operationId }
+          reservationContext: { reservationId: operationId, sourceBox: true }
         })
         const contextStore = this.db.transactionContext
         const currentContext = contextStore?.getStore?.() || {}

@@ -68,7 +68,7 @@ test('craft batch delegates reserved shulker allocations to the confirmed extrac
   assert.deepEqual(calls.map(call => call.type), ['reservation', 'extract'])
   assert.deepEqual(calls[0].args, ['craft:test', 'alice', box.itemKey, 1])
   assert.equal(calls[1].allocation.allowSourceFallback, false)
-  assert.deepEqual(calls[1].allocation.reservationContext, { reservationId: 'craft:test' })
+  assert.deepEqual(calls[1].allocation.reservationContext, { reservationId: 'craft:test', sourceBox: true })
 })
 
 test('craft batch extraction runs under its own operation context', async () => {
@@ -134,8 +134,11 @@ test('craft batch extraction runs under its own operation context', async () => 
 
     assert.deepEqual(result.withdrawn, [{ ...ingot, amount: 5 }])
     assert.deepEqual(
-      db.db.prepare('SELECT item_key AS itemKey, amount FROM inventory_reservations WHERE reservation_id = ?').all('craft:boxed'),
-      [{ itemKey: ingot.itemKey, amount: 5 }]
+      db.db.prepare('SELECT item_key AS itemKey, amount FROM inventory_reservations WHERE reservation_id = ? ORDER BY item_key').all('craft:boxed'),
+      [
+        { itemKey: remainingBox.itemKey, amount: 1 },
+        { itemKey: ingot.itemKey, amount: 5 }
+      ]
     )
   } finally {
     db.close()
