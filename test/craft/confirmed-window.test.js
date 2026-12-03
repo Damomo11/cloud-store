@@ -118,6 +118,44 @@ test('confirmed container click keeps authoritative transfer when the server clo
   assert.deepEqual(bot.inventory.items(), [])
 })
 
+test('confirmed container clicks validate slot zero as container content', async () => {
+  const container = windows.createWindow(5, 'minecraft:generic_9x3', 'Barrel')
+  const inventory = windows.createWindow(0, 'minecraft:inventory', 'Inventory')
+  const value = new Item(registry.itemsByName.stick.id, 1)
+  container.updateSlot(0, value)
+  const client = new EventEmitter()
+  const bot = {
+    registry,
+    supportFeature: () => true,
+    inventory,
+    currentWindow: container,
+    _client: client
+  }
+  client.write = () => {}
+  const catalog = new ItemCatalog('1.21.11', {}, { serverEnchantmentsFile: '/missing-test-mappings.json' })
+  const click = createConfirmedWindowClicker(
+    bot,
+    catalog,
+    { craft: { confirmTimeoutMs: 20 } },
+    undefined,
+    { allowContainer: true }
+  )
+  client.write = (name, packet) => {
+    assert.equal(name, 'window_click')
+    client.emit('window_items', {
+      windowId: container.id,
+      stateId: 1,
+      items: container.slots.map(Item.toNotch),
+      carriedItem: Item.toNotch(value)
+    })
+  }
+
+  await assert.rejects(
+    click(container, 0, 0, 0, () => {}),
+    error => error.recoveryRequired === true
+  )
+})
+
 // Keep server slots and cursor separate from Mineflayer's predictions. Correct
 // modern clicks normally receive only result-slot updates; a mismatched stateId
 // requests the full menu state, including its authoritative carried item.

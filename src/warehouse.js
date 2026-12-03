@@ -10,6 +10,7 @@ const { isFatalProtocolReadError } = require('./botConnection')
 const { traceEvent, shortKey } = require('./traceLog')
 const { openServerContainer, readServerContainer, snapshotCraftWindow } = require('./craft/server-container-evidence')
 const { createConfirmedDepositor } = require('./craft/confirmed-deposit')
+const { createConfirmedWindowClicker } = require('./craft/confirmed-window')
 const { planCraftChestRoute } = require('./craft/withdraw-route')
 const { ServuxClient } = require('./servux')
 
@@ -2692,6 +2693,21 @@ class Warehouse {
     let movedTotal = 0
     let remaining = amount
     let uncertainStreak = 0
+    const confirmedClick = options.requireServerEvidence
+      ? createConfirmedWindowClicker(this.bot, this.catalog, this.config,
+        (event, details) => this.trace('take', event, details), {
+          allowContainer: true,
+          resyncInvalidatedConfirmation: true
+        })
+      : null
+    if (options.requireServerEvidence && !confirmedClick) {
+      throw new Error('当前协议无法逐次确认合成拆分点击，已停止取料。')
+    }
+    const confirmedClickWindow = confirmedClick
+      ? (slot, mouseButton, mode) => confirmedClick(container, slot, mouseButton, mode,
+        () => this.assertConnectionHealthy())
+      : null
+    const rawClickWindow = (slot, mouseButton, mode) => this.bot.clickWindow(slot, mouseButton, mode)
     const preferredOrder = new Map(preferredSlots.map((slot, index) => [slot, index]))
     const maxPasses = Math.max(1, Number(this.config.timing?.withdrawConfirmPasses ?? 2))
     const maxUncertainRetries = Math.max(0, Number(this.config.timing?.withdrawUncertainRetries ?? 2))
@@ -2797,15 +2813,17 @@ class Warehouse {
           preferred: preferredOrder.has(sourceSlot),
           decision: `从槽位 ${sourceSlot} 取 ${take} 个（${take >= item.count ? '整组' : '拆分组'}）`
         })
+        const splitClickWindow = take < item.count ? confirmedClickWindow : null
+        const clickWindow = splitClickWindow || rawClickWindow
         try {
           const inventoryBefore = this.hasInventoryItems() ? this.inventoryCountByItemKey(itemKey) : 0
           const windowInventoryBefore = this.hasWindowItems(container)
             ? this.windowInventoryCountByItemKey(container, itemKey)
             : 0
           if (take >= item.count) {
-            await this.moveContainerSlotToInventory(container, sourceSlot)
+            await this.moveContainerSlotToInventory(container, sourceSlot, clickWindow)
           } else {
-            await this.movePartialContainerSlotToInventory(container, sourceSlot, take, options)
+            await this.movePartialContainerSlotToInventory(container, sourceSlot, take, clickWindow)
           }
           const confirmed = await this.waitForInventoryTransfer(
             container,
@@ -2831,7 +2849,7 @@ class Warehouse {
                 maxRetries: maxUncertainRetries,
                 decision: '点击未得到服务器确认，先清空光标再按当前实物状态重试（未确认不计成功）'
               })
-              await this.ensureWindowCursorCleared(container)
+              await this.ensureWindowCursorCleared(container, clickWindow)
               await sleep(Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250)))
               continue
             }
@@ -2858,11 +2876,15 @@ class Warehouse {
               ? `连续 ${uncertainStreak} 次点击都无法确认实物状态，交由上层跳过该木桶`
               : '该槽位取物失败，尝试下一槽位'
           })
-          await this.ensureWindowCursorCleared(container)
+          if (error?.recoveryRequired) {
+            error.uncertainTransfer = true
+            throw error
+          }
+          await this.ensureWindowCursorCleared(container, clickWindow)
           if (error?.uncertainTransfer) throw error
           break
         }
-        if (!(await this.ensureWindowCursorCleared(container))) break
+        if (!(await this.ensureWindowCursorCleared(container, clickWindow))) break
         planned += take
       }
 
@@ -2924,7 +2946,7 @@ class Warehouse {
     return Math.max(inventoryIncrease, windowIncrease)
   }
 
-  async ensureWindowCursorCleared (container) {
+  async ensureWindowCursorCleared (container, clickWindow = null) {
     if (!container.selectedItem) return true
     // 光标物品优先并回同类型未满堆（整份收得下才点），其次找空格
     const cursor = this.catalog.fromPrismarineItem(container.selectedItem)
@@ -2932,7 +2954,8 @@ class Warehouse {
     if (destSlot === null) destSlot = this.firstEmptyWindowInventorySlot(container)
     if (destSlot === null) return false
     try {
-      await this.bot.clickWindow(destSlot, 0, 0)
+      if (clickWindow) await clickWindow(destSlot, 0, 0)
+      else await this.bot.clickWindow(destSlot, 0, 0)
     } catch {
       return false
     }
@@ -2962,19 +2985,24 @@ class Warehouse {
     }
   }
 
-  async moveContainerSlotToInventory (container, sourceSlot) {
+  async moveContainerSlotToInventory (container, sourceSlot, clickWindow = null) {
     const sourceItem = container.slots[sourceSlot]
     if (!sourceItem) throw new Error(`容器槽位 ${sourceSlot} 上没有物品，无法取物`)
     // 整堆搬运优先并入背包里同类型未满堆（余量收得下整份时左键点上去即全部合并）
     const destSlot = this.withdrawDestinationSlot(container, sourceItem, Number(sourceItem.count || 0))
     if (destSlot === null) throw new Error('机器人背包没有空槽，无法取物')
 
+    if (clickWindow) {
+      await clickWindow(sourceSlot, 0, 0)
+      await clickWindow(destSlot, 0, 0)
+      return
+    }
     await this.bot.clickWindow(sourceSlot, 0, 0)
     await sleep(Math.max(0, Number(this.config.timing?.containerClickIntervalMs ?? 50)))
     await this.bot.clickWindow(destSlot, 0, 0)
   }
 
-  async movePartialContainerSlotToInventory (container, sourceSlot, count, options = {}) {
+  async movePartialContainerSlotToInventory (container, sourceSlot, count, clickWindow = null) {
     const sourceItem = container.slots[sourceSlot]
     if (!sourceItem) throw new Error(`容器槽位 ${sourceSlot} 上没有物品，无法拆分取物`)
     // 右键逐个放入同类型半堆同样是合并语义：优先并堆，没有能整份收下的半堆再开新格
@@ -2982,24 +3010,25 @@ class Warehouse {
     if (destSlot === null) throw new Error('机器人背包没有空槽，无法拆分取物')
     const intervalMs = Math.max(0, Number(this.config.timing?.containerClickIntervalMs ?? 50))
     const target = container.slots[destSlot]
-    const fillStack = options.requireServerEvidence && target &&
+    const fillStack = Boolean(clickWindow) && target &&
       (target.stackSize || this.catalog.getStackSize(`minecraft:${target.name}`)) - target.count === count
 
-    await this.bot.clickWindow(sourceSlot, 0, 0)
-    await sleep(intervalMs)
+    const click = clickWindow || ((slot, mouseButton, mode) => this.bot.clickWindow(slot, mouseButton, mode))
+    await click(sourceSlot, 0, 0)
+    if (!clickWindow) await sleep(intervalMs)
     if (fillStack) {
       // A left click fills only the target's free space. Return the rest to
       // its source below, preserving exact quantities without per-item clicks.
-      await this.bot.clickWindow(destSlot, 0, 0)
-      await sleep(intervalMs)
+      await click(destSlot, 0, 0)
+      if (!clickWindow) await sleep(intervalMs)
     } else {
       for (let i = 0; i < count; i++) {
-        await this.bot.clickWindow(destSlot, 1, 0)
-        if (intervalMs > 0) await sleep(intervalMs)
+        await click(destSlot, 1, 0)
+        if (!clickWindow && intervalMs > 0) await sleep(intervalMs)
       }
     }
-    await this.bot.clickWindow(sourceSlot, 0, 0)
-    await sleep(intervalMs)
+    await click(sourceSlot, 0, 0)
+    if (!clickWindow) await sleep(intervalMs)
     if (container.selectedItem) {
       throw new Error(`拆分取物后鼠标仍持有 ${container.selectedItem.name || '物品'} x${container.selectedItem.count || 0}`)
     }

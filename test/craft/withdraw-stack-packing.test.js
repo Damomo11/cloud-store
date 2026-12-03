@@ -1,5 +1,6 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
+const { EventEmitter } = require('node:events')
 const Warehouse = require('../../src/warehouse')
 const ItemCatalog = require('../../src/itemCatalog')
 const { DEFAULT_CONFIG } = require('../../src/config')
@@ -15,11 +16,39 @@ function fixture () {
   const window = windows.createWindow(7, 'minecraft:generic_9x3', 'Barrel')
   const inventory = windows.createWindow(0, 'minecraft:inventory', 'Inventory')
   const clicks = []
-  const bot = { username: 'CraftBot', inventory, clickWindow: async (slot, mouseButton, mode) => {
-    clicks.push({ slot, mouseButton, mode })
+  const accept = (slot, mouseButton, mode) => {
     window.acceptClick({ slot, mouseButton, mode, item: window.slots[slot] })
     for (let index = 0; index < 36; index++) inventory.updateSlot(9 + index, window.slots[window.inventoryStart + index])
-  } }
+  }
+  const client = new EventEmitter()
+  const bot = {
+    username: 'CraftBot',
+    inventory,
+    currentWindow: window,
+    registry: catalog.mcData,
+    supportFeature: name => catalog.mcData.supportFeature(name),
+    _client: client,
+    clickWindow: async (slot, mouseButton, mode) => {
+      clicks.push({ slot, mouseButton, mode })
+      accept(slot, mouseButton, mode)
+    }
+  }
+  let stateId = 0
+  client.write = (name, packet) => {
+    if (name === 'close_window') {
+      bot.currentWindow = null
+      return
+    }
+    assert.equal(name, 'window_click')
+    clicks.push({ slot: packet.slot, mouseButton: packet.mouseButton, mode: packet.mode })
+    accept(packet.slot, packet.mouseButton, packet.mode)
+    client.emit('window_items', {
+      windowId: window.id,
+      stateId: ++stateId,
+      items: window.slots.map(Item.toNotch),
+      carriedItem: Item.toNotch(window.selectedItem)
+    })
+  }
   const warehouse = new Warehouse(bot, {}, catalog, config)
   const make = (name, count) => new Item(catalog.mcData.itemsByName[name].id, count)
   const key = name => catalog.fromPrismarineItem(make(name, 1)).itemKey
