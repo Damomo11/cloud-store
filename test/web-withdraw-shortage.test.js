@@ -68,6 +68,7 @@ test('withdraw planning endpoint returns a read-only shortage plan and active sn
     assert.equal(response.body.shortage[0].missing, 3)
     assert.equal(response.body.craft[0].status, 'unavailable')
     assert.equal(response.body.active, null)
+    assert.equal(response.body.ownActive, null)
     assert.equal(calls.length, 1)
     assert.equal(calls[0][1], 'player-1')
   } finally {
