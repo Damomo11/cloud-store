@@ -485,6 +485,87 @@ class Warehouse {
     return { stopReason, deposited: this.mergeItems(deposited) }
   }
 
+  summarizeCraftSnapshotItems (items = []) {
+    return items.map(item => ({
+      itemId: item.itemId || item.name || 'unknown',
+      amount: Number(item.amount || item.count || 0),
+      fingerprint: item.itemKey ? shortKey(item.itemKey) : null
+    }))
+  }
+
+  stabilizeCraftSnapshotMirror (snapshot) {
+    const staleCursor = this.bot.inventory.selectedItem || null
+    const sameWindow = !this.bot.currentWindow || this.bot.currentWindow === snapshot?.container
+    // readServerContainer only succeeds after an independent full packet shows
+    // the server cursor is empty. Mineflayer does not mirror carriedItem on
+    // close, so clear only that now-proven-stale local cursor.
+    if (staleCursor && sameWindow) this.bot.inventory.selectedItem = null
+    if (snapshot?.container?.selectedItem) snapshot.container.selectedItem = null
+    if (this.bot.currentWindow === snapshot?.container && snapshot.container) this.closeContainerQuietly(snapshot.container)
+    return staleCursor && sameWindow ? staleCursor : null
+  }
+
+  craftSnapshotDiagnostics ({ chest, attempt, snapshot, expectedChest = null, expectedPlayer = null, staleCursor = null }) {
+    const localPlayer = this.catalog.aggregatePrismarineItems(this.bot.inventory.items())
+    const specialSlots = []
+    for (const slot of [0, 1, 2, 3, 4]) {
+      const item = this.bot.inventory.slots?.[slot]
+      if (item) specialSlots.push({ slot, ...this.summarizeCraftSnapshotItems([{
+        itemId: item.name,
+        amount: item.count,
+        itemKey: this.catalog.fromPrismarineItem(item).itemKey
+      }])[0] })
+    }
+    const checks = {
+      recordedChestMatches: expectedChest === null ? null : this.sameCraftChestSlots(snapshot.chestSlots, expectedChest),
+      expectedPlayerMatches: expectedPlayer === null ? null : this.sameCraftItems(snapshot.playerItems, expectedPlayer),
+      localPlayerMatches: this.sameCraftItems(snapshot.playerItems, localPlayer),
+      windowClosed: !this.bot.currentWindow,
+      cursorEmpty: !this.bot.inventory.selectedItem,
+      specialSlotsEmpty: specialSlots.length === 0
+    }
+    const reasons = []
+    if (checks.recordedChestMatches === false) reasons.push('recorded_chest_mismatch')
+    if (checks.expectedPlayerMatches === false) reasons.push('expected_player_mismatch')
+    if (!checks.localPlayerMatches) reasons.push('local_player_mismatch')
+    if (!checks.windowClosed) reasons.push('window_still_open')
+    if (!checks.cursorEmpty) reasons.push('local_cursor_nonempty')
+    if (!checks.specialSlotsEmpty) reasons.push('crafting_slots_nonempty')
+    return {
+      chest: this.describeChest(chest),
+      attempt,
+      reasons,
+      checks,
+      serverCursorEmpty: true,
+      staleCursorCleared: Boolean(staleCursor),
+      staleCursor: staleCursor
+        ? this.summarizeCraftSnapshotItems([{
+            itemId: staleCursor.name,
+            amount: staleCursor.count,
+            itemKey: this.catalog.fromPrismarineItem(staleCursor).itemKey
+          }])[0]
+        : null,
+      recordedChest: expectedChest === null ? null : this.summarizeCraftSnapshotItems(expectedChest),
+      serverChest: this.summarizeCraftSnapshotItems(snapshot.chestSlots),
+      expectedPlayer: expectedPlayer === null ? null : this.summarizeCraftSnapshotItems(expectedPlayer),
+      serverPlayer: this.summarizeCraftSnapshotItems(snapshot.playerItems),
+      localPlayer: this.summarizeCraftSnapshotItems(localPlayer),
+      specialSlots
+    }
+  }
+
+  snapshotMismatchMessage (scope, reasons) {
+    const labels = {
+      recorded_chest_mismatch: '木桶服务器内容与本次已确认记录不一致',
+      expected_player_mismatch: '服务端背包与点击前背包不一致',
+      local_player_mismatch: '本地背包镜像与服务端背包不一致',
+      window_still_open: '容器窗口未关闭',
+      local_cursor_nonempty: '本地光标仍残留物品',
+      crafting_slots_nonempty: '玩家合成格仍有物品'
+    }
+    return `${scope}（${reasons.map(reason => labels[reason] || reason).join('；')}）。`
+  }
+
   async verifyCraftContainer (chest) {
     try {
       // 桶可能正被其它 bot 的并行存入租用（锁外放物品段）；等租约放掉
@@ -493,14 +574,28 @@ class Warehouse {
       const expectedChest = this.db.listChestSlots().filter(row => row.chestId === chest.chestId && row.slot !== null)
         .map(row => ({ slot: row.slot, itemKey: row.itemKey, amount: row.amount }))
       const expectedPlayer = this.catalog.aggregatePrismarineItems(this.bot.inventory.items())
-      const snapshot = await readServerContainer(this, chest, this.catalog, this.bot, { validateOffhand: true })
-      this.db.replaceChestSlots(chest.chestId, snapshot.chestSlots)
-      const localPlayer = this.catalog.aggregatePrismarineItems(this.bot.inventory.items())
-      if (!this.sameCraftChestSlots(snapshot.chestSlots, expectedChest) || !this.sameCraftItems(snapshot.playerItems, expectedPlayer) ||
-        !this.sameCraftItems(snapshot.playerItems, localPlayer) || this.bot.currentWindow || this.bot.inventory.selectedItem ||
-        this.bot.inventory.slots?.slice(0, 5).some(Boolean)) {
-        throw new Error('取存后的服务端箱子或背包快照与预测结果不一致，等待合成恢复。')
+      let snapshot
+      let diagnostics
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        snapshot = await readServerContainer(this, chest, this.catalog, this.bot, { validateOffhand: true })
+        const staleCursor = this.stabilizeCraftSnapshotMirror(snapshot)
+        diagnostics = this.craftSnapshotDiagnostics({ chest, attempt, snapshot, expectedChest, expectedPlayer, staleCursor })
+        if (!diagnostics.reasons.length) break
+        this.trace('deposit', 'craft_container_snapshot_mismatch', {
+          ...diagnostics,
+          decision: attempt < 2 && diagnostics.reasons.length === 1 && diagnostics.reasons[0] === 'local_player_mismatch'
+            ? '首次快照只发现本地背包镜像滞后，重读本次木桶一次'
+            : '快照差异不能安全自动消除，停止并交给合成恢复'
+        })
+        const retryable = attempt < 2 && diagnostics.reasons.length === 1 && diagnostics.reasons[0] === 'local_player_mismatch'
+        if (!retryable) {
+          const error = new Error(this.snapshotMismatchMessage('取存后的服务端箱子或背包快照与预测结果不一致，等待合成恢复', diagnostics.reasons))
+          error.craftSnapshotDiagnostics = diagnostics
+          throw error
+        }
+        await sleep(Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250)))
       }
+      this.db.replaceChestSlots(chest.chestId, snapshot.chestSlots)
     } catch (error) {
       error.uncertainTransfer = true
       throw error
@@ -508,14 +603,34 @@ class Warehouse {
   }
 
   async refreshUnconfirmedCraftReturn (chest) {
-    const snapshot = await readServerContainer(this, chest, this.catalog, this.bot, { validateOffhand: true })
-    const localPlayer = this.catalog.aggregatePrismarineItems(this.bot.inventory.items())
-    if (!this.sameCraftItems(snapshot.playerItems, localPlayer) || this.bot.currentWindow || this.bot.inventory.selectedItem ||
-      this.bot.inventory.slots?.slice(0, 5).some(Boolean)) {
-      throw new Error('合成回库复核的服务端背包快照与当前背包不一致。')
+    try {
+      let snapshot
+      let diagnostics
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        snapshot = await readServerContainer(this, chest, this.catalog, this.bot, { validateOffhand: true })
+        const staleCursor = this.stabilizeCraftSnapshotMirror(snapshot)
+        diagnostics = this.craftSnapshotDiagnostics({ chest, attempt, snapshot, staleCursor })
+        if (!diagnostics.reasons.length) break
+        this.trace('deposit', 'pending_return_snapshot_mismatch', {
+          ...diagnostics,
+          decision: attempt < 2 && diagnostics.reasons.length === 1 && diagnostics.reasons[0] === 'local_player_mismatch'
+            ? '首次快照只发现本地背包镜像滞后，重读待复核木桶一次'
+            : '快照差异不能安全自动消除，保留待复核状态'
+        })
+        const retryable = attempt < 2 && diagnostics.reasons.length === 1 && diagnostics.reasons[0] === 'local_player_mismatch'
+        if (!retryable) {
+          const error = new Error(this.snapshotMismatchMessage('合成回库复核的服务端背包快照与当前背包不一致', diagnostics.reasons))
+          error.craftSnapshotDiagnostics = diagnostics
+          throw error
+        }
+        await sleep(Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250)))
+      }
+      this.noteChestMutation(chest.chestId)
+      this.db.replaceChestSlots(chest.chestId, snapshot.chestSlots)
+    } catch (error) {
+      error.uncertainTransfer = true
+      throw error
     }
-    this.noteChestMutation(chest.chestId)
-    this.db.replaceChestSlots(chest.chestId, snapshot.chestSlots)
   }
 
   // Reuse the already confirmed craft barrel window when every piece of
