@@ -8,15 +8,24 @@ function createConfirmedDepositor (warehouse, check = () => {}, container, emitD
   if (!container?.type?.match(/^minecraft:generic_9x[1-6]$/) ||
     container.inventoryEnd - container.inventoryStart !== 36 || container.slots?.length !== container.inventoryEnd) return null
   const { bot, catalog, config } = warehouse
+  // 他 bot 任务占用放行：登记给其他 bot 的容器格在确认比对中豁免（窗口增量与
+  // accept 整窗比对两处都跳过）；chestId 未传（如打包回存）时保持全严格。
+  // inventoryStart 取自当前放货窗口（activeWindow 随每次调用更新）。
+  let activeWindow = container
+  const foreignSlot = options.chestId
+    ? index => index < (activeWindow?.inventoryStart ?? 27) && warehouse.isSlotLeasedByOther(options.chestId, index)
+    : null
   const click = createConfirmedWindowClicker(bot, catalog, config, emitDebug, {
     allowContainer: true,
-    resyncInvalidatedConfirmation: options.resyncInvalidatedConfirmation === true
+    resyncInvalidatedConfirmation: options.resyncInvalidatedConfirmation === true,
+    ...(foreignSlot ? { toleratedSlot: foreignSlot } : {})
   })
   if (!click) return null
   const normalized = value => value ? { itemKey: catalog.fromPrismarineItem(value).itemKey, amount: value.count } : null
   const equal = (a, b) => a?.itemKey === b?.itemKey && a?.amount === b?.amount
   return async (window, item) => {
     check()
+    activeWindow = window
     const key = catalog.fromPrismarineItem(item).itemKey
     const free = warehouse.containerFreeSpaceFor(window, key, item)
     if (free <= 0) return 0
@@ -41,6 +50,9 @@ function createConfirmedDepositor (warehouse, check = () => {}, container, emitD
           const a = before[index]
           const b = after[index]
           if (equal(a, b)) continue
+          // 他 bot 任务占用内的容器格：变化来自他 bot 的在途搬运，既不算本 bot
+          // 的落货增量也不因此拒绝；本 bot 预占给自己的落货格照常严格校验。
+          if (foreignSlot && foreignSlot(index)) continue
           if ((a && a.itemKey !== key) || !b || b.itemKey !== key || b.amount < (a?.amount || 0)) return false
           increase += b.amount - (a?.amount || 0)
         }

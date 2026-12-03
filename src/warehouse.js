@@ -325,12 +325,23 @@ class Warehouse {
         craftBatch: Boolean(options.craftBatch),
         routePosition: craftRoutePosition
       }
-      // 租约模式：选桶+登记租约在锁内（毫秒级，快），走位/开桶/放物品在
-      // 锁外（秒级，多只 bot 并行各存各的桶），写账+放租再回锁内。
+      // 任务占用预占模式：选桶+预登记桶内槽位占用在锁内（毫秒级，快），走位/
+      // 开桶/放物品在锁外（秒级，多只 bot 并行各存各的桶）。空槽与同 key 格都
+      // 可能被 shift-click 落货，一并预占；开窗后再按窗口实际内容同步换登记。
       const chest = options.barrelLease
         ? await this.withWarehouseLock(() => {
             const c = this.nextDepositChest(skipped, nextChestArgs)
-            if (c) this.leaseBarrel(c.chestId)
+            if (c) {
+              const candidates = this.depositLedgerCandidates(c.chestId)
+              this.leaseBarrelSlots(c.chestId, candidates.slots)
+              this.trace('deposit', 'deposit_slots_preoccupied', {
+                chest: this.describeChest(c),
+                slotCount: candidates.slots.length,
+                emptySlots: candidates.emptySlots,
+                sameKeySlots: candidates.sameKeySlots,
+                decision: `任务占用预占：登记空槽 ${candidates.emptySlots} 个 + 同 key 格 ${candidates.sameKeySlots} 个`
+              })
+            }
             return c
           })
         : this.nextDepositChest(skipped, nextChestArgs)
@@ -355,17 +366,48 @@ class Warehouse {
         emptySlots: chest.emptySlots,
         decision: `选择木桶 ${this.describeChest(chest)} 入库（同类可叠加 ${chest.sameItemFree}，空槽 ${chest.emptySlots}）`
       })
-      const container = await this.openContainerAt(chest)
+      let container = null
       let movedInChest = 0
       let returnEvidencePending = false
       let reopenAfterConfirmedClose = false
       const noSpaceKeys = new Set()
+      // 预占登记在选桶锁内，开窗在锁外（中间还有走位）：任何异常路径都必须放
+      // 占用，选桶之后的开窗→放货→刷账本整段包进同一个 try/finally。
       try {
+        container = await this.openContainerAt(chest)
+        if (options.barrelLease) {
+          // 开窗后按窗口实际内容重算候选占用格子，同步换登记（release +
+          // re-lease 之间不许有 await，防止别的 bot 抢先登记同一批格子）。
+          let candidates = this.depositWindowCandidates(container)
+          this.releaseBarrelSlots(chest.chestId)
+          this.leaseBarrelSlots(chest.chestId, candidates.slots)
+          this.trace('deposit', 'deposit_slots_preoccupied', {
+            chest: this.describeChest(chest),
+            slotCount: candidates.slots.length,
+            emptySlots: candidates.emptySlots,
+            sameKeySlots: candidates.sameKeySlots,
+            decision: `开窗后按实际窗口重算任务占用：空槽 ${candidates.emptySlots} 个 + 同 key 格 ${candidates.sameKeySlots} 个`
+          })
+          if (await this.waitBarrelSlotsFree(chest.chestId, candidates.slots)) {
+            // 等待期间他 bot 可能已搬动窗口内容：关窗重开一次并按新窗口重算
+            // （单次，不循环）；重开后仍见占用则按闯入语义照常放货。
+            this.closeContainerQuietly(container)
+            await sleep(Math.max(0, Number(this.config.timing.containerSettleMs ?? 250)))
+            container = await this.openContainerAt(chest)
+            candidates = this.depositWindowCandidates(container)
+            this.releaseBarrelSlots(chest.chestId)
+            this.leaseBarrelSlots(chest.chestId, candidates.slots)
+            await this.waitBarrelSlotsFree(chest.chestId, candidates.slots)
+          }
+        }
         if (options.craftBatch) options.check?.()
         const emitDebug = options.onCraftDepositDebug && ((event, details) => options.onCraftDepositDebug(event, { ...details, chestId: chest.chestId }))
         const confirmedDeposit = options.requireServerEvidence
           ? createConfirmedDepositor(this, options.check, container, emitDebug, {
-              resyncInvalidatedConfirmation: options.craftBatch === true
+              resyncInvalidatedConfirmation: options.craftBatch === true,
+              // 本桶 chestId：确认放行按任务占用判定他 bot 的容器格（每个桶
+              // 新建 depositor 是现状，构造时该桶已确定）。
+              chestId: chest.chestId
             })
           : null
         let progress = true
@@ -443,13 +485,16 @@ class Warehouse {
           if (reopenAfterConfirmedClose) break
         }
         if (options.barrelLease) {
-          await this.withWarehouseLock(() => this.refreshChestSnapshot(chest, container))
+          // 先等他 bot 的任务占用解除（超时闯入），防止把他 bot 的在途物品刷
+          // 进本桶账本；DB 写是同步原子的，不再进全局锁。
+          await this.waitBarrelSlotsFree(chest.chestId, [], 2000)
+          this.refreshChestSnapshot(chest, container)
         } else {
           this.refreshChestSnapshot(chest, container)
         }
       } finally {
         this.closeContainerQuietly(container)
-        if (options.barrelLease) this.releaseBarrel(chest.chestId)
+        if (options.barrelLease) this.releaseBarrelSlots(chest.chestId)
       }
 
       if (craftVisited && (!reopenAfterConfirmedClose || !this.bot.inventory.items().length)) {
@@ -776,6 +821,53 @@ class Warehouse {
       await sleep(200)
     }
     return sawForeignBlock
+  }
+
+  // 存货预占（账本侧）：候选占用格子 = 该桶的空槽 ∪ 同 key 格。shift-click
+  // 落货只会落进这两类格子，开窗前先按账本全部预登记给本 bot（选桶锁内调用）。
+  depositLedgerCandidates (chestId) {
+    const containerSlots = this.config.warehouse?.containerSlots || 27
+    const depositKeys = new Set(this.catalog.aggregatePrismarineItems(this.bot.inventory.items())
+      .map(item => item.itemKey))
+    const used = new Set()
+    const sameKey = new Set()
+    for (const row of this.db.listChestSlots()) {
+      if (row.chestId !== chestId || !Number.isInteger(row.slot) || row.slot < 0 || row.slot >= containerSlots) continue
+      used.add(row.slot)
+      if (depositKeys.has(row.itemKey)) sameKey.add(row.slot)
+    }
+    const slots = []
+    let emptySlots = 0
+    for (let slot = 0; slot < containerSlots; slot++) {
+      if (used.has(slot)) continue
+      slots.push(slot)
+      emptySlots++
+    }
+    for (const slot of sameKey) slots.push(slot)
+    return { slots, emptySlots, sameKeySlots: sameKey.size }
+  }
+
+  // 存货预占（窗口侧）：开窗后按实际窗口内容重算候选占用格子 = 空槽 ∪ 同 key 格。
+  depositWindowCandidates (container) {
+    const depositKeys = new Set(this.catalog.aggregatePrismarineItems(this.bot.inventory.items())
+      .map(item => item.itemKey))
+    const start = Number(container?.inventoryStart)
+    const slots = []
+    let emptySlots = 0
+    let sameKeySlots = 0
+    if (Array.isArray(container?.slots) && Number.isInteger(start)) {
+      for (let slot = 0; slot < start; slot++) {
+        const item = container.slots[slot]
+        if (!item) {
+          slots.push(slot)
+          emptySlots++
+        } else if (depositKeys.has(this.catalog.fromPrismarineItem(item).itemKey)) {
+          slots.push(slot)
+          sameKeySlots++
+        }
+      }
+    }
+    return { slots, emptySlots, sameKeySlots }
   }
 
   nextDepositChest (skipped = new Set(), options = {}) {
