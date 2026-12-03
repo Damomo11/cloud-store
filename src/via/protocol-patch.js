@@ -114,7 +114,7 @@ const NEW_COMPONENT_TYPES = {
   sign_text_front: 'SignText263',
   sign_text_back: 'SignText263',
   waxed: 'void',
-  'cushion/color': 'varint', // 注意组件真名带斜杠（Via identifiers 解码），键必须一致
+  'cushion/color': 'DyeColor', // 注意组件真名带斜杠（Via identifiers 解码），与 shulker/color 等同用 DyeColor 映射
   attack_animation: ['container', [{ name: 'type', type: 'varint' }, { name: 'duration', type: 'varint' }]],
   interact_animation: ['container', [{ name: 'type', type: 'varint' }, { name: 'duration', type: 'varint' }]]
 }
@@ -438,8 +438,11 @@ function patchFieldTypes (protocol) {
   // bot 若使用 spectate 需自行做 +1 映射（目前代码没用）。
   const spectate = playServer.packet_spectator_action
   if (spectate && Array.isArray(spectate[1])) {
-    const spectateTarget = spectate[1].find(f => f.name === 'target')
-    if (spectateTarget) spectateTarget.type = 'varint'
+    const spectateTarget = spectate[1].find(f => f.name === 'target' || f.name === 'entityId')
+    if (spectateTarget) {
+      spectateTarget.name = 'target'
+      spectateTarget.type = 'varint'
+    }
   }
 
   // 26.3：serverbound update_sign = [pos, 4×string, slot varint]（isFrontText bool 移除、尾部变 slot）。
