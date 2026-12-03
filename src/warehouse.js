@@ -561,7 +561,7 @@ class Warehouse {
     return staleCursor && sameWindow ? staleCursor : null
   }
 
-  craftSnapshotDiagnostics ({ chest, attempt, snapshot, expectedChest = null, expectedPlayer = null, staleCursor = null }) {
+  craftSnapshotDiagnostics ({ chest, attempt, snapshot, expectedChest = null, expectedPlayer = null, staleCursor = null, ignoreSlots = null }) {
     const localPlayer = this.catalog.aggregatePrismarineItems(this.bot.inventory.items())
     const specialSlots = []
     for (const slot of [0, 1, 2, 3, 4]) {
@@ -573,7 +573,9 @@ class Warehouse {
       }])[0] })
     }
     const checks = {
-      recordedChestMatches: expectedChest === null ? null : this.sameCraftChestSlots(snapshot.chestSlots, expectedChest),
+      // ignoreSlots：他 bot 任务占用的格子放行（占用 bot 对这些格子负责），
+      // 默认 null = 全槽严格比对（合成回库复核等调用方行为不变）。
+      recordedChestMatches: expectedChest === null ? null : this.sameCraftChestSlots(snapshot.chestSlots, expectedChest, ignoreSlots),
       expectedPlayerMatches: expectedPlayer === null ? null : this.sameCraftItems(snapshot.playerItems, expectedPlayer),
       localPlayerMatches: this.sameCraftItems(snapshot.playerItems, localPlayer),
       windowClosed: !this.bot.currentWindow,
@@ -627,15 +629,30 @@ class Warehouse {
       // 桶可能正被其它 bot 的并行存入租用（锁外放物品段）；等租约放掉
       // 再取权威快照对账，避免把"别人正在放"的中间状态当成不一致。
       await this.waitBarrelLeaseRelease(chest.chestId)
+      // 他 bot 的任务占用（槽位级）通常几秒内解除：对账前等一下；超时闯入
+      // （与桶级租约的闯入语义一致），残余偏差由下方 ignoreSlots 放行兜住。
+      await this.waitBarrelSlotsFree(chest.chestId, [], 8000)
       const expectedChest = this.db.listChestSlots().filter(row => row.chestId === chest.chestId && row.slot !== null)
         .map(row => ({ slot: row.slot, itemKey: row.itemKey, amount: row.amount }))
       const expectedPlayer = this.catalog.aggregatePrismarineItems(this.bot.inventory.items())
       let snapshot
       let diagnostics
+      let ignoreSlots = new Set()
       for (let attempt = 1; attempt <= 2; attempt++) {
         snapshot = await readServerContainer(this, chest, this.catalog, this.bot, { validateOffhand: true })
         const staleCursor = this.stabilizeCraftSnapshotMirror(snapshot)
-        diagnostics = this.craftSnapshotDiagnostics({ chest, attempt, snapshot, expectedChest, expectedPlayer, staleCursor })
+        // 本时刻他 bot 登记任务占用的格子：证据比对放行（变化归占用的 bot 负责），
+        // 账本替换时也保留这些格子的 DB 旧记录不被本快照覆盖。
+        ignoreSlots = new Set()
+        for (let slot = 0; slot < this.expectedContainerSlots(); slot++) {
+          if (this.isSlotLeasedByOther(chest.chestId, slot)) ignoreSlots.add(slot)
+        }
+        if (ignoreSlots.size) this.trace('deposit', 'craft_verify_foreign_slots_ignored', {
+          chest: this.describeChest(chest),
+          slots: [...ignoreSlots],
+          decision: `证据复核放行他 bot 任务占用的 ${ignoreSlots.size} 个格子，不参与本 bot 对账且账本保留其旧记录`
+        })
+        diagnostics = this.craftSnapshotDiagnostics({ chest, attempt, snapshot, expectedChest, expectedPlayer, staleCursor, ignoreSlots })
         if (!diagnostics.reasons.length) break
         this.trace('deposit', 'craft_container_snapshot_mismatch', {
           ...diagnostics,
@@ -651,7 +668,19 @@ class Warehouse {
         }
         await sleep(Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250)))
       }
-      this.db.replaceChestSlots(chest.chestId, snapshot.chestSlots)
+      // 整桶替换账本前，把他 bot 任务占用的格子用 DB 旧记录补回：这些格子正被
+      // 占用的 bot 搬运，快照里只是它的在途中间状态，直接覆盖会把他 bot 的物品
+      // 记丢/记多；保留旧记录，占用的 bot 任务结束会按自己的实测刷新该桶。
+      // DB 行只有 slot/itemKey/amount，补全物品档案字段（与 replaceChestSlots
+      // 的 upsertItem 入参形状一致）后再拼回。
+      if (ignoreSlots.size) {
+        const foreignRows = expectedChest.filter(row => ignoreSlots.has(row.slot))
+          .map(row => ({ ...this.db.getItemByKey(row.itemKey), ...row }))
+        this.db.replaceChestSlots(chest.chestId,
+          snapshot.chestSlots.filter(row => !ignoreSlots.has(row.slot)).concat(foreignRows))
+      } else {
+        this.db.replaceChestSlots(chest.chestId, snapshot.chestSlots)
+      }
     } catch (error) {
       error.uncertainTransfer = true
       throw error
@@ -711,7 +740,21 @@ class Warehouse {
     }
     const botMatches = this.sameCraftItems(reopened.playerItems, closedPlayer) &&
       this.sameCraftItems(reopened.playerItems, this.catalog.aggregatePrismarineItems(this.bot.inventory.items()))
-    const matches = local && this.sameCraftChestSlots(reopened.chestSlots, local.chestSlots) &&
+    // 他 bot 任务占用的格子不参与重开比对：占用 bot 正在搬运自己的格子，中间
+    // 状态不代表账实错位；本 bot 自己占用的格子照常严格（isSlotLeasedByOther 排除自己）。
+    const foreignSlots = new Set()
+    const chestSlotCount = Number.isInteger(reopened.container?.inventoryStart)
+      ? reopened.container.inventoryStart
+      : this.expectedContainerSlots()
+    for (let slot = 0; slot < chestSlotCount; slot++) {
+      if (this.isSlotLeasedByOther(chest.chestId, slot)) foreignSlots.add(slot)
+    }
+    if (foreignSlots.size) this.trace('open', 'craft_reopen_foreign_slots_ignored', {
+      chest: this.describeChest(chest),
+      slots: [...foreignSlots],
+      decision: `重开窗口比对放行他 bot 任务占用的 ${foreignSlots.size} 个格子，不参与本 bot 比对`
+    })
+    const matches = local && this.sameCraftChestSlots(reopened.chestSlots, local.chestSlots, foreignSlots) &&
       this.sameCraftItems(reopened.playerItems, local.playerItems) && botMatches &&
       !reopened.container.selectedItem && !this.bot.inventory.selectedItem &&
       !this.bot.inventory.slots?.slice(0, 5).some(Boolean)
@@ -725,8 +768,14 @@ class Warehouse {
     return reopened
   }
 
-  sameCraftChestSlots (left, right) {
-    const entries = values => JSON.stringify(values.map(value => [value.slot, value.itemKey, value.amount]).sort((a, b) => a[0] - b[0]))
+  // ignoreSlots（可选）：两侧同为"他 bot 登记任务占用"的桶内格子不参与比对。
+  // 一个格子被某 bot 登记任务占用 = 该格子的变化归它负责、是有主的，不算本 bot
+  // 的账实错位；两侧同过滤保证缺条目/多条目都不触发误报。默认 null = 全槽严格比对。
+  sameCraftChestSlots (left, right, ignoreSlots = null) {
+    const ignored = ignoreSlots && ignoreSlots.size ? ignoreSlots : null
+    const entries = values => JSON.stringify((ignored
+      ? values.filter(value => !ignored.has(value.slot))
+      : values).map(value => [value.slot, value.itemKey, value.amount]).sort((a, b) => a[0] - b[0]))
     return entries(left) === entries(right)
   }
 
@@ -1380,13 +1429,12 @@ class Warehouse {
           hop: missingBarrelHops,
           decision: `定位到木桶 ${this.describeChest(chest)}（账本 ${group.recordedAmount} 个），走去打开`
         })
-        // 开桶前等他 bot 的独占租约（存货/合成证据）放租。散装取货不再整桶
-        // 独占：窗口内容确认后只对目标物品所在格子登记任务占用，多只 bot
-        // 可在同一桶并行取不同物品；任务结束即解除（异常路径在 finally 放租）。
-        // requireServerEvidence（合成取料）走全窗对 DB 比对，必须整桶独占，
-        // 维持原有 waitBarrelLeaseRelease + leaseBarrel + releaseBarrel 行为。
+        // 开桶前等他 bot 的整桶独占租约（存货预占确认段/异常回存
+        // dumpInventoryItemsToChest 等仍是独占）放租。散装取货（含证据路径）
+        // 不再整桶独占：窗口内容确认后只对目标物品所在格子登记任务占用，
+        // 多只 bot 可在同一桶并行取不同物品；任务结束即解除（异常路径在
+        // finally 放租）。证据路径的三方比对放行他 bot 占用的格子。
         await this.waitBarrelLeaseRelease(chestId)
-        if (options.requireServerEvidence) this.leaseBarrel(chestId)
         let container
         let transferAttempted = false
         try {
@@ -1403,7 +1451,19 @@ class Warehouse {
               ...this.catalog.fromPrismarineItem(item), slot: item.slot, amount: item.count
             }))
             const windowPlayer = this.catalog.aggregatePrismarineItems(container.items())
-            if (!this.sameCraftChestSlots(snapshot.chestSlots, recorded) || !this.sameCraftChestSlots(snapshot.chestSlots, localChest) ||
+            // 三方比对时本 bot 还没登记自己的任务占用（登记在比对之后），此时
+            // 放行集合就是全部他 bot 占用的格子：那些格子的变化归占用的 bot
+            // 负责，不算本 bot 的账实错位。背包区比对不动（他 bot 不碰我们背包）。
+            const ignoreSlots = new Set()
+            for (let slot = 0; slot < (container.inventoryStart ?? this.expectedContainerSlots()); slot++) {
+              if (this.isSlotLeasedByOther(chestId, slot)) ignoreSlots.add(slot)
+            }
+            if (ignoreSlots.size) this.trace('open', 'craft_evidence_foreign_slots_ignored', {
+              chest: this.describeChest(chest),
+              slots: [...ignoreSlots],
+              decision: `三方证据比对放行他 bot 任务占用的 ${ignoreSlots.size} 个格子，不参与本 bot 比对`
+            })
+            if (!this.sameCraftChestSlots(snapshot.chestSlots, recorded, ignoreSlots) || !this.sameCraftChestSlots(snapshot.chestSlots, localChest, ignoreSlots) ||
               !this.sameCraftItems(snapshot.playerItems, windowPlayer) || !this.sameCraftItems(snapshot.playerItems, this.catalog.aggregatePrismarineItems(this.bot.inventory.items())) ||
               container.selectedItem || this.bot.currentWindow !== container) {
               this.closeContainerQuietly(container)
@@ -1452,11 +1512,11 @@ class Warehouse {
             continue
           }
           // 任务占用：收集窗口里所有装着目标物品的格子，等他 bot 的独占租约
-          // 与这些格子的任务占用都解除后再登记给本 bot。等待期间他 bot 可能已
-          // 搬动窗口内容，观察到过阻塞就关窗重开一次重新收集（复用上面的空窗
-          // 重开模式）；重读仍是空桶按服务器卡顿跳过，避免把空窗刷成空账本。
-          // requireServerEvidence 路径整桶独占，不登记任务占用。
-          if (!options.requireServerEvidence) {
+          // 与这些格子的任务占用都解除后再登记给本 bot（证据路径比对通过后
+          // 也走同一段，只是把整桶独占换成桶内槽位级占用）。等待期间他 bot
+          // 可能已搬动窗口内容，观察到过阻塞就关窗重开一次重新收集（复用上
+          // 面的空窗重开模式）；重读仍是空桶按服务器卡顿跳过，避免把空窗刷成空账本。
+          {
             const collectTargetSlots = () => {
               const slots = []
               for (let slot = 0; slot < container.inventoryStart; slot++) {
@@ -1513,12 +1573,11 @@ class Warehouse {
           })
           transferAttempted = true
           const withdrawOptions = { ...options, confirmServerClicks: true }
-          if (!options.requireServerEvidence) {
-            // 确认点击放行他 bot 任务占用内的容器格：那些格子正被登记占用的
-            // 其他 bot 搬运，不参与本 bot 的整窗比对；背包区格子永远严格比对。
-            withdrawOptions.foreignSlotCheck = slotIndex =>
-              slotIndex < (container.inventoryStart ?? 27) && this.isSlotLeasedByOther(chestId, slotIndex)
-          }
+          // 确认点击放行他 bot 任务占用内的容器格：那些格子正被登记占用的
+          // 其他 bot 搬运（窗口会收到他们的中间状态更新），不参与本 bot 的
+          // 整窗比对；背包区格子永远严格比对。证据路径同样放行。
+          withdrawOptions.foreignSlotCheck = slotIndex =>
+            slotIndex < (container.inventoryStart ?? 27) && this.isSlotLeasedByOther(chestId, slotIndex)
           const moved = await this.tryWithdrawExactFrom(container, allocation.itemKey, toTake, group.slots.map(row => row.slot), withdrawOptions)
           if (moved > 0) {
             withdrawn.push({ ...itemInfo, amount: moved })
@@ -1606,8 +1665,8 @@ class Warehouse {
           throw error
         } finally {
           this.closeContainerQuietly(container)
-          if (options.requireServerEvidence) this.releaseBarrel(chestId)
-          else this.releaseBarrelSlots(chestId)
+          // 任务占用：证据路径与非证据路径统一按桶内槽位放租（未登记即空操作）。
+          this.releaseBarrelSlots(chestId)
         }
         if (options.requireServerEvidence && transferAttempted) await this.verifyCraftContainer(chest)
       }
@@ -1717,16 +1776,16 @@ class Warehouse {
         items: routeGroup.entries.map(entry => ({ item: entry.allocation.itemKey, amount: entry.remaining })),
         decision: '合成批次按当前位置路线合并同一木桶访问'
       })
-      // 桶级租约：合成批次逐桶开桶前等他 bot 放租并登记，处理完（含异常）在 finally 放租，
-      // 与取货 sweep 的桶级并行模式一致，多只 bot 的仓库操作互不阻塞。
+      // 先等他 bot 的整桶独占租约放租（异常回存等流程仍独占整桶）。合成批次取料
+      // 不再整桶独占：三方证据比对通过后只对本批要取物品所在格子登记"任务占用"，
+      // 多只 bot 可在同一桶并行取不同物品；处理完（含异常）在 finally 按桶解除
+      // 本 bot 的任务占用。
       await this.waitBarrelLeaseRelease(chest.chestId)
-      this.leaseBarrel(chest.chestId)
       let container
       let evidence
       let transferAttempted = false
+      let reopenedForSlotLease = false
       try {
-        const recorded = this.db.listChestSlots().filter(row => row.chestId === chest.chestId && Number.isInteger(row.slot))
-          .map(row => ({ slot: row.slot, itemKey: row.itemKey, amount: Number(row.amount) }))
         const openAttempt = async () => {
           let snapshot
           try {
@@ -1735,14 +1794,31 @@ class Warehouse {
             error.uncertainTransfer = true
             throw error
           }
+          // 每次开窗都取当下的账本记录做比对：等租重开期间他 bot 可能已按自己的
+          // 实测刷新过该桶账本，用开循环前的旧记录会把别人已入账的改动误判成账实错位。
+          const recorded = this.db.listChestSlots().filter(row => row.chestId === chest.chestId && Number.isInteger(row.slot))
+            .map(row => ({ slot: row.slot, itemKey: row.itemKey, amount: Number(row.amount) }))
           const localChest = this.containerContentItems(snapshot.container).map(item => ({
             ...this.catalog.fromPrismarineItem(item), slot: item.slot, amount: item.count
           }))
           const windowPlayer = this.catalog.aggregatePrismarineItems(snapshot.container.items())
+          // 三方比对放行他 bot 登记任务占用的格子：那些格子正被占用的 bot 搬运，
+          // 窗口里是它的在途中间状态，不算本 bot 的账实错位；本 bot 自己占用的格子
+          // 照常严格（isSlotLeasedByOther 排除自己）。背包区比对不动（他 bot 不碰我们背包）。
+          const ignoreSlots = new Set()
+          for (let slot = 0; slot < (snapshot.container.inventoryStart ?? this.expectedContainerSlots()); slot++) {
+            if (this.isSlotLeasedByOther(chest.chestId, slot)) ignoreSlots.add(slot)
+          }
+          if (ignoreSlots.size) this.trace('open', 'craft_route_foreign_slots_ignored', {
+            chest: this.describeChest(chest),
+            slots: [...ignoreSlots],
+            decision: `三方证据比对放行他 bot 任务占用的 ${ignoreSlots.size} 个格子，不参与本 bot 比对`
+          })
           return {
             snapshot,
-            recordedMatches: this.sameCraftChestSlots(snapshot.chestSlots, recorded),
-            chestMatches: this.sameCraftChestSlots(snapshot.chestSlots, localChest),
+            recorded,
+            recordedMatches: this.sameCraftChestSlots(snapshot.chestSlots, recorded, ignoreSlots),
+            chestMatches: this.sameCraftChestSlots(snapshot.chestSlots, localChest, ignoreSlots),
             playerMatches: this.sameCraftItems(snapshot.playerItems, windowPlayer),
             cleanWindow: !snapshot.container.selectedItem && this.bot.currentWindow === snapshot.container
           }
@@ -1766,7 +1842,7 @@ class Warehouse {
           attempt.snapshot.evidence?.dispose?.()
           this.closeContainerQuietly(attempt.snapshot.container)
           if (attempt.chestMatches && attempt.playerMatches && attempt.cleanWindow && !attempt.recordedMatches) {
-            const recordedItems = recorded.map(row => ({ ...this.db.getItemByKey(row.itemKey), ...row }))
+            const recordedItems = attempt.recorded.map(row => ({ ...this.db.getItemByKey(row.itemKey), ...row }))
             const itemDelta = (left, right) => {
               const rightTotals = new Map(this.mergeItems(right).map(item => [item.itemKey, item.amount]))
               return this.mergeItems(this.mergeItems(left).map(item => ({
@@ -1821,6 +1897,57 @@ class Warehouse {
         container = attempt.snapshot.container
         evidence = attempt.snapshot.evidence
 
+        // 任务占用（槽位级）：收集本批所有要取物品在窗口里的格子（多物品全收），
+        // 等他 bot 的独占租约与这些格子的任务占用都解除后再登记给本 bot（与散装
+        // 证据路径同一模式）。等待期间他 bot 可能已搬动窗口内容，观察到过阻塞就
+        // 关窗重开一次（证据随窗口重取），用新窗口重算放行格子与占用格子；重开后
+        // 某物品已不在桶里则跳过该物品，剩余量由批次收尾统一计入缺失，不静默少取。
+        {
+          const collectTargetSlots = () => {
+            const wanted = new Set(routeGroup.entries.map(entry => entry.allocation.itemKey))
+            const slots = []
+            for (let slot = 0; slot < container.inventoryStart; slot++) {
+              const item = container.slots[slot]
+              if (item && wanted.has(this.catalog.fromPrismarineItem(item).itemKey)) slots.push(slot)
+            }
+            return slots
+          }
+          const slotsLeaseWaitStart = Date.now()
+          let slotsToLease = collectTargetSlots()
+          if (await this.waitBarrelSlotsFree(chest.chestId, slotsToLease)) {
+            this.trace('open', 'craft_route_slots_lease_reread', {
+              chest: this.describeChest(chest),
+              slots: slotsToLease,
+              waitMs: Date.now() - slotsLeaseWaitStart,
+              decision: '等待目标格子放开期间观察到他 bot 的占用，关窗重开一次并重算比对与占用格子'
+            })
+            evidence?.dispose?.()
+            this.closeContainerQuietly(container)
+            attempt = await openAttempt()
+            if (!matched(attempt)) {
+              attempt.snapshot.evidence?.dispose?.()
+              this.closeContainerQuietly(attempt.snapshot.container)
+              const error = new Error('合成取料等租重开后服务端实物与背包记录仍不一致，等待人工核对。')
+              error.uncertainTransfer = true
+              throw error
+            }
+            container = attempt.snapshot.container
+            evidence = attempt.snapshot.evidence
+            slotsToLease = collectTargetSlots()
+            await this.waitBarrelSlotsFree(chest.chestId, slotsToLease)
+            reopenedForSlotLease = true
+          }
+          if (slotsToLease.length) {
+            this.leaseBarrelSlots(chest.chestId, slotsToLease)
+            this.trace('take', 'craft_route_slots_leased', {
+              chest: this.describeChest(chest),
+              slots: slotsToLease,
+              waitMs: Date.now() - slotsLeaseWaitStart,
+              decision: `任务占用已登记：本批物品槽位 [${slotsToLease.join(', ')}]，等待他 bot 解除耗时 ${Date.now() - slotsLeaseWaitStart}ms`
+            })
+          }
+        }
+
         for (const entry of routeGroup.entries) {
           if (entry.remaining <= 0) continue
           const ready = await this.reuseOrReopenCraftContainer(chest, container, evidence)
@@ -1828,6 +1955,18 @@ class Warehouse {
           evidence = ready.evidence
           const itemKey = entry.allocation.itemKey
           const available = this.countContainerItem(container, itemKey)
+          if (available === 0 && reopenedForSlotLease) {
+            // 等租重开后该物品已不在桶里：多半已被他 bot 取走并按实测刷新过账本，
+            // 不按证据严格比对报错；跳过该物品，剩余量由批次收尾统一计入缺失。
+            this.trace('decision', 'craft_route_item_taken_foreign', {
+              chest: this.describeChest(chest),
+              item: entry.itemInfo.displayName || itemKey,
+              keyTail: shortKey(itemKey),
+              recorded: entry.group.recordedAmount,
+              decision: '等租重开后该物品已不在桶里（疑被他 bot 取走），跳过该物品，剩余计入缺失'
+            })
+            continue
+          }
           if (available !== entry.group.recordedAmount) {
             const error = new Error('合成取料时箱子实物与记录不一致，等待人工核对。')
             error.uncertainTransfer = true
@@ -1836,7 +1975,15 @@ class Warehouse {
           const toTake = Math.min(entry.remaining, available)
           if (toTake <= 0) continue
           transferAttempted = true
-          const moved = await this.tryWithdrawExactFrom(container, itemKey, toTake, entry.group.slots.map(row => row.slot), options)
+          // 确认点击放行他 bot 任务占用内的容器格：那些格子正被登记占用的其他 bot
+          // 搬运（窗口会收到他们的中间状态更新），不参与本 bot 的整窗比对；背包区
+          // 格子永远严格比对。
+          const withdrawOptions = {
+            ...options,
+            foreignSlotCheck: slotIndex =>
+              slotIndex < (container.inventoryStart ?? 27) && this.isSlotLeasedByOther(chest.chestId, slotIndex)
+          }
+          const moved = await this.tryWithdrawExactFrom(container, itemKey, toTake, entry.group.slots.map(row => row.slot), withdrawOptions)
           if (moved > 0) {
             entry.remaining -= moved
             withdrawn.push({ ...entry.itemInfo, amount: moved })
@@ -1846,6 +1993,10 @@ class Warehouse {
           const ready = await this.reuseOrReopenCraftContainer(chest, container, evidence)
           container = ready.container
           evidence = ready.evidence
+          // 刷账本前先短暂等他 bot 的任务占用解除（最多 2 秒，闯入语义）：并行 bot
+          // 仍登记占用时可能还在桶内搬运（物品已上他光标，窗口里表现为被取走），
+          // 直接整桶替换账本会把他的在途物品记错；残余偏差由后续对账兜底。
+          await this.waitBarrelSlotsFree(chest.chestId, [], 2000)
           this.refreshChestSnapshot(chest, container)
         }
       } catch (error) {
@@ -1854,7 +2005,8 @@ class Warehouse {
       } finally {
         evidence?.dispose?.()
         if (this.bot.currentWindow === container) this.closeContainerQuietly(container)
-        this.releaseBarrel(chest.chestId)
+        // 任务占用：按桶解除本 bot 的槽位占用（本桶未登记过即空操作）。
+        this.releaseBarrelSlots(chest.chestId)
       }
     }
 
@@ -2303,7 +2455,11 @@ class Warehouse {
             let moved = await this.tryWithdrawExactFrom(quickWindow, allocation.itemKey, toTake, [], {
               confirmServerClicks: true, requireServerEvidence: Boolean(allocation.reservationContext?.sourceBox),
               quickSourceSlot: quickWindow.inventoryStart + sourceSlot - 9,
-              packStacks: Boolean(allocation.reservationContext?.sourceBox)
+              packStacks: Boolean(allocation.reservationContext?.sourceBox),
+              // 确认点击放行他 bot 任务占用的格子（用本桶 chestId；源盒外壳仍走
+              // quickSourceSlot 的严格外壳比对，光标与副手校验不经过这里）。
+              foreignSlotCheck: slotIndex =>
+                slotIndex < (quickWindow.inventoryStart ?? 27) && this.isSlotLeasedByOther(chest.chestId, slotIndex)
             })
             this.debug(`shulker extract open source=${sourceKey} available=${available} moved=${moved} remaining=${remaining}`)
             this.trace('take', 'shulker_take_result', {
@@ -2560,21 +2716,15 @@ class Warehouse {
   }
 
   async takeOneShulkerFromChest (chest, itemKey, preferredSlots = [], { lease = false } = {}) {
-    // 桶级租约：开桶前等他 bot 放租再登记，取完盒关窗后在 finally 放租。
-    if (lease) {
-      await this.waitBarrelLeaseRelease(chest.chestId)
-      this.leaseBarrel(chest.chestId)
-    }
-    let container
-    try {
-      container = await this.openContainerAt(chest)
-    } catch (error) {
-      if (lease) this.releaseBarrel(chest.chestId)
-      throw error
-    }
+    // 任务占用：开桶前先等他 bot 的整桶独占租约（异常回存 dumpInventoryItemsToChest
+    // 等仍是独占）放租。lease 模式不再整桶独占，只对源盒所在格子登记任务占用
+    // （桶内槽位级），多只 bot 可在同一桶并行取不同盒子；异常路径在 finally 放租。
+    if (lease) await this.waitBarrelLeaseRelease(chest.chestId)
     const occupied = new Set()
+    let container = null
     let moved = 0
     try {
+      container = await this.openContainerAt(chest)
       const available = this.countContainerItem(container, itemKey)
       this.trace('open', 'shulker_source_barrel_open', {
         chest: this.describeChest(chest),
@@ -2586,20 +2736,75 @@ class Warehouse {
           : '打开木桶：里面没有该源盒'
       })
       if (available <= 0) {
+        // 刷账本前先等他 bot 的任务占用解除（超时闯入）：防止把他 bot 的在途物品记进本桶快照。
+        if (lease) await this.waitBarrelSlotsFree(chest.chestId, [], 2000)
         this.refreshChestSnapshot(chest, container)
         return null
+      }
+      // 任务占用：定位窗口里所有装着该源盒的格子（通常 1 个），等他 bot 的独占
+      // 租约与这些格子的任务占用都解除后登记给本 bot；观察到过阻塞就关窗重开
+      // 一次重找（与散装分支同一模式）。重开后桶里已没有该源盒（被他 bot 取走
+      // 或人工移动）：按"木桶里实际没有该源盒"处理，刷新桶记录后交回调用方换桶。
+      if (lease) {
+        const collectBoxSlots = () => {
+          const slots = []
+          for (let slot = 0; slot < container.inventoryStart; slot++) {
+            const item = container.slots[slot]
+            if (item && this.catalog.fromPrismarineItem(item).itemKey === itemKey) slots.push(slot)
+          }
+          return slots
+        }
+        const slotsLeaseWaitStart = Date.now()
+        let slotsToLease = collectBoxSlots()
+        if (await this.waitBarrelSlotsFree(chest.chestId, slotsToLease)) {
+          this.closeContainerQuietly(container)
+          await sleep(Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250)))
+          container = await this.openContainerAt(chest)
+          if (this.countContainerItem(container, itemKey) <= 0) {
+            await this.waitBarrelSlotsFree(chest.chestId, [], 2000)
+            this.refreshChestSnapshot(chest, container)
+            this.trace('decision', 'shulker_source_box_gone_after_wait', {
+              chest: this.describeChest(chest),
+              sourceBox: { key: itemKey, keyTail: shortKey(itemKey) },
+              waitMs: Date.now() - slotsLeaseWaitStart,
+              decision: '等租重开后木桶里已没有该源盒（被他 bot 取走或人工移动），刷新桶记录后换下一桶'
+            })
+            return null
+          }
+          slotsToLease = collectBoxSlots()
+          await this.waitBarrelSlotsFree(chest.chestId, slotsToLease)
+        }
+        if (slotsToLease.length) {
+          this.leaseBarrelSlots(chest.chestId, slotsToLease)
+          this.trace('take', 'shulker_barrel_slots_leased', {
+            chest: this.describeChest(chest),
+            sourceBox: { key: itemKey, keyTail: shortKey(itemKey) },
+            slots: slotsToLease,
+            waitMs: Date.now() - slotsLeaseWaitStart,
+            decision: `盒装任务占用已登记：源盒槽位 [${slotsToLease.join(', ')}]，等待他 bot 解除耗时 ${Date.now() - slotsLeaseWaitStart}ms`
+          })
+        }
       }
       for (const item of this.bot.inventory.items()) occupied.add(item.slot)
       for (let slot = 9; slot < 45; slot++) {
         const windowSlot = this.windowSlotFromBotInventorySlot(container, slot)
         if (windowSlot !== null && container.slots?.[windowSlot]) occupied.add(slot)
       }
-      moved = await this.tryWithdrawExactFrom(container, itemKey, 1, preferredSlots)
+      // 确认点击放行他 bot 任务占用内的容器格：本桶窗口开着时其他 bot 可能正在
+      // 自己的占用格上搬运（窗口会收到中间状态更新），不参与本 bot 比对；背包
+      // 区格子永远严格比对。
+      moved = await this.tryWithdrawExactFrom(container, itemKey, 1, preferredSlots, lease ? {
+        foreignSlotCheck: slotIndex =>
+          slotIndex < (container.inventoryStart ?? 27) && this.isSlotLeasedByOther(chest.chestId, slotIndex)
+      } : {})
       await sleep(Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250)))
+      // 刷账本前先等他 bot 的任务占用解除（超时闯入）：防止把他 bot 的在途物品记进本桶快照。
+      if (lease) await this.waitBarrelSlotsFree(chest.chestId, [], 2000)
       this.refreshChestSnapshot(chest, container)
     } finally {
       this.closeContainerQuietly(container)
-      if (lease) this.releaseBarrel(chest.chestId)
+      // 任务占用：只放租本 bot 登记的桶内槽位（未登记即空操作），不再整桶独占。
+      if (lease) this.releaseBarrelSlots(chest.chestId)
       await sleep(Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250)))
     }
 
@@ -2642,19 +2847,13 @@ class Warehouse {
       boxContents: this.snapshotShulkerContents(normalized),
       decision: `把盒子（短码 ${shortKey(normalized.itemKey)}）放回 ${this.describeChest(chest)}`
     })
-    // 桶级租约：开桶前等他 bot 放租再登记，放回盒子关窗后在 finally 放租。
-    if (lease) {
-      await this.waitBarrelLeaseRelease(chest.chestId)
-      this.leaseBarrel(chest.chestId)
-    }
+    // 任务占用：回盒的落点由服务器选择（空槽或同盒合并槽），不预占空槽；
+    // 开桶前仍要等他 bot 的整桶独占租约（异常回存等）放租，本流程自身不再
+    // 整桶独占、也不登记槽位占用。
+    if (lease) await this.waitBarrelLeaseRelease(chest.chestId)
     let container
     try {
       container = await this.openContainerAt(chest)
-    } catch (error) {
-      if (lease) this.releaseBarrel(chest.chestId)
-      throw error
-    }
-    try {
       let moved = await this.tryDepositInto(container, item)
       if (moved <= 0) {
         moved = await this.waitForInventorySlotDecrease(item.slot, normalized.itemId, item.count, {
@@ -2663,6 +2862,8 @@ class Warehouse {
         })
       }
       await sleep(Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250)))
+      // 刷账本前先等他 bot 的任务占用解除（超时闯入）：防止把他 bot 的在途物品记进本桶快照。
+      if (lease) await this.waitBarrelSlotsFree(chest.chestId, [], 2000)
       this.refreshChestSnapshot(chest, container)
       if (moved !== 1) {
         this.trace('error', 'shulker_return_failed', {
@@ -2681,7 +2882,6 @@ class Warehouse {
       return normalized
     } finally {
       this.closeContainerQuietly(container)
-      if (lease) this.releaseBarrel(chest.chestId)
       await sleep(Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250)))
     }
   }
@@ -2834,7 +3034,7 @@ class Warehouse {
   // 快捷开盒取物后的 NBT 校验失败，先别急着报错：关闭所有容器，重新打开该盒，
   // 以服务器窗口实物复核盒内数量，并对照拆盒前的背包基线核对到手量；
   // 取多了放回盒内、取少了补取，复核闭合后按真实数量继续；仍对不上账才算确定异常。
-  async recoverShulkerExtractionMismatch ({ allocation, sourceKey, sourceItem, sourceSlot, available, planned, inventoryBaseline }) {
+  async recoverShulkerExtractionMismatch ({ chest, allocation, sourceKey, sourceItem, sourceSlot, available, planned, inventoryBaseline }) {
     const settleMs = Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250))
     this.trace('decision', 'shulker_verify_mismatch_recover', {
       sourceBox: { key: sourceKey, keyTail: shortKey(sourceKey) },
@@ -2904,7 +3104,11 @@ class Warehouse {
             const topped = await this.tryWithdrawExactFrom(window, allocation.itemKey, topUp, [], {
               confirmServerClicks: true, requireServerEvidence: Boolean(allocation.reservationContext?.sourceBox),
               quickSourceSlot: window.inventoryStart + sourceSlot - 9,
-              packStacks: Boolean(allocation.reservationContext?.sourceBox)
+              packStacks: Boolean(allocation.reservationContext?.sourceBox),
+              // 确认点击放行他 bot 任务占用的格子（用本桶 chestId；源盒外壳仍走
+              // quickSourceSlot 的严格外壳比对，光标与副手校验不经过这里）。
+              foreignSlotCheck: slotIndex =>
+                slotIndex < (window.inventoryStart ?? 27) && this.isSlotLeasedByOther(chest.chestId, slotIndex)
             })
             this.trace('take', 'shulker_recheck_topup', {
               shortfall,
