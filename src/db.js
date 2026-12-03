@@ -3038,7 +3038,10 @@ class StoreDb {
     const current = this.getBalance(ownerUuid, itemKey)
     const next = current + delta
     if (next < 0) {
-      throw new Error(`balance would become negative for ${ownerUuid} ${itemKey}: ${next}`)
+      // 玩家可读的账实不符提示：带物品名与缺口，别把内部英文原文甩给玩家。
+      const item = this.getItemByKey(itemKey)
+      const name = item?.displayName || `…${String(itemKey).slice(-6)}`
+      throw new Error(`账实不符：「${name}」在 ${ownerUuid} 账面只有 ${current} 个，不够扣 ${-delta} 个（差 ${-next} 个）。已中止并保留原账，请联系管理员核对归属。`)
     }
     this.db.prepare(`
       INSERT INTO balances (owner_uuid, item_key, amount)
