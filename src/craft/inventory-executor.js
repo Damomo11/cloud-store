@@ -1059,6 +1059,23 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
     return { window, collectResultResidual }
   }
 
+  async function prepareInputs (check = () => {}) {
+    check()
+    if (!bot.currentWindow && !bot.inventory.selectedItem && !bot.inventory.slots?.slice(0, 5).some(Boolean)) return
+    emitDebug('executor.inputs_residue', {
+      windowId: bot.currentWindow?.id ?? null,
+      cursor: itemSummary(bot.inventory.selectedItem),
+      grid: (bot.inventory.slots?.slice(0, 5) || []).map(itemSummary)
+    })
+    // Quick-box extraction can leave stale player-menu slots after returning
+    // the shell. Reuse the authoritative close probe; never clear local slots
+    // or park a cursor until the server proves the actual player-menu state.
+    if (!confirmedClick || !await confirmedClick.close(bot.currentWindow || bot.inventory)) {
+      throw error('合成取料后未能确认窗口、光标及合成格已清空。', true)
+    }
+    check()
+  }
+
   // Read-only intent used by the controller's durable pre-mutation journal.
   // Supplying the configured coordinate to recipesAll includes 3x3 candidates;
   // execute still navigates and validates the actual block before calling craft.
@@ -1699,7 +1716,7 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
     }
   }
 
-  return { execute, preview, cancel, compactInventoryStacks, setCatalog, isBusy: () => active !== null }
+  return { execute, preview, prepareInputs, cancel, compactInventoryStacks, setCatalog, isBusy: () => active !== null }
 }
 
 module.exports = { createInventoryExecutor }

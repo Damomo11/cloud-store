@@ -330,6 +330,39 @@ for (const [target, quantity, boxed, loose] of [
   assert.equal(f.db.getOwnerBalances(f.db.momoOwner).length, 0)
 })
 
+test('new and resumed boxed batches settle the player menu before previewing inputs', async t => {
+  const { CraftController } = require('../../src/craft/controller')
+  const f = fixture(); t.after(() => f.db.close())
+  withBoxedStock(f).box('alice', { prismarine_shard: 1024, ink_sac: 128 })
+  const withdraw = f.warehouse.withdrawAllocationsLocked
+  f.warehouse.withdrawAllocationsLocked = async (...args) => {
+    const result = await withdraw(...args)
+    f.bot.currentWindow = { id: 7 }
+    return result
+  }
+  let preparations = 0
+  f.executor.prepareInputs = async check => {
+    check(); preparations++
+    assert.ok(f.bot.currentWindow)
+    f.bot.currentWindow = null
+  }
+  const preview = f.executor.preview
+  f.executor.preview = (...args) => {
+    assert.equal(f.bot.currentWindow, null, 'menu preparation must precede recipe preview')
+    return preview(...args)
+  }
+  const controller = new CraftController({ ...f, botId: 'bot-a' })
+  const max = controller.maxTriggersPerBatch.bind(controller)
+  controller.maxTriggersPerBatch = (step, rows, limit) => Math.min(64, max(step, rows, limit))
+  await assert.rejects(controller.run({ actor: 'Alice', owner: { uuid: 'alice' }, item: 'dark_prismarine', quantity: 128,
+    onProgress: () => controller.cancel('pause after prepared batch') }), /pause after prepared batch/)
+  const recovered = await controller.recover()
+  assert.equal(recovered.status, 'resumable')
+  assert.equal((await controller.resume(recovered.operationId)).status, 'complete')
+  assert.equal(preparations, 4)
+  assert.equal(f.db.getOwnerTotalByItemId('alice', 'minecraft:dark_prismarine'), 128)
+})
+
 test('forced template duplication reuses reserved seeds across real controller batches and credits only net growth', async t => {
   const { CraftController } = require('../../src/craft/controller')
   const f = fixture(); t.after(() => f.db.close())

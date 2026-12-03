@@ -591,3 +591,50 @@ test('the close snapshot probe never drops or clears a server cursor when close 
   assert.equal(f.clicks.some(click => click.slot === -999), false)
   assert.ok(f.events.some(entry => entry.event === 'executor.window_close_confirmed' && !entry.details.confirmed))
 })
+
+function inputResidueFixture (options = {}) {
+  const player = windows.createWindow(0, 'minecraft:inventory', 'Inventory')
+  const ink = new Item(registry.itemsByName.ink_sac.id, 4)
+  const phantom = new Item(registry.itemsByName.black_dye.id, 1)
+  player.updateSlot(9, ink)
+  const serverSlots = player.slots.map(value => Item.toNotch(value))
+  if (options.serverGrid) serverSlots[1] = Item.toNotch(phantom)
+  player.updateSlot(1, phantom)
+  player.selectedItem = copy(phantom)
+  const client = new EventEmitter()
+  const clicks = []
+  client.write = (name, packet) => {
+    if (name !== 'window_click') return
+    clicks.push(packet)
+    if (options.noResponse) return
+    client.emit('window_items', { windowId: 0, items: serverSlots,
+      carriedItem: Item.toNotch(options.serverCursor ? phantom : null) })
+  }
+  const bot = { registry, supportFeature: registry.supportFeature, inventory: player, _client: client,
+    currentWindow: options.openWindow ? { id: 7 } : null,
+    closeWindow: () => { bot.currentWindow = null } }
+  const catalog = new ItemCatalog('1.21.11', {}, { serverEnchantmentsFile: '/missing-test-mappings.json' })
+  const executor = createInventoryExecutor(bot, catalog, { craft: { confirmTimeoutMs: 20 } }, {})
+  return { bot, executor, clicks }
+}
+
+test('input preparation rereads stale quick-box grid/cursor state without moving the real inputs', async () => {
+  const f = inputResidueFixture({ openWindow: true })
+  await f.executor.prepareInputs()
+  assert.equal(f.bot.currentWindow, null)
+  assert.equal(f.bot.inventory.selectedItem, null)
+  assert.ok(f.bot.inventory.slots.slice(0, 5).every(value => !value))
+  assert.equal(f.bot.inventory.slots[9].count, 4)
+  assert.deepEqual(f.clicks.map(packet => [packet.windowId, packet.slot]), [[0, -1]])
+})
+
+for (const mode of ['serverGrid', 'serverCursor', 'noResponse']) {
+  test(`input preparation refuses unconfirmed cleanup: ${mode}`, async () => {
+    const f = inputResidueFixture({ [mode]: true })
+    await assert.rejects(f.executor.prepareInputs(), /未能确认/)
+    assert.equal(f.bot.inventory.slots[9].count, 4)
+    if (mode === 'serverGrid' || mode === 'noResponse') assert.ok(f.bot.inventory.slots[1])
+    if (mode === 'serverCursor' || mode === 'noResponse') assert.ok(f.bot.inventory.selectedItem)
+    assert.ok(f.clicks.every(packet => packet.slot === -1), 'no item may be dropped or moved by the snapshot probe')
+  })
+}

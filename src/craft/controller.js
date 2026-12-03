@@ -821,6 +821,7 @@ class CraftController {
               operation = withdrawalBundle.operation
               const inputs = withdrawalBundle.inputs
               const withdrawal = withdrawalBundle.withdrawal
+              await this.executor.prepareInputs?.(check)
               const before = this.inventory()
               this.debug('controller.withdraw_confirmed', {
                 operationId: id,
@@ -1059,6 +1060,7 @@ class CraftController {
             operation = withdrawalBundle.operation
             const inputs = withdrawalBundle.inputs
             const withdrawal = withdrawalBundle.withdrawal
+            await this.executor.prepareInputs?.(check)
             const before = this.inventory()
             assertWithdrawnInputs(before, inputs, withdrawal)
             check()
