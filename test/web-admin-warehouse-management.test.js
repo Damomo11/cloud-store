@@ -165,7 +165,8 @@ test('admin inventory applies owner filter before limiting rows', () => {
   const result = server.apiAdminInventory({}, new URL('http://localhost/api/admin/inventory?owner=vault%3A%E9%94%88%E8%89%B2'))
 
   assert.match(inventorySql, /b\.owner_uuid IN \(\?\)/)
-  assert.deepEqual(inventoryParams, ['vault:锈色', 1500])
+  // 上限现在默认 2 万（原 500 会静默截断大仓库），且 +1 用于探测截断。
+  assert.deepEqual(inventoryParams, ['vault:锈色', 20001])
   assert.equal(result.rows.length, 1)
   assert.equal(result.stats.owners, 1)
   assert.equal(result.stats.itemTypes, 1)
