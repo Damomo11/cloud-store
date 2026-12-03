@@ -418,16 +418,21 @@ class Warehouse {
           // moved item is not clicked again through its stale slot number.
           const items = this.currentDepositItemsFromContainer(container)
           if (!items.length) break
-          // 普通存入（非合成取存）走整窗并发：一次性把全部物品点完。
-          // 全批未确认（吞包/被拦）时退回逐个点，老行为兜底。
+          // 普通存入走"定落点两次点击"：落点只挑本 bot 预占的格子（拿起→
+          // 放到指定格）。shift-click 的落点由服务器自由选格，会踩进"他 bot
+          // 任务正占着的空格"——那是对方的严格格，被塞东西会炸对方的整窗
+          // 对账。全批没落账时非占用模式才回退老的并发 shift 批量。
           if (!confirmedDeposit && !options.requireServerEvidence) {
-            const batch = await this.tryDepositAllInto(container, items)
+            const plannedMode = options.barrelLease && chest.chestId
+            const batch = plannedMode
+              ? await this.tryDepositPlannedInto(container, items, chest.chestId)
+              : await this.tryDepositAllInto(container, items)
             if (batch.moved > 0) {
               progress = true
               movedInChest += batch.moved
               deposited.push(...(batch.deposited || []))
               this.debug(`deposited ${batch.moved} items in one parallel batch into ${this.describeChest(chest)}`)
-            } else if (batch.attempted > 0) {
+            } else if (batch.attempted > 0 && !plannedMode) {
               for (const item of items) {
                 const moved = await this.tryDepositInto(container, item)
                 if (moved > 0) {
@@ -1209,6 +1214,141 @@ class Warehouse {
       else this.debug(`deposit batch slot ${clickable.item.name}@${clickable.windowSlot} unconfirmed, left in inventory`)
     }
     return { moved, attempted: plan.length, deposited }
+  }
+
+  // 定落点存入（两次左键：拿起→放到指定格）。与 shift-click 的根本区别：
+  // 落点由本 bot 指定，只落进自己预占的格子（depositWindowCandidates 登记
+  // 的空格＋同 key 格），杜绝服务器自由选格时把物品放进"他 bot 任务正占着
+  // 的空格"——那是对方的严格格，被塞东西会污染对方的整窗对账。串行执行
+  // （光标只有一份）：每叠拿起→按规划逐格放下→等光标清空→源格清空才记账；
+  // 规划放不完的叠本轮跳过留给下一桶；执行失败把光标放回源格，不丢物品。
+  async tryDepositPlannedInto (container, items, chestId) {
+    const own = this.warehouseState.barrelSlotLeases?.get(chestId)?.get(this.botId)
+    const ownSlots = [...(own || new Set())]
+      .filter(slot => Number.isInteger(slot) && slot >= 0 && slot < Number(container.inventoryStart))
+      .sort((a, b) => a - b)
+    if (!ownSlots.length) return { moved: 0, attempted: 0, deposited: [] }
+
+    const stackSizeOf = raw => raw.stackSize || this.catalog.getStackSize(`minecraft:${raw.name}`)
+    // 落点状态模型：部分堆格（同 key 可并）＋空格队列。新开的格回填 free，
+    // 后续同 key 的叠能继续并（与服务器行为一致），所以容量按 key 合算。
+    const slotFree = new Map()
+    const empties = []
+    for (const slot of ownSlots) {
+      const slotItem = container.slots?.[slot]
+      if (!slotItem) { empties.push(slot); continue }
+      const key = this.catalog.fromPrismarineItem(slotItem).itemKey
+      const free = Math.max(0, stackSizeOf(slotItem) - Number(slotItem.count || 0))
+      if (free > 0) slotFree.set(slot, { key, free })
+    }
+
+    const entries = []
+    for (const item of [...items].sort((a, b) => (b.count || 0) - (a.count || 0))) {
+      const windowSlot = Number.isInteger(item.windowSlot)
+        ? item.windowSlot
+        : this.windowSlotFromBotInventorySlot(container, item.slot)
+      if (!Number.isInteger(windowSlot)) continue
+      const sourceWindowItem = container.slots?.[windowSlot] || null
+      if (!sourceWindowItem) {
+        this.debug(`deposit planned skip stale inventory slot ${item.name}@${item.slot}`)
+        continue
+      }
+      const key = this.catalog.fromPrismarineItem(item).itemKey
+      const sourceCount = Math.max(0, Number(sourceWindowItem.count || 0))
+      if (!sourceCount) continue
+      const stackSize = stackSizeOf(item)
+      const keyFree = [...slotFree.values()]
+        .filter(info => info.key === key)
+        .reduce((sum, info) => sum + info.free, 0)
+      if (sourceCount > keyFree + empties.length * stackSize) {
+        this.debug(`deposit planned skip ${item.name} x${sourceCount}: merge=${keyFree} empty=${empties.length}`)
+        continue
+      }
+      // 规划落点序列：先并自己同 key 的部分堆（free 大的先），余下开自己的空格
+      const dests = []
+      let left = sourceCount
+      for (const [slot, info] of [...slotFree.entries()]
+        .filter(([, info]) => info.key === key && info.free > 0)
+        .sort((a, b) => b[1].free - a[1].free)) {
+        if (left <= 0) break
+        const take = Math.min(info.free, left)
+        dests.push({ slot, take })
+        info.free -= take
+        left -= take
+      }
+      while (left > 0 && empties.length) {
+        const slot = empties.shift()
+        const take = Math.min(stackSize, left)
+        dests.push({ slot, take })
+        left -= take
+        if (stackSize - take > 0) slotFree.set(slot, { key, free: stackSize - take })
+      }
+      entries.push({ item, windowSlot, sourceCount, key, dests })
+    }
+    if (!entries.length) return { moved: 0, attempted: 0, deposited: [] }
+
+    const cursorEmpty = async timeoutMs => {
+      const deadline = Date.now() + Math.max(200, Number(timeoutMs))
+      while (Date.now() < deadline) {
+        if (!container.selectedItem) return true
+        await sleep(25)
+      }
+      return !container.selectedItem
+    }
+    const sourceCleared = async windowSlot => {
+      const deadline = Date.now() + 800
+      while (Date.now() < deadline) {
+        if (!container.slots?.[windowSlot]) return true
+        await sleep(25)
+      }
+      return !container.slots?.[windowSlot]
+    }
+
+    let moved = 0
+    const deposited = []
+    for (const entry of entries) {
+      try {
+        if (container.selectedItem) {
+          // 上一叠异常残留的光标：先放回上一叠源格尝试清空（拿不起时这叠跳过）
+          this.debug(`deposit planned nonempty cursor before ${entry.item.name}`)
+          continue
+        }
+        await this.bot.clickWindow(entry.windowSlot, 0, 0)
+        let picked = false
+        for (let i = 0; i < 24 && !picked; i++) {
+          picked = Boolean(container.selectedItem)
+          if (!picked) await sleep(25)
+        }
+        if (!picked) continue
+        let placedAll = true
+        for (const dest of entry.dests) {
+          await this.bot.clickWindow(dest.slot, 0, 0)
+          if (!(await cursorEmpty(800))) { placedAll = false; break }
+        }
+        if (!placedAll) {
+          // 规划外失败（被拒/吞包）：把光标剩余放回源格，物品留给下一桶
+          await this.bot.clickWindow(entry.windowSlot, 0, 0)
+          await cursorEmpty(800)
+          this.debug(`deposit planned rollback ${entry.item.name} x${entry.sourceCount} back to source`)
+          continue
+        }
+        if (await sourceCleared(entry.windowSlot)) {
+          moved += entry.sourceCount
+          deposited.push({ ...this.catalog.fromPrismarineItem(entry.item), amount: entry.sourceCount })
+        } else {
+          this.debug(`deposit planned source not cleared ${entry.item.name}@${entry.windowSlot}`)
+        }
+      } catch (error) {
+        this.debug(`deposit planned ${entry.item.name} failed: ${error?.message || error}`)
+        try {
+          if (container.selectedItem) {
+            await this.bot.clickWindow(entry.windowSlot, 0, 0)
+            await cursorEmpty(800)
+          }
+        } catch { /* 光标救援失败：物品仍在光标，关窗时由服务器放回背包 */ }
+      }
+    }
+    return { moved, attempted: entries.length, deposited }
   }
 
   inventoryCountByItemKey (itemKey) {
