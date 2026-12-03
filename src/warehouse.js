@@ -2455,11 +2455,9 @@ class Warehouse {
             let moved = await this.tryWithdrawExactFrom(quickWindow, allocation.itemKey, toTake, [], {
               confirmServerClicks: true, requireServerEvidence: Boolean(allocation.reservationContext?.sourceBox),
               quickSourceSlot: quickWindow.inventoryStart + sourceSlot - 9,
-              packStacks: Boolean(allocation.reservationContext?.sourceBox),
-              // 确认点击放行他 bot 任务占用的格子（用本桶 chestId；源盒外壳仍走
-              // quickSourceSlot 的严格外壳比对，光标与副手校验不经过这里）。
-              foreignSlotCheck: slotIndex =>
-                slotIndex < (quickWindow.inventoryStart ?? 27) && this.isSlotLeasedByOther(chest.chestId, slotIndex)
+              packStacks: Boolean(allocation.reservationContext?.sourceBox)
+              // 注意：盒在手上打开，盒内容窗口只有本 bot 能碰，无他 bot 任务占用可放行，
+              // 不传 foreignSlotCheck（桶位占用映射到盒内容格是错的，会误放行+误计数）。
             })
             this.debug(`shulker extract open source=${sourceKey} available=${available} moved=${moved} remaining=${remaining}`)
             this.trace('take', 'shulker_take_result', {
@@ -3104,11 +3102,8 @@ class Warehouse {
             const topped = await this.tryWithdrawExactFrom(window, allocation.itemKey, topUp, [], {
               confirmServerClicks: true, requireServerEvidence: Boolean(allocation.reservationContext?.sourceBox),
               quickSourceSlot: window.inventoryStart + sourceSlot - 9,
-              packStacks: Boolean(allocation.reservationContext?.sourceBox),
-              // 确认点击放行他 bot 任务占用的格子（用本桶 chestId；源盒外壳仍走
-              // quickSourceSlot 的严格外壳比对，光标与副手校验不经过这里）。
-              foreignSlotCheck: slotIndex =>
-                slotIndex < (window.inventoryStart ?? 27) && this.isSlotLeasedByOther(chest.chestId, slotIndex)
+              packStacks: Boolean(allocation.reservationContext?.sourceBox)
+              // 同上：复核用的盒子窗口只有本 bot 能碰，不传 foreignSlotCheck。
             })
             this.trace('take', 'shulker_recheck_topup', {
               shortfall,
@@ -3505,11 +3500,30 @@ class Warehouse {
     const preferredOrder = new Map(preferredSlots.map((slot, index) => [slot, index]))
     const maxPasses = Math.max(1, Number(this.config.timing?.withdrawConfirmPasses ?? 2))
     const maxUncertainRetries = Math.max(0, Number(this.config.timing?.withdrawUncertainRetries ?? 2))
+    const foreignCheck = typeof options.foreignSlotCheck === 'function' ? options.foreignSlotCheck : null
+    // 轮末净减量只数"自己的格子"：他 bot 任务占用的格子（可能与本 bot 取同一种
+    // 物品）变化归占用方对账，不能计入本轮减量（否则他 bot 的取出会被误记成
+    // 本 bot 超领/多记）。排除集在轮首冻结、轮末原样使用，防占用中途解除造成
+    // 两次计数口径漂移。无占用时退化为整桶计数。
+    const snapshotOwnCount = frozenExcluded => {
+      const excluded = new Set(frozenExcluded || [])
+      let total = 0
+      for (const entry of this.containerContentItems(container)) {
+        const foreign = excluded.has(entry.slot) || (!frozenExcluded && foreignCheck && foreignCheck(entry.slot))
+        if (foreign) {
+          excluded.add(entry.slot)
+          continue
+        }
+        if (this.catalog.fromPrismarineItem(entry).itemKey === itemKey) total += Number(entry.count || 0)
+      }
+      return { total, excluded }
+    }
 
     // 整批点击、末端一次确认：点击期间不等服务器逐条确认，
     // 少拿的数量在下一轮补取，避免逐次等待拖慢整批取货。
     for (let pass = 0; pass < maxPasses && remaining > 0; pass++) {
-      const containerBefore = this.countContainerItem(container, itemKey)
+      const ownBefore = snapshotOwnCount(null)
+      const containerBefore = ownBefore.total
       const expectedTake = Math.min(remaining, containerBefore)
       if (expectedTake <= 0) break
 
@@ -3517,11 +3531,14 @@ class Warehouse {
       // 整组并发段：计划量能整组收下的槽（整槽数量 <= 剩余计划量），
       // shift-click 一次性全点。整组 = 拿整槽恰好等于计划量，物理上不可
       // 能多领；被拒/吞包的组留在桶里，差额由下方逐槽循环补取（少取无
-      // 损失）。shift-click 不碰光标可安全并发；craft 证据路径保持逐次
-      // 确认不走并发。权威计数仍以 pass 末容器净减量为准（不双计）。
-      if (!options.requireServerEvidence && !options.packStacks && !confirmedClick) {
+      // 损失）。shift-click 不碰光标可安全并发；确认点击只服务拆分与
+      // 整组补取（整组补取同样走单次 shift-click），不再关掉并发段；
+      // craft 证据/装盒路径保持逐次确认不走并发。权威计数以轮末本 bot
+      // 自有格子的净减量为准（不双计，他 bot 占用格不计数）。
+      if (!options.requireServerEvidence && !options.packStacks) {
         const sortedSlots = this.containerContentItems(container)
           .filter(entry => this.catalog.fromPrismarineItem(entry).itemKey === itemKey)
+          .filter(entry => !ownBefore.excluded.has(entry.slot))
           .sort((a, b) => {
             const ao = preferredOrder.has(a.slot) ? preferredOrder.get(a.slot) : Number.MAX_SAFE_INTEGER
             const bo = preferredOrder.has(b.slot) ? preferredOrder.get(b.slot) : Number.MAX_SAFE_INTEGER
@@ -3575,7 +3592,7 @@ class Warehouse {
         const item = this.containerContentItems(container)
           .filter(entry => {
             const normalized = this.catalog.fromPrismarineItem(entry)
-            return normalized.itemKey === itemKey
+            return normalized.itemKey === itemKey && !ownBefore.excluded.has(entry.slot)
           })
           .sort((a, b) => {
             const ao = preferredOrder.has(a.slot) ? preferredOrder.get(a.slot) : Number.MAX_SAFE_INTEGER
@@ -3614,7 +3631,20 @@ class Warehouse {
             ? this.windowInventoryCountByItemKey(container, itemKey)
             : 0
           if (take >= item.count) {
-            await this.moveContainerSlotToInventory(container, sourceSlot, clickWindow)
+            if (options.requireServerEvidence || options.packStacks) {
+              // 合成证据/装盒预算要指定落点（并堆填余量），保持拿起+放下两次确认点击。
+              await this.moveContainerSlotToInventory(container, sourceSlot, clickWindow)
+            } else {
+              // 整组转移：整槽 shift+左键一次完成（服务器直送背包，不碰光标）。
+              // 整组不可分割、物理上无超领；到账量由下方 waitForInventoryTransfer
+              // 权威核对；先查背包有位，避免无效点击挂到核对超时。
+              const sourceItem = container.slots[sourceSlot]
+              if (!sourceItem) throw new Error(`容器槽位 ${sourceSlot} 上没有物品，无法取物`)
+              if (this.withdrawDestinationSlot(container, sourceItem, Number(sourceItem.count || 0)) === null) {
+                throw new Error('机器人背包没有空槽，无法取物')
+              }
+              await rawClickWindow(sourceSlot, 0, 1)
+            }
           } else {
             await this.movePartialContainerSlotToInventory(container, sourceSlot, take, clickWindow)
           }
@@ -3682,7 +3712,8 @@ class Warehouse {
       }
 
       await sleep(Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250)))
-      const observedMoved = Math.max(0, containerBefore - this.countContainerItem(container, itemKey))
+      // 轮末按轮首冻结的排除集重数自有格子：他 bot 占用格的增减不计入本轮。
+      const observedMoved = Math.max(0, containerBefore - snapshotOwnCount(ownBefore.excluded).total)
       if (observedMoved > expectedTake) {
         this.trace('error', 'take_pass_amount_exceeded', {
           pass: pass + 1,
