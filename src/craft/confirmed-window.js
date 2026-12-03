@@ -152,9 +152,10 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
 
   const click = async function (window, slot, mouseButton, mode, check, accept) {
     check()
+    const allowedContainer = options.allowContainer && window.type?.match(/^minecraft:generic_9x[1-6]$/) &&
+      window.inventoryEnd - window.inventoryStart === 36 && window.slots.length === window.inventoryEnd
     const allowed = window.type?.match(/^minecraft:(inventory|crafting)$/) ||
-      (options.allowContainer && window.type?.match(/^minecraft:generic_9x[1-6]$/) && mode === 1 &&
-        window.inventoryEnd - window.inventoryStart === 36 && window.slots.length === window.inventoryEnd) ||
+      (allowedContainer && (mode === 1 || (mode === 0 && [0, 1].includes(mouseButton)))) ||
       (options.allowPacking && window.type === 'minecraft:shulker_box' && mode === 1 &&
         window.inventoryStart === 27 && window.inventoryEnd === 63 && window.slots.length === 63)
     if (![bot.inventory, bot.currentWindow].includes(window) || !allowed) {
@@ -188,6 +189,8 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
       throw failure('confirmed craft shift-click requires an expected server state')
     }
     const timeoutMs = Math.max(1, Number(config?.craft?.confirmTimeoutMs) || 5000)
+    const ignoredRecipePreview = mode === 0 && slot !== 0 &&
+      window.type?.match(/^minecraft:(inventory|crafting)$/)
     debug('executor.window_confirmation_start', { windowId: window.id, slot, mouseButton, mode, timeoutMs })
     const startedAt = performance.now()
     let responseCount = 0
@@ -275,7 +278,8 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
         const carried = decode(packet.carriedItem)
         const matches = mode === 1
           ? accept(slots, carried)
-          : equal(cursor, carried) && expected.every((value, index) => index === 0 || equal(value, slots[index]))
+          : equal(cursor, carried) && expected.every((value, index) =>
+            (ignoredRecipePreview && index === 0) || equal(value, slots[index]))
         if (matches && (!offhand || !offhand.mismatch)) {
           confirmed = { slots, carried, stateId: packet.stateId,
             rawSlots: deserialize(serialize(raw)), rawCarried: deserialize(serialize(packet.carriedItem)) }
@@ -295,7 +299,7 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
       // slot 0. The result slot remains strict for every other click and is
       // validated separately after the whole wave is staged.
       ...incrementalListeners(window, () => confirmed, invalidate,
-        mode === 0 && slot !== 0 && window.type === 'minecraft:crafting' ? new Set([0]) : new Set(), offhand)
+        ignoredRecipePreview ? new Set([0]) : new Set(), offhand)
     ]
     for (const [name, listener] of listeners) bot._client.on(name, listener)
     const expires = Date.now() + timeoutMs

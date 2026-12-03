@@ -11,7 +11,8 @@ const StoreDb = require('../../src/db')
 const ItemCatalog = require('../../src/itemCatalog')
 const { DEFAULT_CONFIG } = require('../../src/config')
 
-function fixture ({ mutateRevision = false, sendContent = true, rejectTransfer = false, dirtyCraftSlot = false, beforeOpen, afterOpen } = {}) {
+function fixture ({ mutateRevision = false, sendContent = true, rejectTransfer = false, dirtyCraftSlot = false,
+  responseDelayMs = 0, beforeOpen, afterOpen } = {}) {
   const config = structuredClone(DEFAULT_CONFIG)
   config.server.version = '1.21.11'
   config.timing.containerSettleMs = 0
@@ -39,15 +40,24 @@ function fixture ({ mutateRevision = false, sendContent = true, rejectTransfer =
     items: server.slots.map(Item.toNotch),
     carriedItem: Item.toNotch(server.selectedItem)
   })
+  let pendingResponses = 0
+  let maxPendingResponses = 0
   bot._client.write = (name, packet) => {
     if (name === 'close_window') return
     assert.equal(name, 'window_click')
-    if (!rejectTransfer) server.acceptClick({ ...packet, item: server.slots[packet.slot] })
-    if (sendContent) emitContent()
-    if (mutateRevision) warehouse.warehouseState.chestRevisions.set('source', 99)
-    if (dirtyCraftSlot && !server.selectedItem) {
-      bot._client.emit('set_slot', { windowId: 0, slot: 1, item: Item.toNotch(new Item(catalog.mcData.itemsByName.stone.id, 1)) })
+    pendingResponses++
+    maxPendingResponses = Math.max(maxPendingResponses, pendingResponses)
+    const respond = () => {
+      pendingResponses--
+      if (!rejectTransfer) server.acceptClick({ ...packet, item: server.slots[packet.slot] })
+      if (sendContent) emitContent()
+      if (mutateRevision) warehouse.warehouseState.chestRevisions.set('source', 99)
+      if (dirtyCraftSlot && !server.selectedItem) {
+        bot._client.emit('set_slot', { windowId: 0, slot: 1, item: Item.toNotch(new Item(catalog.mcData.itemsByName.stone.id, 1)) })
+      }
     }
+    if (responseDelayMs > 0) setTimeout(respond, responseDelayMs)
+    else respond()
   }
   injectInventory(bot, { hideErrors: false })
   const warehouse = new Warehouse(bot, db, catalog, config)
@@ -66,6 +76,7 @@ function fixture ({ mutateRevision = false, sendContent = true, rejectTransfer =
   return {
     warehouse, bot, db, server, catalog, stoneKey: stoneRow.itemKey,
     initialListeners, listenerCounts,
+    maxPendingResponses: () => maxPendingResponses,
     get openCalls () { return openCalls }
   }
 }
@@ -89,6 +100,32 @@ async function runBatch (options, verify) {
 
 test('craft batch reuses confirmed content with real clicks and inventory mirrored only on close', async () => {
   await runBatch({}, f => assert.equal(f.openCalls, 1))
+})
+
+test('craft split withdrawal waits for each server response before sending the next click', async () => {
+  const f = fixture({ responseDelayMs: 20 })
+  try {
+    const container = await f.warehouse.openContainerAt(f.chest)
+    const moved = await f.warehouse.tryWithdrawExactFrom(container, f.stoneKey, 4, [], { requireServerEvidence: true })
+    assert.equal(moved, 4)
+    assert.deepEqual(f.bot.inventory.items().map(value => [value.name, value.count]), [['stone', 4]])
+    assert.equal(container.selectedItem, null)
+    assert.equal(f.maxPendingResponses(), 1)
+  } finally { f.db.close() }
+})
+
+test('craft split withdrawal refuses a protocol without click confirmation', async () => {
+  const f = fixture()
+  try {
+    const container = await f.warehouse.openContainerAt(f.chest)
+    f.bot.supportFeature = () => false
+    await assert.rejects(
+      f.warehouse.tryWithdrawExactFrom(container, f.stoneKey, 4, [], { requireServerEvidence: true }),
+      /无法逐次确认合成拆分点击/
+    )
+    assert.equal(f.maxPendingResponses(), 0)
+    assert.deepEqual(f.bot.inventory.items(), [])
+  } finally { f.db.close() }
 })
 
 test('craft batch rereads the same barrel once after a transient local window mismatch', async () => {
@@ -253,8 +290,17 @@ test('craft batch reopens a barrel when its revision changes during transfer', a
   await runBatch({ mutateRevision: true }, f => assert.equal(f.openCalls, 2))
 })
 
-test('craft batch confirms a transfer by reopening when clicks receive no full content', async () => {
-  await runBatch({ sendContent: false }, f => assert.equal(f.openCalls, 2))
+test('craft batch fails closed when a partial split receives no cursor evidence', async () => {
+  const f = fixture({ sendContent: false })
+  try {
+    await assert.rejects(f.warehouse.withdrawCraftBatchAllocationsLocked([{
+      itemKey: f.stoneKey,
+      amount: 4,
+      displayName: '石头'
+    }], { requireServerEvidence: true }), error => error.uncertainTransfer === true)
+    assert.equal(f.bot.currentWindow, null)
+    assert.deepEqual(f.listenerCounts(), f.initialListeners)
+  } finally { f.db.close() }
 })
 
 test('craft batch reuses one confirmed barrel for different materials', async () => {
@@ -279,13 +325,13 @@ test('craft batch reuses one confirmed barrel for different materials', async ()
   } finally { f.db.close() }
 })
 
-test('craft batch refuses client-predicted transfers rejected by the reopened server snapshot', async () => {
+test('craft batch refuses a partial split when the server never supplies cursor evidence', async () => {
   const f = fixture({ sendContent: false, rejectTransfer: true })
   try {
     await assert.rejects(f.warehouse.withdrawCraftBatchAllocationsLocked([
       { itemKey: f.stoneKey, amount: 4 }
     ], { requireServerEvidence: true }), error => error.uncertainTransfer === true)
-    assert.equal(f.openCalls, 2)
+    assert.equal(f.openCalls, 1)
     assert.deepEqual(f.bot.inventory.items(), [])
     assert.equal(f.db.listChestSlots().find(row => row.slot === 0).amount, 12)
     assert.equal(f.bot.currentWindow, null)
