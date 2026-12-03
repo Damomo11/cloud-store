@@ -1282,7 +1282,7 @@ class Warehouse {
             decision: `打开木桶：目标物品实际 ${available} 个（账本 ${group.recordedAmount}），本次计划取 ${toTake}`
           })
           transferAttempted = true
-          const moved = await this.tryWithdrawExactFrom(container, allocation.itemKey, toTake, group.slots.map(row => row.slot), options)
+          const moved = await this.tryWithdrawExactFrom(container, allocation.itemKey, toTake, group.slots.map(row => row.slot), { ...options, confirmServerClicks: true })
           if (moved > 0) {
             withdrawn.push({ ...itemInfo, amount: moved })
             remaining -= moved
@@ -1345,19 +1345,16 @@ class Warehouse {
           }
           if (error?.uncertainTransfer) {
             if (options.requireServerEvidence) throw error
-            // 点击级重试已用尽仍无法确认实物状态：不刷新该桶记录（窗口内容存疑，避免写入过期状态），
-            // 保留原记录并换下一个木桶，任务继续，剩余数量最终计入缺失。
-            missingBarrelHops++
-            this.trace('decision', 'barrel_uncertain_skip', {
+            // Some items may already have arrived. Do not repeat the unchanged
+            // request at another barrel; the batch guard returns and retries it.
+            this.trace('decision', 'barrel_uncertain_stop', {
               chest: this.describeChest(chest),
               item: itemInfo.displayName || allocation.itemKey,
               remaining,
-              hops: missingBarrelHops,
-              max: maxMissingBarrels,
               message: error.message,
-              decision: '重试后仍无法确认实物状态：保留该木桶原记录，换下一个木桶继续'
+              decision: '取料状态不确定，停止换桶，交由整批回库核对后重试'
             })
-            continue
+            throw error
           }
           this.trace('error', 'barrel_error', {
             chest: this.describeChest(chest),
@@ -2043,7 +2040,10 @@ class Warehouse {
             }
             // 拆盒前的背包基线：恢复复核时用来判断目标物品是否真的进了背包
             const inventoryBaseline = this.inventoryCountByItemKey(allocation.itemKey)
-            let moved = await this.tryWithdrawExactFrom(quickWindow, allocation.itemKey, toTake)
+            // The quick-open plugin also changes the source box fingerprint in
+            // the player inventory. Its repack/NBT reconciliation below verifies
+            // that extra change, outside the ordinary click snapshot contract.
+            let moved = await this.tryWithdrawExactFrom(quickWindow, allocation.itemKey, toTake, [], { confirmServerClicks: false })
             this.debug(`shulker extract open source=${sourceKey} available=${available} moved=${moved} remaining=${remaining}`)
             this.trace('take', 'shulker_take_result', {
               sourceBox: { key: sourceKey, keyTail: shortKey(sourceKey) },
@@ -2616,7 +2616,7 @@ class Warehouse {
           const windowLeft = this.countContainerItem(window, allocation.itemKey)
           const topUp = Math.min(shortfall, windowLeft)
           if (topUp > 0) {
-            const topped = await this.tryWithdrawExactFrom(window, allocation.itemKey, topUp)
+            const topped = await this.tryWithdrawExactFrom(window, allocation.itemKey, topUp, [], { confirmServerClicks: false })
             this.trace('take', 'shulker_recheck_topup', {
               shortfall,
               topUp,
@@ -2974,7 +2974,7 @@ class Warehouse {
     let movedTotal = 0
     let remaining = amount
     let uncertainStreak = 0
-    const confirmedClick = options.requireServerEvidence
+    const confirmedClick = options.requireServerEvidence || options.confirmServerClicks !== false
       ? createConfirmedWindowClicker(this.bot, this.catalog, this.config,
         (event, details) => this.trace('take', event, details), {
           allowContainer: true,
@@ -3006,7 +3006,7 @@ class Warehouse {
       // 能多领；被拒/吞包的组留在桶里，差额由下方逐槽循环补取（少取无
       // 损失）。shift-click 不碰光标可安全并发；craft 证据路径保持逐次
       // 确认不走并发。权威计数仍以 pass 末容器净减量为准（不双计）。
-      if (!options.requireServerEvidence) {
+      if (!options.requireServerEvidence && !confirmedClick) {
         const sortedSlots = this.containerContentItems(container)
           .filter(entry => this.catalog.fromPrismarineItem(entry).itemKey === itemKey)
           .sort((a, b) => {
@@ -3094,8 +3094,7 @@ class Warehouse {
           preferred: preferredOrder.has(sourceSlot),
           decision: `从槽位 ${sourceSlot} 取 ${take} 个（${take >= item.count ? '整组' : '拆分组'}）`
         })
-        const splitClickWindow = take < item.count ? confirmedClickWindow : null
-        const clickWindow = splitClickWindow || rawClickWindow
+        const clickWindow = confirmedClickWindow || rawClickWindow
         try {
           const inventoryBefore = this.hasInventoryItems() ? this.inventoryCountByItemKey(itemKey) : 0
           const windowInventoryBefore = this.hasWindowItems(container)

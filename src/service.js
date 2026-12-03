@@ -2727,13 +2727,20 @@ class CloudStoreService {
   async withdrawBatchWithQuantityGuard (batch, context = {}) {
     const maxAttempts = 2
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      const physical = await this.warehouse.withdrawAllocations(batch)
+      let physical
+      let transferError = null
+      try {
+        physical = await this.warehouse.withdrawAllocations(batch)
+      } catch (error) {
+        if (!error?.uncertainTransfer || error?.recoveryRequired) throw error
+        transferError = error
+      }
       const settleMs = Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250))
       if (settleMs > 0) await sleep(settleMs)
 
       const held = this.catalog.aggregatePrismarineItems(this.bot.inventory.items())
       const excess = this.itemsExceedingPlan(held, batch)
-      if (!excess.length) {
+      if (!transferError && !excess.length) {
         traceEvent(context.trace, 'ledger', 'quantity_guard_ok', {
           attempt,
           held: held.map(item => ({ name: item.displayName || item.itemId, amount: item.amount })),
@@ -2751,14 +2758,16 @@ class CloudStoreService {
         `target=${context.deliveryTarget || ''}`,
         `batch=${context.batchIndex || 1}/${context.totalBatches || 1}`,
         `attempt=${attempt}/${maxAttempts}`,
-        `excess=${this.formatItemList(excess)}`
+        `excess=${this.formatItemList(excess)}`,
+        ...(transferError ? [`uncertain=${transferError.message}`] : [])
       ].join(', ')
       console.warn(`[withdraw-quantity-guard] ${details}`)
-      traceEvent(context.trace, 'decision', 'quantity_guard_overage', {
+      traceEvent(context.trace, 'decision', transferError ? 'quantity_guard_uncertain' : 'quantity_guard_overage', {
         attempt,
         maxAttempts,
         excess: excess.map(item => ({ name: item.displayName || item.itemId, amount: item.amount })),
-        decision: '背包里多出了计划之外的物品（数量异常），先全部回库再重试'
+        ...(transferError ? { reason: transferError.message } : {}),
+        decision: transferError ? '取料状态不确定，先全部回库核对再重试，不重复换桶取料' : '背包里多出了计划之外的物品（数量异常），先全部回库再重试'
       })
 
       const returned = await this.warehouse.depositInventoryWithoutBalance('withdraw_overage_return', details)
@@ -2766,7 +2775,9 @@ class CloudStoreService {
         throw new Error(`取货数量异常，且多取物品未能全部回库：${this.formatItemList(returned.leftover)}`)
       }
       if (attempt === maxAttempts) {
-        throw new Error(`散装取货数量连续异常，已将本批物品回库并终止任务：${this.formatItemList(excess)}`)
+        throw new Error(transferError
+          ? `散装取货确认连续异常，已将本批物品回库并终止任务：${transferError.message}`
+          : `散装取货数量连续异常，已将本批物品回库并终止任务：${this.formatItemList(excess)}`)
       }
     }
 

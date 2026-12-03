@@ -65,6 +65,20 @@ const pistonInputs = [
   ['redstone', [64, 64, 64, 48]]
 ]
 
+test('ordinary barrel withdrawal confirms each split-stack click without enabling craft packing', async () => {
+  const f = fixture()
+  f.load('spruce_stairs', [56])
+  let rawClicks = 0
+  const raw = f.warehouse.bot.clickWindow
+  f.warehouse.bot.clickWindow = async (...args) => { rawClicks++; return raw(...args) }
+
+  assert.equal(await f.warehouse.tryWithdrawExactFrom(f.window, f.key('spruce_stairs'), 40, [], { confirmServerClicks: true }), 40)
+  assert.equal(f.warehouse.countContainerItem(f.window, f.key('spruce_stairs')), 16)
+  assert.equal(f.warehouse.inventoryCountByItemKey(f.key('spruce_stairs')), 40)
+  assert.equal(rawClicks, 0, 'local click predictions cannot substitute for server confirmation')
+  assert.equal(f.window.selectedItem, null)
+})
+
 test('craft withdrawal packs fragmented inputs for 240 pistons into the budgeted 35 slots', async () => {
   const f = fixture()
   for (const [name, counts] of pistonInputs) {
