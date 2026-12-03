@@ -2045,26 +2045,28 @@ class Warehouse {
               continue
             }
 
-            boxToReturn = await this.waitForChangedShulkerItem(
-              sourceKey,
-              sourceItem.itemId,
-              sourceSlot,
-              allocation.itemKey,
-              Math.max(0, Number(available) - Number(moved))
-            )
-            let newBox = this.catalog.fromPrismarineItem(boxToReturn)
-            this.trace('result', 'shulker_box_after', {
-              oldBox: { key: sourceKey, keyTail: shortKey(sourceKey) },
-              newBox: { key: newBox.itemKey, keyTail: shortKey(newBox.itemKey), name: newBox.displayName || newBox.itemId },
-              contents: this.snapshotShulkerContents(newBox),
-              decision: `取完后盒子内容已变化（新短码 ${shortKey(newBox.itemKey)}），按 NBT 校验剩余数量`
-            })
+            let boxToReturn = null
+            let newBox = null
             try {
+              boxToReturn = await this.waitForChangedShulkerItem(
+                sourceKey,
+                sourceItem.itemId,
+                sourceSlot,
+                allocation.itemKey,
+                Math.max(0, Number(available) - Number(moved))
+              )
+              newBox = this.catalog.fromPrismarineItem(boxToReturn)
+              this.trace('result', 'shulker_box_after', {
+                oldBox: { key: sourceKey, keyTail: shortKey(sourceKey) },
+                newBox: { key: newBox.itemKey, keyTail: shortKey(newBox.itemKey), name: newBox.displayName || newBox.itemId },
+                contents: this.snapshotShulkerContents(newBox),
+                decision: `取完后盒子内容已变化（新短码 ${shortKey(newBox.itemKey)}），按 NBT 校验剩余数量`
+              })
               if (newBox.itemKey === sourceKey) throw new Error('潜影盒仍显示取物前的内容，需要复核。')
               this.verifyShulkerExtraction(newBox, allocation.itemKey, available, moved)
             } catch (verifyError) {
-              // NBT 校验失败不代表实物一定出错：关所有容器、重开该盒、按窗口实物
-              // 复核盒内数量与背包到手量，能对账就按复核结果继续，救不回来才报错。
+              // 更新包超时与 NBT 校验失败共用复核路径：关容器、重开盒子、按窗口实物
+              // 对账（2026-12-03 生产两连炸：内容已取出但收不到盒子更新 → 整单回滚）。
               const recovery = await this.recoverShulkerExtractionMismatch({
                 chest,
                 allocation,
@@ -2527,6 +2529,21 @@ class Warehouse {
       }
       // 2. 找到背包里的盒子（内容可能已变化）并重新打开
       let boxItem = this.findInventoryShulkerAt(sourceSlot, sourceItem.itemId)
+      if (!boxItem) {
+        // 更新包迟到时盒子可能换了槽位：全背包找同物品的盒子，唯一候选才采纳，
+        // 多个候选无法确定哪个是本次的源盒，保持安全失败走 dump 路径。
+        const candidates = this.bot.inventory.items().filter(item => item.count === 1 &&
+          this.catalog.fromPrismarineItem(item).itemId === sourceItem.itemId)
+        if (candidates.length === 1) {
+          boxItem = candidates[0]
+          this.trace('decision', 'shulker_recheck_slot_moved', {
+            sourceBox: { key: sourceKey, keyTail: shortKey(sourceKey) },
+            originalSlot: sourceSlot,
+            fallbackSlot: boxItem.slot,
+            decision: `原槽位 ${sourceSlot} 没有盒子，但全背包只有一个同物品盒子，改用它复核`
+          })
+        }
+      }
       if (!boxItem) return { resolved: false, reason: '背包中找不到该潜影盒，无法复核' }
       const boxKey = this.catalog.fromPrismarineItem(boxItem).itemKey
       const window = await this.openQuickShulkerWindow(boxKey, sourceSlot)
