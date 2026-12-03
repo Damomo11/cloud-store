@@ -224,6 +224,34 @@ function withBoxedStock (f) {
   return { box, extracted }
 }
 
+test('slab capacity adds identical planks from several source boxes', async t => {
+  const { CraftController } = require('../../src/craft/controller')
+  const f = fixture(); t.after(() => f.db.close())
+  const boxes = withBoxedStock(f)
+  for (const amount of [686, 600, 133]) boxes.box('alice', { spruce_planks: amount })
+  const controller = new CraftController({ ...f, botId: 'bot-a' })
+  const result = await controller.run({ actor: 'Alice', owner: { uuid: 'alice' }, item: 'spruce_slab', quantity: 2835 })
+  assert.equal(result.status, 'complete')
+  assert.equal(f.db.getOwnerTotalByItemId('alice', 'minecraft:spruce_slab'), 2838)
+  assert.equal(f.db.getOwnerTotalByItemId('alice', 'minecraft:spruce_planks'), 0)
+  assert.deepEqual(controller.ledger.pending(), [])
+  assert.ok(boxes.extracted.length >= 3)
+})
+
+test('a two-plank box remainder can join other boxes without a false capacity failure', t => {
+  const { CraftController } = require('../../src/craft/controller')
+  const f = fixture(); t.after(() => f.db.close())
+  const controller = new CraftController({ ...f, botId: 'bot-a' })
+  const item = f.catalog.fromItemIdAmount('minecraft:spruce_planks', 1)
+  const rows = [2, 600, 133].map((amount,index) => ({ ...item, amount, withdrawMode: 'shulker_extract',
+    sourceShulkerItemKey: `box-${index}`, sourceContainedAmountPerBox: amount, sourceBoxesAvailable: 1 }))
+  const step = { inputs: [{ names: ['spruce_planks'], count: 3 }], result: { name: 'spruce_slab', count: 6 }, requiresTable: true }
+  const budget = controller.batchBudget(step, rows, 245)
+  assert.equal(budget.triggers, 245)
+  assert.ok(budget.usedSlots + budget.reserveSlots <= 36)
+  assert.equal(controller.allocate([{ name: 'spruce_planks', quantity: 735 }], rows).length, 3)
+})
+
 test('boxed ink-to-dye-to-dark-prismarine runs across batches and releases the correct remaining boxes', async t => {
   const { CraftController } = require('../../src/craft/controller')
   const f = fixture(); t.after(() => f.db.close())

@@ -628,7 +628,9 @@ class CraftController {
         allocatedInputs = this.allocate(requirements.map(input => ({ name: input.name, quantity: input.count * triggers })), pool)
       } catch { continue }
       const inputSlots = layoutSlots(allocatedInputs)
-      const remainingInputs = new Map(allocatedInputs.map(item => [item.itemKey, { ...item }]))
+      // Different source boxes can yield the same stack identity. Once in the
+      // backpack their amounts add; source metadata remains on allocations.
+      const remainingInputs = new Map(merge(allocatedInputs).map(item => [item.itemKey, { ...item }]))
       const produced = new Map()
       let usedSlots = inputSlots
       let fits = inputSlots !== null
