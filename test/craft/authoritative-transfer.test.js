@@ -536,6 +536,118 @@ test('recovery rechecks an uncertain return even with an empty backpack instead 
   } finally { f.close() }
 })
 
+test('craft container verification clears a stale local cursor proven empty by the server', async () => {
+  const f = fixture()
+  try {
+    const Item = require('prismarine-item')(f.catalog.mcData)
+    f.bot.inventory.selectedItem = new Item(f.catalog.mcData.itemsByName.stick.id, 1)
+
+    await f.warehouse.verifyCraftContainer(f.chest)
+
+    assert.equal(f.bot.inventory.selectedItem, null)
+    assert.equal(f.opens(), 1)
+  } finally { f.close() }
+})
+
+test('craft container verification rereads once for a local player mirror lag', async () => {
+  const f = fixture()
+  try {
+    const Item = require('prismarine-item')(f.catalog.mcData)
+    const dirt = new Item(f.catalog.mcData.itemsByName.dirt.id, 1)
+    const close = f.warehouse.closeContainerQuietly.bind(f.warehouse)
+    let closes = 0
+    f.warehouse.closeContainerQuietly = container => {
+      close(container)
+      if (++closes === 1) f.bot.inventory.updateSlot(9, dirt)
+    }
+
+    await f.warehouse.verifyCraftContainer(f.chest)
+
+    assert.equal(f.opens(), 2)
+    assert.deepEqual(f.bot.inventory.items().map(item => [item.name, item.count]), [['stick', 4]])
+  } finally { f.close() }
+})
+
+test('craft container verification does not retry a changed recorded barrel', async () => {
+  const f = fixture()
+  try {
+    const row = f.catalog.fromPrismarineItem(f.bot.inventory.items()[0])
+    f.db.replaceChestSlots(f.chest.chestId, [{ ...row, slot: 0, amount: 1 }])
+
+    await assert.rejects(f.warehouse.verifyCraftContainer(f.chest), error => {
+      assert.deepEqual(error.craftSnapshotDiagnostics.reasons, ['recorded_chest_mismatch'])
+      return true
+    })
+    assert.equal(f.opens(), 1)
+  } finally { f.close() }
+})
+
+test('pending return refresh clears a stale local cursor after the server proves it is empty', async () => {
+  const f = fixture()
+  try {
+    const Item = require('prismarine-item')(f.catalog.mcData)
+    f.bot.inventory.selectedItem = new Item(f.catalog.mcData.itemsByName.stick.id, 1)
+
+    await f.warehouse.refreshUnconfirmedCraftReturn(f.chest)
+
+    assert.equal(f.bot.inventory.selectedItem, null)
+    assert.equal(f.opens(), 1)
+  } finally { f.close() }
+})
+
+test('pending return refresh does not retry an occupied crafting slot', async () => {
+  const f = fixture()
+  try {
+    const Item = require('prismarine-item')(f.catalog.mcData)
+    f.bot.inventory.updateSlot(0, new Item(f.catalog.mcData.itemsByName.dirt.id, 1))
+
+    await assert.rejects(f.warehouse.refreshUnconfirmedCraftReturn(f.chest), error => {
+      assert.deepEqual(error.craftSnapshotDiagnostics.reasons, ['crafting_slots_nonempty'])
+      return true
+    })
+    assert.equal(f.opens(), 1)
+  } finally { f.close() }
+})
+
+test('pending return refresh retries once when the first snapshot exposes local mirror lag', async () => {
+  const f = fixture()
+  try {
+    const Item = require('prismarine-item')(f.catalog.mcData)
+    const dirt = new Item(f.catalog.mcData.itemsByName.dirt.id, 1)
+    const close = f.warehouse.closeContainerQuietly.bind(f.warehouse)
+    let closes = 0
+    f.warehouse.closeContainerQuietly = container => {
+      close(container)
+      if (++closes === 1) f.bot.inventory.updateSlot(9, dirt)
+    }
+
+    await f.warehouse.refreshUnconfirmedCraftReturn(f.chest)
+
+    assert.equal(f.opens(), 2, 'the same pending-return chest is reread exactly once')
+    assert.deepEqual(f.bot.inventory.items().map(item => [item.name, item.count]), [['stick', 4]])
+  } finally { f.close() }
+})
+
+test('pending return refresh reports exact mismatch causes after its safe retry', async () => {
+  const f = fixture()
+  try {
+    const Item = require('prismarine-item')(f.catalog.mcData)
+    const dirt = new Item(f.catalog.mcData.itemsByName.dirt.id, 1)
+    const close = f.warehouse.closeContainerQuietly.bind(f.warehouse)
+    f.warehouse.closeContainerQuietly = container => {
+      close(container)
+      f.bot.inventory.updateSlot(9, dirt)
+    }
+
+    await assert.rejects(f.warehouse.refreshUnconfirmedCraftReturn(f.chest), error => {
+      assert.equal(error.uncertainTransfer, true)
+      assert.deepEqual(error.craftSnapshotDiagnostics.reasons, ['local_player_mismatch'])
+      return true
+    })
+    assert.equal(f.opens(), 2)
+  } finally { f.close() }
+})
+
 test('a cancelled craft return closes the just opened barrel without reopening it', async () => {
   const f = fixture({ modern: true })
   try {
