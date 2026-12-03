@@ -1123,10 +1123,10 @@ class Warehouse {
     if (!clickables.length) return { moved: 0, attempted: 0, deposited: [] }
 
     // 容量配额：shift-click 的落点由服务器按"先并同类型未满堆、再开空格"
-    // 决定。按窗口实际容量先算这桶真正放得下哪几叠，放不进的这轮不点。
-    // 否则点了也落不了地（源格子永不清空），确认循环只能干等满 2000ms
-    // 超时（实测：14 叠沙子对 10 空位，超发的 4 叠白等整轮）。配额后每个
-    // 点出去的都落得了地，"格子清空"确认秒退。
+    // 决定，且新开出来的格还会被后续同 key 的叠继续并满（64→开格→下一叠
+    // 并进来）。所以配额按 key 总量算：总量 ≤ 并堆余量+空格×堆叠上限就
+    // 全点；放不进的这轮不点。否则点了也落不了地（源格永不清空），确认
+    // 循环只能干等满 2000ms 超时。配额后每个点出去的都落得了地，确认秒退。
     const mergeHeadroom = new Map()
     let emptySlots = 0
     const containerRegion = Number.isInteger(container.inventoryStart)
@@ -1140,23 +1140,35 @@ class Warehouse {
       mergeHeadroom.set(normalizedSlot.itemKey, (mergeHeadroom.get(normalizedSlot.itemKey) || 0) +
         Math.max(0, slotStackSize - Number(slotItem.count || 0)))
     }
-    const plan = []
-    for (const clickable of [...clickables].sort((a, b) => b.sourceCount - a.sourceCount)) {
+    const byKey = new Map()
+    for (const clickable of clickables) {
       const normalized = this.catalog.fromPrismarineItem(clickable.item)
       const stackSize = clickable.item.stackSize || this.catalog.getStackSize(`minecraft:${clickable.item.name}`)
-      const headroom = mergeHeadroom.get(normalized.itemKey) || 0
-      if (headroom >= clickable.sourceCount) {
-        mergeHeadroom.set(normalized.itemKey, headroom - clickable.sourceCount)
-      } else {
-        const needSlots = Math.ceil((clickable.sourceCount - headroom) / Math.max(1, stackSize))
-        if (emptySlots < needSlots) {
-          this.debug(`deposit quota skip ${clickable.item.name} x${clickable.sourceCount}: merge=${headroom} empty=${emptySlots}`)
+      let entry = byKey.get(normalized.itemKey)
+      if (!entry) {
+        entry = { stackSize, headroom: mergeHeadroom.get(normalized.itemKey) || 0, stacks: [] }
+        byKey.set(normalized.itemKey, entry)
+      }
+      entry.stacks.push(clickable)
+    }
+    const plan = []
+    for (const entry of byKey.values()) {
+      entry.stacks.sort((a, b) => b.sourceCount - a.sourceCount)
+      let total = 0
+      for (const clickable of entry.stacks) {
+        const capacity = entry.headroom + emptySlots * entry.stackSize
+        if (total + clickable.sourceCount > capacity) {
+          this.debug(`deposit quota skip ${clickable.item.name} x${clickable.sourceCount}: merge=${entry.headroom} empty=${emptySlots} planned=${total}`)
           continue
         }
-        emptySlots -= needSlots
-        mergeHeadroom.set(normalized.itemKey, 0)
+        total += clickable.sourceCount
+        plan.push(clickable)
       }
-      plan.push(clickable)
+      // 结算这个 key 真正占掉的并堆量与空格（留给下一个 key 用）
+      const merged = Math.min(entry.headroom, total)
+      const newSlots = Math.ceil((total - merged) / entry.stackSize)
+      entry.headroom -= merged
+      emptySlots -= newSlots
     }
     if (!plan.length) return { moved: 0, attempted: 0, deposited: [] }
 
