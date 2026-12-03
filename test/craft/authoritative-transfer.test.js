@@ -450,6 +450,7 @@ test('only strict craft withdrawal opts into fragmented stack packing', async ()
       const item = f.catalog.fromPrismarineItem(f.server.chest)
       await f.warehouse.withdrawAllocationsLocked([{ ...item, amount: 4 }], { requireServerEvidence })
       assert.equal(transferOptions?.requireServerEvidence, requireServerEvidence)
+      assert.equal(transferOptions?.confirmServerClicks, true)
     } finally { f.close() }
   }
 })

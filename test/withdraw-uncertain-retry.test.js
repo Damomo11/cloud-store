@@ -123,7 +123,7 @@ test('late click confirmation is retried and counted from the live container sta
   assert.equal(taken.moved, 1)
 })
 
-test('exhausted uncertainty skips the barrel and the task continues with the next barrel', async () => {
+test('exhausted uncertainty stops before repeating the request at another barrel', async () => {
   const directory = makeTempDir()
   configureTraceLog({ enabled: true, directory, retentionDays: 14 })
 
@@ -135,25 +135,21 @@ test('exhausted uncertainty skips the barrel and the task continues with the nex
     { uncertainRetries: 1, noApplyChests: ['chest-1'], confirmSequence: [0, 0, 1] }
   )
   warehouse.attachTrace(startTrace({ bot: 'BotA', kind: 'withdraw', actor: 'Steve' }))
-  let result
   try {
-    result = await warehouse.withdrawAllocationsLocked([{ ...ITEM, amount: 2 }])
+    await assert.rejects(warehouse.withdrawAllocationsLocked([{ ...ITEM, amount: 2 }]), error => error.uncertainTransfer === true)
   } finally {
     warehouse.detachTrace()
   }
 
-  assert.equal(result.withdrawn.reduce((sum, item) => sum + item.amount, 0), 1, 'the healthy barrel still delivers')
-  assert.deepEqual(result.missing.map(item => item.amount), [1])
-  assert.deepEqual(opened, ['chest-1', 'chest-2'], 'the task moves on to the next barrel instead of aborting')
-  assert.deepEqual(replaced, ['chest-2'], 'the skipped barrel keeps its old record (no refresh from a doubtful window)')
-  assert.deepEqual(result.unlocated, [])
+  assert.deepEqual(opened, ['chest-1'], 'uncertain arrival must be reconciled before another source is touched')
+  assert.deepEqual(replaced, [], 'a doubtful window must not replace the source record')
 
   const lines = readTraceLines(directory)
-  const skips = lines.filter(line => line.event === 'barrel_uncertain_skip')
-  assert.equal(skips.length, 1)
-  assert.equal(skips[0].chest, 'barrel@1,2,3')
+  const stops = lines.filter(line => line.event === 'barrel_uncertain_stop')
+  assert.equal(stops.length, 1)
+  assert.equal(stops[0].chest, 'barrel@1,2,3')
   const plans = lines.filter(line => line.event === 'slot_take_plan')
-  assert.equal(plans.length, 3, 'two attempts on the stuck barrel plus one on the healthy barrel')
+  assert.equal(plans.length, 2, 'only bounded attempts on the original source are allowed')
 })
 
 test('unlocated allocation is recorded as an inventory mismatch and reported back', async () => {

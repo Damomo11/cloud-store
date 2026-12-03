@@ -155,6 +155,48 @@ test('over-withdrawn loose stack is returned and only the requested amount is de
   assert.equal(fixture.upsertedItems[0].metaJson, '{"components":null,"metadata":null}')
 })
 
+test('uncertain transfer returns the whole batch before retrying without double deduction', async () => {
+  const f = createFixture([10])
+  const withdraw = f.service.warehouse.withdrawAllocations
+  let uncertain = true
+  f.service.warehouse.withdrawAllocations = async (...args) => {
+    const result = await withdraw(...args)
+    if (uncertain) { uncertain = false; throw Object.assign(new Error('uncertain arrival'), { uncertainTransfer: true }) }
+    return result
+  }
+  const owner = { uuid: 'vault-1', username: 'Vault', scope: 'custom', vaultName: '测试仓库' }
+  await f.service.handleWithdraw('Alice', '', owner, [{ itemId: 'minecraft:stone', displayName: '石头', amount: 10 }])
+  assert.equal(f.getWithdrawCalls(), 2)
+  assert.equal(f.depositCalls.filter(type => type === 'withdraw_overage_return').length, 1)
+  assert.equal(f.dropRequests.length, 1)
+  assert.equal(f.dropRequests[0].requested[0].amount, 10)
+  assert.deepEqual(f.balanceChanges.map(entry => entry.amount), [-10])
+})
+
+test('repeated uncertain batches are returned and aborted before any delivery', async () => {
+  const f = createFixture([10])
+  const withdraw = f.service.warehouse.withdrawAllocations
+  f.service.warehouse.withdrawAllocations = async (...args) => {
+    await withdraw(...args)
+    throw Object.assign(new Error('uncertain arrival'), { uncertainTransfer: true })
+  }
+  await assert.rejects(f.service.withdrawBatchWithQuantityGuard([f.allocation]), /确认连续异常.*回库/)
+  assert.equal(f.getWithdrawCalls(), 2)
+  assert.equal(f.depositCalls.filter(type => type === 'withdraw_overage_return').length, 2)
+  assert.deepEqual(f.dropRequests, [])
+  assert.deepEqual(f.balanceChanges, [])
+})
+
+test('unknown cursor recovery is preserved instead of blindly returning and retrying', async () => {
+  const f = createFixture([10])
+  const error = Object.assign(new Error('cursor requires recovery'), { uncertainTransfer: true, recoveryRequired: true })
+  f.service.warehouse.withdrawAllocations = async () => { throw error }
+  await assert.rejects(f.service.withdrawBatchWithQuantityGuard([f.allocation]), e => e === error)
+  assert.deepEqual(f.depositCalls, [])
+  assert.deepEqual(f.dropRequests, [])
+  assert.deepEqual(f.balanceChanges, [])
+})
+
 test('delivery result is sent to both recipient and actor when withdrawing for another player', async () => {
   const fixture = createFixture([10])
   const owner = { uuid: 'vault-1', username: 'Vault', scope: 'custom', vaultName: '测试仓库' }
