@@ -38,6 +38,7 @@ const NEW_ITEM_STACK_SIZES = {
   poplar_hanging_sign: 16,
   sulfur_cube_bucket: 1,
   music_disc_bounce: 1,
+  straw_bed: 1,
   sulfur_cube_spawn_egg: 64
 }
 function newItemStackSize (name) {

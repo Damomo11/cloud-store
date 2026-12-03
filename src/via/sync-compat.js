@@ -97,12 +97,20 @@ function installRepairSync (bot) {
   bot._client.prependListener('rel_entity_move', flattenMoveDelta)
   bot._client.prependListener('entity_move_look', flattenMoveDelta)
 
-  // ---- 写侧：teleport_confirm 补坐标 / block_dig status 移位 / use_entity 结构 / arm_animation → punch ----
+  // ---- 写侧：teleport_confirm 补坐标 / block_dig status 移位 / use_entity(interact/attack) / arm_animation → punch ----
   let lastTeleport = null
   bot._client.on('packet', (data, meta) => {
     if (meta?.name === 'position') {
-      // 26.3 的 clientbound teleport 结构与 26.1 相同（PositionMoveRotation），坐标可用
-      lastTeleport = { x: data.x, y: data.y, z: data.z, yaw: data.yaw, pitch: data.pitch }
+      // 26.3 的 clientbound teleport 结构与 26.1 相同（PositionMoveRotation），兼容相对坐标 flags
+      const pos = bot.entity?.position
+      const flags = data.flags && typeof data.flags === 'object' ? data.flags : null
+      lastTeleport = {
+        x: flags?.x && Number.isFinite(pos?.x) ? pos.x + data.x : data.x,
+        y: flags?.y && Number.isFinite(pos?.y) ? pos.y + data.y : data.y,
+        z: flags?.z && Number.isFinite(pos?.z) ? pos.z + data.z : data.z,
+        yaw: data.yaw,
+        pitch: data.pitch
+      }
     }
   })
 
@@ -130,16 +138,25 @@ function installRepairSync (bot) {
       Object.hasOwn(params, 'mouse') &&
       !Object.hasOwn(params, 'location')
     ) {
-      // 26.x ServerboundInteractPacket 改为 hand + 实体局部坐标 + sneak。
-      // Mineflayer 仍按旧版发送 mouse，缺少 location 会让序列化流直接销毁。
-      const hasHitPosition = ['x', 'y', 'z'].every(key => Number.isFinite(Number(params[key])))
-      params = {
-        target: params.target,
-        hand: 'main_hand',
-        location: hasHitPosition
-          ? { x: Number(params.x), y: Number(params.y), z: Number(params.z) }
-          : { x: 0, y: 0, z: 0 },
-        sneaking: Boolean(params.sneaking)
+      // 26.x：mouse=1（左键攻击）已拆为独立的 attack 包；mouse=0/2（右键交互）改为 use_entity(hand, location, sneaking)
+      if (params.mouse === 1) {
+        name = 'attack'
+        params = { entityId: params.target }
+      } else {
+        const isFiniteCoord = (v) =>
+          typeof v === 'number'
+            ? Number.isFinite(v)
+            : typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v))
+        const hasHitPosition = ['x', 'y', 'z'].every(key => isFiniteCoord(params[key]))
+        const hand = params.hand === 1 || params.hand === 'off_hand' ? 'off_hand' : 'main_hand'
+        params = {
+          target: params.target,
+          hand,
+          location: hasHitPosition
+            ? { x: Number(params.x), y: Number(params.y), z: Number(params.z) }
+            : { x: 0, y: 0, z: 0 },
+          sneaking: Boolean(params.sneaking)
+        }
       }
     }
     return origWrite(name, params)

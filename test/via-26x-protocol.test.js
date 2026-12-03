@@ -60,6 +60,20 @@ test('26.3 use_entity 兼容旧版 bot.useOn 载荷', () => {
   const { params } = roundTrip(pair, 'use_entity', writes[0].params)
   assert.strictEqual(params.hand, 'main_hand')
   assert.deepStrictEqual(params.location, { x: 0, y: 0, z: 0 })
+
+  // mouse=1（攻击实体）应映射为 26.3 独立的 attack 包；hand=1 应保留 off_hand；null 坐标不应误判
+  writes.length = 0
+  client.write('use_entity', { target: 42, mouse: 1, sneaking: true })
+  assert.deepStrictEqual(writes[0], { name: 'attack', params: { entityId: 42 } })
+  const atk = roundTrip(pair, 'attack', writes[0].params)
+  assert.strictEqual(atk.params.entityId, 42)
+
+  writes.length = 0
+  client.write('use_entity', { target: 7, mouse: 2, hand: 1, x: null, y: null, z: null, sneaking: false })
+  assert.deepStrictEqual(writes[0], {
+    name: 'use_entity',
+    params: { target: 7, hand: 'off_hand', location: { x: 0, y: 0, z: 0 }, sneaking: false }
+  })
 })
 
 test('rel_entity_move：properties 是打包位段（onGround|stepCount<<1），0/1/2 步三种形态', () => {
