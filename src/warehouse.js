@@ -1122,6 +1122,44 @@ class Warehouse {
     }
     if (!clickables.length) return { moved: 0, attempted: 0, deposited: [] }
 
+    // 容量配额：shift-click 的落点由服务器按"先并同类型未满堆、再开空格"
+    // 决定。按窗口实际容量先算这桶真正放得下哪几叠，放不进的这轮不点。
+    // 否则点了也落不了地（源格子永不清空），确认循环只能干等满 2000ms
+    // 超时（实测：14 叠沙子对 10 空位，超发的 4 叠白等整轮）。配额后每个
+    // 点出去的都落得了地，"格子清空"确认秒退。
+    const mergeHeadroom = new Map()
+    let emptySlots = 0
+    const containerRegion = Number.isInteger(container.inventoryStart)
+      ? container.inventoryStart
+      : (this.config.warehouse?.containerSlots || 27)
+    for (let slot = 0; slot < containerRegion; slot++) {
+      const slotItem = container.slots?.[slot]
+      if (!slotItem) { emptySlots++; continue }
+      const normalizedSlot = this.catalog.fromPrismarineItem(slotItem)
+      const slotStackSize = slotItem.stackSize || this.catalog.getStackSize(`minecraft:${slotItem.name}`)
+      mergeHeadroom.set(normalizedSlot.itemKey, (mergeHeadroom.get(normalizedSlot.itemKey) || 0) +
+        Math.max(0, slotStackSize - Number(slotItem.count || 0)))
+    }
+    const plan = []
+    for (const clickable of [...clickables].sort((a, b) => b.sourceCount - a.sourceCount)) {
+      const normalized = this.catalog.fromPrismarineItem(clickable.item)
+      const stackSize = clickable.item.stackSize || this.catalog.getStackSize(`minecraft:${clickable.item.name}`)
+      const headroom = mergeHeadroom.get(normalized.itemKey) || 0
+      if (headroom >= clickable.sourceCount) {
+        mergeHeadroom.set(normalized.itemKey, headroom - clickable.sourceCount)
+      } else {
+        const needSlots = Math.ceil((clickable.sourceCount - headroom) / Math.max(1, stackSize))
+        if (emptySlots < needSlots) {
+          this.debug(`deposit quota skip ${clickable.item.name} x${clickable.sourceCount}: merge=${headroom} empty=${emptySlots}`)
+          continue
+        }
+        emptySlots -= needSlots
+        mergeHeadroom.set(normalized.itemKey, 0)
+      }
+      plan.push(clickable)
+    }
+    if (!plan.length) return { moved: 0, attempted: 0, deposited: [] }
+
     const confirmTimeoutMs = Math.max(
       Number(this.config.timing?.containerSettleMs || 0),
       Number(this.config.timing?.inventoryUpdateTimeoutMs || 2000),
@@ -1129,7 +1167,7 @@ class Warehouse {
     )
     // 并发发完全部点击；单个点击失败/超时不阻塞其他格子（服务器吞包时
     // promise 挂起，用超时兜底，槽位未变空一律不记成功）
-    const results = await Promise.all(clickables.map(clickable =>
+    const results = await Promise.all(plan.map(clickable =>
       Promise.race([
         this.bot.clickWindow(clickable.windowSlot, 0, 1).then(() => ({ status: 'ok', clickable })).catch(() => ({ status: 'rejected', clickable })),
         sleep(confirmTimeoutMs).then(() => ({ status: 'timeout', clickable }))
@@ -1151,14 +1189,14 @@ class Warehouse {
     }
     let moved = 0
     const deposited = []
-    for (const clickable of clickables) {
+    for (const clickable of plan) {
       if (!container.slots?.[clickable.windowSlot]) {
         moved += clickable.sourceCount
         deposited.push({ ...this.catalog.fromPrismarineItem(clickable.item), amount: clickable.sourceCount })
       }
       else this.debug(`deposit batch slot ${clickable.item.name}@${clickable.windowSlot} unconfirmed, left in inventory`)
     }
-    return { moved, attempted: clickables.length, deposited }
+    return { moved, attempted: plan.length, deposited }
   }
 
   inventoryCountByItemKey (itemKey) {
