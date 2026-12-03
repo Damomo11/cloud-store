@@ -292,6 +292,7 @@ class StoreDb {
         requested_amount INTEGER NOT NULL,
         new_box_item_json TEXT NOT NULL DEFAULT '',
         extracted_items_json TEXT NOT NULL DEFAULT '[]',
+        reservation_context_json TEXT NOT NULL DEFAULT '{}',
         message TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
         updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -476,6 +477,7 @@ class StoreDb {
     this.ensureColumn('active_recovery_tasks', 'items_json', "TEXT NOT NULL DEFAULT '[]'")
     this.ensureColumn('active_recovery_tasks', 'deduction_key', "TEXT NOT NULL DEFAULT ''")
     this.ensureColumn('bot_recovery_tasks', 'deduction_key', "TEXT NOT NULL DEFAULT ''")
+    this.ensureColumn('shulker_repack_recovery', 'reservation_context_json', "TEXT NOT NULL DEFAULT '{}'")
     this.transaction(() => {
       const mismatchAdjustmentAdded = !this.db.prepare('PRAGMA table_info(inventory_mismatches)').all().some(column => column.name === 'balance_adjusted')
       this.ensureColumn('inventory_mismatches', 'balance_adjusted', 'INTEGER NOT NULL DEFAULT 0')
@@ -853,16 +855,20 @@ class StoreDb {
     const targetItem = this.rowToItem(details.targetItem || {})
     const beforeAmount = Number(details.beforeAmount || 0)
     const requestedAmount = Number(details.requestedAmount || 0)
+    const reservationContext = details.reservationContext || {}
     if (!details.ownerUuid || !details.oldBoxItemKey || !targetItem.itemKey || beforeAmount <= 0 || requestedAmount <= 0) {
       throw new Error('invalid prepared shulker repack recovery')
+    }
+    if (typeof reservationContext !== 'object' || Array.isArray(reservationContext)) {
+      throw new Error('invalid shulker reservation context')
     }
     try {
       this.db.prepare(`
         INSERT INTO shulker_repack_recovery (
           bot_id, state, owner_uuid, owner_username, old_box_item_key,
           source_chest_id, target_item_json, before_amount, requested_amount,
-          message, updated_at
-        ) VALUES (?, 'prepared', ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+          reservation_context_json, message, updated_at
+        ) VALUES (?, 'prepared', ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
       `).run(
         id,
         String(details.ownerUuid),
@@ -872,6 +878,7 @@ class StoreDb {
         JSON.stringify(targetItem),
         beforeAmount,
         requestedAmount,
+        JSON.stringify(reservationContext),
         String(details.message || '')
       )
     } catch (error) {
@@ -909,7 +916,7 @@ class StoreDb {
              old_box_item_key AS oldBoxItemKey, source_chest_id AS sourceChestId,
              target_item_json AS targetItemJson, before_amount AS beforeAmount,
              requested_amount AS requestedAmount, new_box_item_json AS newBoxItemJson,
-             extracted_items_json AS extractedItemsJson, message,
+             extracted_items_json AS extractedItemsJson, reservation_context_json AS reservationContextJson, message,
              created_at AS createdAt, updated_at AS updatedAt
       FROM shulker_repack_recovery WHERE bot_id = ? LIMIT 1
     `).get(String(botId || 'legacy'))
@@ -925,6 +932,12 @@ class StoreDb {
     }
     row.targetItem = parseItem(row.targetItemJson)
     row.newBoxItem = parseItem(row.newBoxItemJson)
+    try {
+      row.reservationContext = JSON.parse(row.reservationContextJson || '{}')
+    } catch {
+      row.reservationContext = {}
+    }
+    delete row.reservationContextJson
     try {
       row.extractedItems = JSON.parse(row.extractedItemsJson || '[]')
         .map(item => ({ ...(this.catalog?.canonicalizeStoredItem(item) || item), amount: Number(item.amount || 0) }))
@@ -953,7 +966,8 @@ class StoreDb {
         recovery.newBoxItem,
         recovery.extractedItems,
         recovery.ownerUsername,
-        recovery.message
+        recovery.message,
+        recovery.reservationContext
       )
       this.clearShulkerRepackRecovery(id)
       return recovery
@@ -998,7 +1012,15 @@ class StoreDb {
         committed = this.commitShulkerRepackRecovery(id)
       } else {
         committed = this.transaction(() => {
-          this.applyShulkerExtractionBalance(recovery.ownerUuid, recovery.oldBoxItemKey, recovery.newBoxItem, groundedExtracted, recovery.ownerUsername, recovery.message)
+          this.applyShulkerExtractionBalance(
+            recovery.ownerUuid,
+            recovery.oldBoxItemKey,
+            recovery.newBoxItem,
+            groundedExtracted,
+            recovery.ownerUsername,
+            recovery.message,
+            recovery.reservationContext
+          )
           this.clearShulkerRepackRecovery(id)
           return recovery
         })
@@ -1126,6 +1148,66 @@ class StoreDb {
       `)
       for (const item of grouped.values()) insert.run(String(reservationId), item.ownerUuid, item.itemKey, item.amount)
     })
+  }
+
+  adjustInventoryReservation (reservationId, ownerUuid, itemKey, delta) {
+    const id = String(reservationId || '')
+    const owner = String(ownerUuid || '')
+    const key = String(itemKey || '')
+    const change = Number(delta)
+    if (!id || !owner || !key || !Number.isSafeInteger(change) || change === 0) {
+      throw new Error('invalid inventory reservation adjustment')
+    }
+    const row = this.db.prepare(`
+      SELECT amount FROM inventory_reservations
+      WHERE reservation_id = ? AND owner_uuid = ? AND item_key = ?
+    `).get(id, owner, key)
+    const next = Number(row?.amount || 0) + change
+    if (next < 0) throw new Error(`inventory reservation would become negative: ${key}`)
+    if (next === 0) {
+      this.db.prepare(`
+        DELETE FROM inventory_reservations
+        WHERE reservation_id = ? AND owner_uuid = ? AND item_key = ?
+      `).run(id, owner, key)
+      return 0
+    }
+    if (change > 0) {
+      const available = this.db.prepare(`
+        SELECT b.amount - COALESCE(SUM(r.amount), 0) AS available
+        FROM balances b
+        LEFT JOIN inventory_reservations r
+          ON r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key
+        WHERE b.owner_uuid = ? AND b.item_key = ?
+        GROUP BY b.owner_uuid, b.item_key
+      `).get(owner, key)
+      if (Number(available?.available || 0) < change) {
+        throw new Error(`库存已被其他任务占用：${this.ownerLabel(owner)} ${key}`)
+      }
+    }
+    if (!row) {
+      this.db.prepare(`
+        INSERT INTO inventory_reservations (reservation_id, owner_uuid, item_key, amount)
+        VALUES (?, ?, ?, ?)
+      `).run(id, owner, key, next)
+    } else {
+      this.db.prepare(`
+        UPDATE inventory_reservations SET amount = ?
+        WHERE reservation_id = ? AND owner_uuid = ? AND item_key = ?
+      `).run(next, id, owner, key)
+    }
+    return next
+  }
+
+  assertInventoryReservation (reservationId, ownerUuid, itemKey, amount = 1) {
+    const required = Number(amount)
+    if (!Number.isSafeInteger(required) || required <= 0) throw new Error('invalid inventory reservation requirement')
+    const row = this.db.prepare(`
+      SELECT amount FROM inventory_reservations
+      WHERE reservation_id = ? AND owner_uuid = ? AND item_key = ?
+    `).get(String(reservationId || ''), String(ownerUuid || ''), String(itemKey || ''))
+    if (Number(row?.amount || 0) < required) {
+      throw new Error(`库存预留不足：${this.ownerLabel(ownerUuid)} ${itemKey}（需要 ${required}，实际 ${Number(row?.amount || 0)}）`)
+    }
   }
 
   releaseInventoryReservation (reservationId) {
@@ -3060,11 +3142,19 @@ class StoreDb {
     })
   }
 
-  applyShulkerExtraction (ownerUuid, oldBoxItemKey, newBoxItem, extractedItems, username = '', message = '') {
-    return this.transaction(() => this.applyShulkerExtractionBalance(ownerUuid, oldBoxItemKey, newBoxItem, extractedItems, username, message))
+  applyShulkerExtraction (ownerUuid, oldBoxItemKey, newBoxItem, extractedItems, username = '', message = '', reservationContext = null) {
+    return this.transaction(() => this.applyShulkerExtractionBalance(
+      ownerUuid,
+      oldBoxItemKey,
+      newBoxItem,
+      extractedItems,
+      username,
+      message,
+      reservationContext
+    ))
   }
 
-  applyShulkerExtractionBalance (ownerUuid, oldBoxItemKey, newBoxItem, extractedItems, username = '', message = '') {
+  applyShulkerExtractionBalance (ownerUuid, oldBoxItemKey, newBoxItem, extractedItems, username = '', message = '', reservationContext = null) {
     const extracted = (extractedItems || []).filter(item => Number(item.amount || 0) > 0)
     if (!ownerUuid || !oldBoxItemKey || !newBoxItem?.itemKey || !extracted.length) {
       throw new Error('invalid shulker extraction balance update')
@@ -3073,12 +3163,35 @@ class StoreDb {
       throw new Error(`shulker contents changed without a new item fingerprint: ${oldBoxItemKey}`)
     }
 
+    const reservationId = String(reservationContext?.reservationId || '')
+    const context = this.transactionContext.getStore() || {}
+    if (reservationId.startsWith('craft:') && context.craftOperationId !== reservationId) {
+      return this.transactionContext.run(
+        { ...context, craftOperationId: reservationId },
+        () => this.applyShulkerExtractionBalance(
+          ownerUuid,
+          oldBoxItemKey,
+          newBoxItem,
+          extracted,
+          username,
+          message,
+          reservationContext
+        )
+      )
+    }
+
     this.upsertItem(newBoxItem)
     this.adjustBalance(ownerUuid, oldBoxItemKey, -1)
     this.adjustBalance(ownerUuid, newBoxItem.itemKey, 1)
     for (const item of extracted) {
       this.upsertItem(item)
       this.adjustBalance(ownerUuid, item.itemKey, Number(item.amount || 0))
+    }
+    if (reservationId) {
+      this.adjustInventoryReservation(reservationId, ownerUuid, oldBoxItemKey, -1)
+      for (const item of extracted) {
+        this.adjustInventoryReservation(reservationId, ownerUuid, item.itemKey, Number(item.amount || 0))
+      }
     }
     this.addTransaction('shulker_repack', 'ok', ownerUuid, username || this.ownerLabel(ownerUuid), extracted,
       message || `old_box=${oldBoxItemKey}, new_box=${newBoxItem.itemKey}`)
