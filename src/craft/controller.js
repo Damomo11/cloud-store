@@ -507,12 +507,12 @@ class CraftController {
     const amount = new Map(this.db.getOwnerBalances(owner.uuid).map(row => [row.itemKey, { ...row }]))
     // Simulate the same concrete reservations and item-key order used at runtime.
     // A final-only estimate misses peaks while some inputs still occupy slots.
-    const reserved = new Map()
-    for (const row of this.allocate(plan.inventoryUses, this.availableItems(owner.uuid))) {
-      const previous = reserved.get(row.itemKey)
-      reserved.set(row.itemKey, previous
-        ? { ...previous, amount: previous.amount + row.amount }
-        : { ...row })
+    const allocations = this.allocate(plan.inventoryUses, this.availableItems(owner.uuid))
+    const reserved = new Map(merge(allocations).map(row => [row.itemKey, { ...row, withdrawMode: undefined }]))
+    const loose = new Map(merge(allocations.filter(row => row.withdrawMode !== 'shulker_extract')).map(row => [row.itemKey, row.amount]))
+    const checkSpace = () => {
+      const used = [...amount.values()].reduce((sum, item) => sum + Math.ceil(item.amount / Math.max(1, this.catalog.getStackSize(item.itemId))), 0)
+      if (quota && used > quota.quotaSlots) throw new Error(`合成过程中的仓库占用超出额度（${used}/${quota.quotaSlots} 槽）。`)
     }
     for (const step of plan.craftSteps) {
       // Batch granularity mirrors execution: each batch deducts its full input
@@ -523,8 +523,16 @@ class CraftController {
         const triggers = Math.min(this.maxTriggersPerBatch(step, pool, remaining), remaining)
         const inputs = this.allocate(step.inputs.map(input => ({ name: input.names[0], quantity: input.count * triggers })), pool)
         for (const input of inputs) {
-          const current = amount.get(input.itemKey)
-          if (current) current.amount -= input.amount
+          const fromLoose = Math.min(loose.get(input.itemKey) || 0, input.amount)
+          loose.set(input.itemKey, (loose.get(input.itemKey) || 0) - fromLoose)
+          const extracted = input.amount - fromLoose
+          const previous = amount.get(input.itemKey)
+          amount.set(input.itemKey, { ...input, amount: (previous?.amount || 0) + extracted })
+        }
+        // Extraction briefly adds loose balances while the source shell remains.
+        checkSpace()
+        for (const input of inputs) {
+          amount.get(input.itemKey).amount -= input.amount
           reserved.get(input.itemKey).amount -= input.amount
         }
         for (const output of step.outputs?.length ? step.outputs : [step.result]) {
@@ -534,9 +542,9 @@ class CraftController {
             const previous = pool.get(item.itemKey)
             pool.set(item.itemKey, { ...item, amount: (previous?.amount || 0) + output.count * triggers })
           }
+          loose.set(item.itemKey, (loose.get(item.itemKey) || 0) + output.count * triggers)
         }
-        const used = [...amount.values()].reduce((sum, item) => sum + Math.ceil(item.amount / Math.max(1, this.catalog.getStackSize(item.itemId))), 0)
-        if (quota && used > quota.quotaSlots) throw new Error(`合成过程中的仓库占用超出额度（${used}/${quota.quotaSlots} 槽）。`)
+        checkSpace()
         start += triggers
       }
     }
@@ -1020,6 +1028,7 @@ class CraftController {
         const resumeData = { ...operation.data }
         delete resumeData.recoveryIntent
         delete resumeData.recoveryBaseline
+        delete resumeData.recoveryLedgerBaseline
         delete resumeData.recoveryPhase
         delete resumeData.recoveryReconciled
         operation = this.ledger.checkpoint(id, 'ready', resumeData)

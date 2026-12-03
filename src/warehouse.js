@@ -1416,6 +1416,9 @@ class Warehouse {
     for (const allocation of allocations || []) {
       if (allocation.withdrawMode === 'shulker_extract') {
         const ownerUuid = String(allocation.ownerUuid || '')
+        if (this.db.isQuickShulkerExtractionEnabled && !this.db.isQuickShulkerExtractionEnabled(ownerUuid)) {
+          throw new Error('当前仓库已关闭快捷潜影盒取料。')
+        }
         const sourceKey = String(allocation.sourceShulkerItemKey || '')
         const reservedKey = String(allocation.reservationItemKey || sourceKey)
         const sourceCount = Number(allocation.sourceBoxCount)

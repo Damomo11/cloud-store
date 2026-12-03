@@ -3268,11 +3268,45 @@ class StoreDb {
       if (reservationContext?.sourceBox === true) {
         this.adjustInventoryReservation(reservationId, ownerUuid, newBoxItem.itemKey, 1)
         this.recordCraftBoxSourceChange(reservationId, ownerUuid, oldBoxItemKey, newBoxItem.itemKey)
+        this.rebaseCraftExtraction(reservationId, ownerUuid, oldBoxItemKey, newBoxItem, extracted)
       }
     }
     this.addTransaction('shulker_repack', 'ok', ownerUuid, username || this.ownerLabel(ownerUuid), extracted,
       message || `old_box=${oldBoxItemKey}, new_box=${newBoxItem.itemKey}`)
     return { ownerUuid, oldBoxItemKey, newBoxItem, extractedItems: extracted }
+  }
+
+  rebaseCraftExtraction (reservationId, ownerUuid, oldBoxItemKey, newBoxItem, extracted) {
+    const operation = this.db.prepare('SELECT owner_json AS ownerJson, data_json AS dataJson FROM craft_operations WHERE id = ?')
+      .get(reservationId)
+    if (!operation || JSON.parse(operation.ownerJson).uuid !== ownerUuid) throw new Error('craft extraction owner does not match operation')
+    const data = JSON.parse(operation.dataJson)
+    // The repack journal has proved this representation change. Persist it in
+    // the same transaction as balances so a crash before crafting cannot turn
+    // the new shell and extracted inputs into unexplained recovery gains.
+    const rebase = values => {
+      if (!Array.isArray(values)) return values
+      const rows = new Map(values.map(row => [row.itemKey, { ...row }]))
+      const source = rows.get(oldBoxItemKey)
+      if (!source || source.amount < 1) throw new Error('craft extraction baseline lacks the reserved source box')
+      source.amount--
+      for (const item of [{ ...newBoxItem, amount: 1 }, ...extracted]) {
+        const amount = (rows.get(item.itemKey)?.amount || 0) + item.amount
+        if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error('invalid craft extraction baseline amount')
+        rows.set(item.itemKey, { ...item, amount })
+      }
+      return [...rows.values()].filter(row => row.amount > 0)
+    }
+    for (const key of ['physicalTotals', 'physicalLedgerTotals', 'recoveryBaseline', 'recoveryLedgerBaseline']) {
+      if (Array.isArray(data[key])) data[key] = rebase(data[key])
+    }
+    if (data.recoveryIntent) {
+      for (const key of ['baseline', 'ledgerBaseline']) {
+        if (Array.isArray(data.recoveryIntent[key])) data.recoveryIntent[key] = rebase(data.recoveryIntent[key])
+      }
+    }
+    this.db.prepare('UPDATE craft_operations SET data_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+      .run(JSON.stringify(data), reservationId)
   }
 
   removeBalanceItems (ownerUuid, items) {
@@ -3716,6 +3750,8 @@ class StoreDb {
   getCraftAvailableRows (ownerUuid) {
     const owner = String(ownerUuid || '')
     const loose = this.getCraftAvailableItems(owner)
+    if (!this.isQuickShulkerExtractionEnabled(owner)) return loose
+    const filled = this.getShulkerContentsByBox(loose.filter(row => row.itemId.endsWith('shulker_box')).map(row => row.itemKey))
     const boxed = this.getOwnerCraftShulkerContents(owner).map(row => {
       const perBox = Number(row.sourceContainedAmountPerBox)
       const boxes = Number(row.sourceBoxCount)
@@ -3745,7 +3781,7 @@ class StoreDb {
         reservationAmount: boxes
       }
     })
-    return [...loose, ...boxed]
+    return [...loose.filter(row => !filled.get(row.itemKey)?.length), ...boxed]
   }
 
   findOwnerShulkersByContainedDisplayQuery (ownerUuid, query) {

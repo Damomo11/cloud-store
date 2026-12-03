@@ -213,3 +213,16 @@ test('craft batch extraction rejects a reservation for a different source box', 
     /源盒预留信息/
   )
 })
+
+
+test('craft extraction stops before touching a reserved box when the owner disables quick extraction', async () => {
+  const warehouse = {
+    db: { isQuickShulkerExtractionEnabled: () => false },
+    withdrawFromShulkerBoxes: async () => assert.fail('disabled extraction must not move the source box')
+  }
+  await assert.rejects(Warehouse.prototype.withdrawCraftBatchAllocationsLocked.call(warehouse, [{
+    ...ingot, ownerUuid: 'alice', amount: 5, withdrawMode: 'shulker_extract',
+    sourceShulkerItemKey: box.itemKey, sourceBoxCount: 1,
+    reservationItemKey: box.itemKey, reservationAmount: 1
+  }], { requireServerEvidence: true, operationId: 'craft:disabled' }), /关闭快捷潜影盒取料/)
+})

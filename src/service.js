@@ -1822,18 +1822,22 @@ class CloudStoreService {
     // withdrawal before aggregating by item id, so a planned pickup cannot also
     // become a craft input, whether it is loose or boxed.
     const consumedByKey = new Map()
+    const consumedBoxes = new Map()
     if (!reservationsAlreadyApplied) {
       for (const allocation of allocations || []) {
-        const itemKey = String(allocation?.itemKey || '')
+        const boxed = allocation?.withdrawMode === 'shulker_extract'
+        const itemKey = String(boxed ? allocation.sourceShulkerItemKey || '' : allocation?.itemKey || '')
         if (!itemKey) continue
         const ownerUuid = String(allocation?.ownerUuid || primaryOwnerUuid || '')
-        const amount = Number(allocation?.amount || 0)
+        const amount = Number(boxed ? allocation.reservationAmount || allocation.sourceBoxCount || 0 : allocation?.amount || 0)
         if (!ownerUuid || !Number.isFinite(amount) || amount <= 0) continue
         const key = `${ownerUuid}\u0000${itemKey}`
-        consumedByKey.set(key, Number(consumedByKey.get(key) || 0) + amount)
+        if (boxed) consumedBoxes.set(key, Math.max(Number(consumedBoxes.get(key) || 0), amount))
+        else consumedByKey.set(key, Number(consumedByKey.get(key) || 0) + amount)
       }
     }
 
+    for (const [key, amount] of consumedBoxes) consumedByKey.set(key, Number(consumedByKey.get(key) || 0) + amount)
     const stockByOwner = new Map()
     for (const ownerUuid of ownerUuids) {
       const availableCraftStock = {}
@@ -1855,10 +1859,13 @@ class CloudStoreService {
         const amount = Number(row?.amount || 0)
         if (!itemId || !Number.isFinite(amount) || amount <= 0) continue
         const rowOwner = String(row?.ownerUuid || ownerUuid)
-        const consumedKey = `${rowOwner}\u0000${itemKey}`
-        const consumed = Number(ownerConsumedByKey.get(consumedKey) || 0)
+        const boxed = row.withdrawMode === 'shulker_extract'
+        const consumedKey = `${rowOwner}\u0000${boxed ? row.sourceShulkerItemKey : itemKey}`
+        const consumed = boxed
+          ? Number(consumedByKey.get(consumedKey) || 0) * row.sourceContainedAmountPerBox
+          : Number(ownerConsumedByKey.get(consumedKey) || 0)
         const remaining = Math.max(0, amount - consumed)
-        if (ownerConsumedByKey.has(consumedKey)) ownerConsumedByKey.set(consumedKey, Math.max(0, consumed - amount))
+        if (!boxed && ownerConsumedByKey.has(consumedKey)) ownerConsumedByKey.set(consumedKey, Math.max(0, consumed - amount))
         if (!remaining) continue
         const name = itemId.replace(/^minecraft:/, '')
         availableCraftStock[name] = Number(availableCraftStock[name] || 0) + remaining

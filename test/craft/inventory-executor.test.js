@@ -711,6 +711,33 @@ test('single-trigger wave preflight avoids replaying every prefix while checking
   assert.ok(large <= small * 20, `planning identity reads grew too quickly: ${small} -> ${large}`)
 })
 
+test('bulk full-stack dye planning stops once the minimum safe click count is reached', async t => {
+  const stacks = 16
+  const triggers = stacks * 64
+  const step = { requiresTable: false, result: { name: 'black_dye', count: 1 }, inputs: [{ names: ['ink_sac'], count: 1 }] }
+  let reads = 0
+  let planningReads
+  let plan
+  const f = proportionalFixture(Array.from({ length: stacks }, () => item('ink_sac', 64)),
+    Array.from({ length: stacks }, () => item('black_dye', 64)), step, {
+      triggers,
+      waveAfter: index => [
+        ...Array.from({ length: stacks - index - 1 }, () => item('ink_sac', 64)),
+        ...Array.from({ length: index + 1 }, () => item('black_dye', 64))
+      ],
+      debugCraft: (event, details) => { if (event === 'executor.grid_waves_planned') { planningReads = reads; plan = details } }
+    })
+  const normalize = f.catalog.fromPrismarineItem.bind(f.catalog)
+  f.catalog.fromPrismarineItem = value => { reads++; return normalize(value) }
+  const result = await f.executor.execute({ step, triggers })
+  assert.deepEqual(amounts(result.produced), [['minecraft:black_dye', triggers]])
+  assert.equal(plan.waves.length, stacks)
+  assert.ok(plan.waves.every(wave => wave.triggers === 64 && wave.clickCount === 2))
+  assert.equal(f.clicks.filter(click => click.slot === 0 && click.mode === 1).length, stacks)
+  t.diagnostic(`1024 dye triggers: ${planningReads} planning identity reads; ${plan.elapsedMs.toFixed(3)} ms; ${stacks * 3} grid/result clicks`)
+  assert.ok(planningReads < stacks * stacks * 40, `optimal full-stack plan unnecessarily searched alternatives: ${planningReads}`)
+})
+
 test('repeated wildcard ingredient cells can use different concrete item variants in later waves', async () => {
   const step = { ...stickStep, requiresTable: false }
   const first = item('oak_planks', 15, 'first variant')

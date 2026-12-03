@@ -163,12 +163,28 @@ class CraftPlanner {
       bestCost = branchCostOf(state, best);
     }
     for (const recipe of recipes) {
-      const trial = cloneState(state);
-      this.expandRecipe(item, remaining, recipe, trial, resolver, depth, qty - remaining);
-      const cost = branchCostOf(state, trial);
-      if (bestCost === null || compareBranchCost(cost, bestCost) < 0) {
-        bestCost = cost;
-        best = trial;
+      const portions = [remaining];
+      // Alternative recipes can share an order: e.g. 32 ink sacs plus 32
+      // wither roses supply 64 dyes even though neither branch alone can.
+      if (recipes.length > 1 && !recipe.inputs.some(input => input.names.includes(item))) {
+        const inputs = new Map();
+        for (const input of recipe.inputs) {
+          const name = this.chooseCandidate(input.names, state);
+          inputs.set(name, (inputs.get(name) ?? 0) + input.count);
+        }
+        const triggers = Math.min(...[...inputs].map(([name, count]) => Math.floor((state.available.get(name) ?? 0) / count)));
+        const portion = triggers * recipe.result.count;
+        if (Number.isFinite(portion) && portion > 0 && portion < remaining) portions.push(portion);
+      }
+      for (const portion of portions) {
+        const trial = cloneState(state);
+        this.expandRecipe(item, portion, recipe, trial, resolver, depth, qty - remaining);
+        if (portion < remaining) this.planItem(item, remaining - portion, trial, resolver, depth + 1);
+        const cost = branchCostOf(state, trial);
+        if (bestCost === null || compareBranchCost(cost, bestCost) < 0) {
+          bestCost = cost;
+          best = trial;
+        }
       }
     }
     if (best) {
