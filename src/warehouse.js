@@ -3334,8 +3334,7 @@ class Warehouse {
     let total = 0
     const inventoryStart = Number.isInteger(window.inventoryStart) ? window.inventoryStart : this.expectedContainerSlots()
     const inventoryEnd = Number.isInteger(window.inventoryEnd) ? window.inventoryEnd : Number.MAX_SAFE_INTEGER
-    for (const item of window.items()) {
-      if (!Number.isInteger(item.slot) || item.slot < inventoryStart || item.slot >= inventoryEnd) continue
+    for (const item of this.windowItemsInRange(window, inventoryStart, inventoryEnd)) {
       const normalized = this.catalog.fromPrismarineItem(item)
       if (normalized.itemKey === itemKey) total += item.count
     }
@@ -4399,11 +4398,24 @@ class Warehouse {
   }
 
   containerContentItems (container) {
-    const maxSlot = this.expectedContainerSlots()
-    const items = typeof container.containerItems === 'function'
-      ? container.containerItems()
-      : container.items()
-    return items.filter(item => Number.isInteger(item.slot) && item.slot >= 0 && item.slot < maxSlot)
+    return this.windowItemsInRange(container, 0, this.expectedContainerSlots())
+  }
+
+  windowItemsInRange (window, start, end) {
+    if (Array.isArray(window.slots)) {
+      const items = []
+      for (let slot = start; slot < Math.min(end, window.slots.length); slot++) {
+        const item = window.slots[slot]
+        // Mineflayer remaps shared Item.slot values when copying inventory.
+        // The window array owns the index; copy without changing the shared Item.
+        if (item) items.push(item.slot === slot ? item : Object.assign(Object.create(Object.getPrototypeOf(item)), item, { slot }))
+      }
+      return items
+    }
+    const items = start === 0 && typeof window.containerItems === 'function'
+      ? window.containerItems()
+      : window.items()
+    return items.filter(item => Number.isInteger(item.slot) && item.slot >= start && item.slot < end)
   }
 
   warnUnexpectedContainerWindow (container, chest) {

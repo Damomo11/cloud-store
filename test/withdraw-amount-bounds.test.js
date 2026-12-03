@@ -75,3 +75,22 @@ test('ordinary withdrawal keeps its remaining count nonnegative after a normal t
   assert.equal(result.moved, 10)
   assert.equal(result.remaining, 0)
 })
+
+test('partial withdrawal counts the source remainder by its window index when item.slot was remapped', async () => {
+  const f = fixture([56])
+  f.container.containerItems = () => f.slots.slice(0, 27).filter(Boolean)
+  f.warehouse.movePartialContainerSlotToInventory = async () => {
+    // Mineflayer shares Item instances across windows and changes item.slot.
+    // The window still holds 16 in source slot 0 and 40 in inventory slot 27.
+    f.slots[0] = { slot: 40, name: 'stone', count: 16 }
+    f.slots[27] = { slot: 9, name: 'stone', count: 40 }
+  }
+
+  assert.equal(await f.warehouse.tryWithdrawExactFrom(f.container, ITEM_KEY, 40), 40)
+  assert.equal(f.warehouse.countContainerItem(f.container, ITEM_KEY), 16)
+  assert.equal(f.warehouse.windowInventoryCountByItemKey(f.container, ITEM_KEY), 40)
+  assert.equal(f.slots[0].slot, 40, 'counting must not mutate the shared Item')
+  assert.equal(f.slots[27].slot, 9, 'counting must not mutate the shared Item')
+  assert.deepEqual(f.warehouse.containerContentItems(f.container).map(item => item.slot), [0])
+  assert.equal(f.trace.some(entry => entry.event === 'take_pass_amount_exceeded'), false)
+})
