@@ -1838,6 +1838,20 @@ class Warehouse {
         const chest = { chestId: group.chestId, x: slot.x, y: slot.y, z: slot.z, blockName: slot.blockName }
 
         while (remaining > 0 && boxesRemaining > 0) {
+          // 执行前复核账面余额：同单其他批次（整盒交付/先前拆盒）可能已把该
+          // 源盒账扣光，而木桶槽位记录仍在（实物没动）。不复核会在物理拆盒
+          // 后的结账事务里把账扣成负数，整单回滚（2026-12-03 生产案例）。
+          if (this.db.getBalance(allocation.ownerUuid, sourceKey) < 1) {
+            this.trace('decision', 'shulker_source_balance_exhausted', {
+              item: targetItem.displayName || allocation.itemKey,
+              keyTail: shortKey(allocation.itemKey),
+              sourceBox: { key: sourceKey, keyTail: shortKey(sourceKey) },
+              ownerUuid: allocation.ownerUuid,
+              remaining,
+              decision: '账面已无该源盒实例（可能已被同单整盒交付/先前拆盒扣掉），停止拆盒，剩余计入缺失'
+            })
+            break
+          }
           // 容量兜底：目标物品装不下、或没有格子放源盒（潜影盒带指纹基本不可并堆）
           // 时停止拆盒——继续拿盒只会以"取潜影盒失败，实际取出 0 个"整单报错。
           if (this.inventoryFreeCapacityForItem(allocation.itemKey) <= 0 ||

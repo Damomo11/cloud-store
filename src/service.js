@@ -4258,14 +4258,23 @@ class CloudStoreService {
       const availableRows = rows
         .map(row => ({
           ...row,
-          availableAmount: Math.max(0, Number(row.amount || 0) - Number(reservedLooseItems.get(row.itemKey) || 0))
+          // 同一指纹盒既是"货"（整盒交付）也是"拆盒容器"（盒装取货）：
+          // 两本预留账必须合并扣减，否则同一实例会被各预定一次导致超卖
+          //（2026-12-03 生产案例：9 个盒子被规划了 10 次使用）。
+          availableAmount: Math.max(0, Number(row.amount || 0)
+            - Number(reservedLooseItems.get(row.itemKey) || 0)
+            - Number(reservedShulkerBoxes.get(row.itemKey) || 0))
         }))
         .filter(row => row.availableAmount > 0)
       const looseAvailable = availableRows.reduce((sum, row) => sum + row.availableAmount, 0)
       const displayName = request.displayName || this.catalog.getDisplayName(request.itemId)
       const shulkerRows = this.resolveShulkerRowsForWithdraw(ownerUuid, request)
       const shulkerAvailable = shulkerRows.reduce((sum, row) => {
-        const reserved = Math.min(Number(reservedShulkerBoxes.get(row.shulkerItemKey) || 0), Number(row.shulkerAmount || 0))
+        const reserved = Math.min(
+          Number(reservedShulkerBoxes.get(row.shulkerItemKey) || 0)
+            + Number(reservedLooseItems.get(row.shulkerItemKey) || 0),
+          Number(row.shulkerAmount || 0)
+        )
         const availableBoxes = Math.max(0, Number(row.shulkerAmount || 0) - reserved)
         return sum + availableBoxes * Number(row.containedAmount || 0)
       }, 0)
@@ -4301,7 +4310,8 @@ class CloudStoreService {
         if (remainingRequest <= 0) break
         const perBox = Number(row.containedAmount || 0)
         const ownedBoxes = Number(row.shulkerAmount || 0)
-        const reserved = reservedShulkerBoxes.get(row.shulkerItemKey) || 0
+        const reserved = (reservedShulkerBoxes.get(row.shulkerItemKey) || 0)
+          + (reservedLooseItems.get(row.shulkerItemKey) || 0)
         const availableBoxes = Math.max(0, ownedBoxes - reserved)
         if (perBox <= 0 || availableBoxes <= 0 || !this.isFullSingleItemShulkerRow(row)) continue
 
@@ -4338,7 +4348,8 @@ class CloudStoreService {
         if (remainingInside <= 0) break
         const perBox = Number(row.containedAmount || 0)
         const ownedBoxes = Number(row.shulkerAmount || 0)
-        const reserved = reservedShulkerBoxes.get(row.shulkerItemKey) || 0
+        const reserved = (reservedShulkerBoxes.get(row.shulkerItemKey) || 0)
+          + (reservedLooseItems.get(row.shulkerItemKey) || 0)
         const availableBoxes = Math.max(0, ownedBoxes - reserved)
         if (perBox <= 0 || availableBoxes <= 0) continue
 
@@ -4369,6 +4380,7 @@ class CloudStoreService {
       const perBox = Number(row.containedAmount || 0)
       const ownedBoxes = Number(row.shulkerAmount || 0)
       const reserved = Number(reservedShulkerBoxes.get(row.shulkerItemKey) || 0)
+        + Number(reservedLooseItems.get(row.shulkerItemKey) || 0)
       const availableBoxes = Math.max(0, ownedBoxes - reserved)
       if (perBox <= 0 || availableBoxes <= 0) continue
       if (!this.isSingleItemShulkerRow(row)) continue
@@ -4396,6 +4408,7 @@ class CloudStoreService {
       const perBox = Number(row.containedAmount || 0)
       const ownedBoxes = Number(row.shulkerAmount || 0)
       const reserved = Number(reservedShulkerBoxes.get(row.shulkerItemKey) || 0)
+        + Number(reservedLooseItems.get(row.shulkerItemKey) || 0)
       const availableBoxes = Math.max(0, ownedBoxes - reserved)
       if (perBox <= 0 || availableBoxes <= 0) continue
       const boxes = Math.min(availableBoxes, Math.ceil(remainingInside / perBox))
