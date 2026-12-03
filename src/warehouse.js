@@ -2040,11 +2040,13 @@ class Warehouse {
             }
             // 拆盒前的背包基线：恢复复核时用来判断目标物品是否真的进了背包
             const inventoryBaseline = this.inventoryCountByItemKey(allocation.itemKey)
-            // The quick-open plugin also changes the source box fingerprint in
-            // the player inventory. Its repack/NBT reconciliation below verifies
-            // that extra change, outside the ordinary click snapshot contract.
+            // Confirm the real slot/cursor delta, permitting only the known
+            // source box's container component to change during extraction.
+            // Repack/NBT reconciliation below still checks the final contents.
             let moved = await this.tryWithdrawExactFrom(quickWindow, allocation.itemKey, toTake, [], {
-              confirmServerClicks: false, packStacks: Boolean(allocation.reservationContext?.sourceBox)
+              confirmServerClicks: true, requireServerEvidence: Boolean(allocation.reservationContext?.sourceBox),
+              quickSourceSlot: quickWindow.inventoryStart + sourceSlot - 9,
+              packStacks: Boolean(allocation.reservationContext?.sourceBox)
             })
             this.debug(`shulker extract open source=${sourceKey} available=${available} moved=${moved} remaining=${remaining}`)
             this.trace('take', 'shulker_take_result', {
@@ -2619,7 +2621,9 @@ class Warehouse {
           const topUp = Math.min(shortfall, windowLeft)
           if (topUp > 0) {
             const topped = await this.tryWithdrawExactFrom(window, allocation.itemKey, topUp, [], {
-              confirmServerClicks: false, packStacks: Boolean(allocation.reservationContext?.sourceBox)
+              confirmServerClicks: true, requireServerEvidence: Boolean(allocation.reservationContext?.sourceBox),
+              quickSourceSlot: window.inventoryStart + sourceSlot - 9,
+              packStacks: Boolean(allocation.reservationContext?.sourceBox)
             })
             this.trace('take', 'shulker_recheck_topup', {
               shortfall,
@@ -2982,7 +2986,8 @@ class Warehouse {
       ? createConfirmedWindowClicker(this.bot, this.catalog, this.config,
         (event, details) => this.trace('take', event, details), {
           allowContainer: true,
-          resyncInvalidatedConfirmation: true
+          resyncInvalidatedConfirmation: true,
+          ...(options.quickSourceSlot === undefined ? {} : { quickSourceSlot: options.quickSourceSlot })
         })
       : null
     if (options.requireServerEvidence && !confirmedClick) {

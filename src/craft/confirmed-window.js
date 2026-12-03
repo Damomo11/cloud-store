@@ -27,6 +27,15 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
     ? !a && !b
     : a.count === b.count && catalog.fromPrismarineItem(a).itemKey === catalog.fromPrismarineItem(b).itemKey
   const sameItem = (a, b) => a && b && catalog.fromPrismarineItem(a).itemKey === catalog.fromPrismarineItem(b).itemKey
+  const boxShell = value => {
+    if (!value || value.count !== 1 || !value.name?.endsWith('shulker_box')) return null
+    const shell = copy(value)
+    const containerType = type => type === 'container' || type === 'minecraft:container'
+    shell.components = (shell.components || []).filter(component => !containerType(component.type))
+    shell.removedComponents = (shell.removedComponents || []).filter(component => !containerType(component.type || component))
+    return { type: shell.type, metadata: shell.metadata, nbt: shell.nbt,
+      components: shell.components, removedComponents: shell.removedComponents }
+  }
   const failure = message => Object.assign(new Error(message), { recoveryRequired: true })
   const debug = (event, details) => {
     try { emitDebug(event, typeof details === 'function' ? details() : details) } catch { /* Logging cannot affect window confirmation. */ }
@@ -150,9 +159,22 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
     ]
   }
 
+  let quickSourceShell = null
   const click = async function (window, slot, mouseButton, mode, check, accept) {
     check()
-    const allowedContainer = options.allowContainer && window.type?.match(/^minecraft:generic_9x[1-6]$/) &&
+    const quickSourceSlot = options.quickSourceSlot
+    const quickBox = quickSourceSlot !== undefined
+    if (quickBox && (!Number.isInteger(quickSourceSlot) || quickSourceSlot < window.inventoryStart ||
+      quickSourceSlot >= window.inventoryEnd || !boxShell(window.slots[quickSourceSlot]) || slot === quickSourceSlot)) {
+      throw failure('quick-box source slot changed or was selected for transfer')
+    }
+    if (quickBox) {
+      const shell = boxShell(window.slots[quickSourceSlot])
+      if (quickSourceShell && !isDeepStrictEqual(quickSourceShell, shell)) throw failure('quick-box source identity changed between clicks')
+      quickSourceShell ||= deserialize(serialize(shell))
+    }
+    const allowedContainer = options.allowContainer &&
+      (window.type?.match(/^minecraft:generic_9x[1-6]$/) || (quickBox && window.type === 'minecraft:shulker_box')) &&
       window.inventoryEnd - window.inventoryStart === 36 && window.slots.length === window.inventoryEnd
     const allowed = window.type?.match(/^minecraft:(inventory|crafting)$/) ||
       (allowedContainer && (mode === 1 || (mode === 0 && [0, 1].includes(mouseButton)))) ||
@@ -162,6 +184,12 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
       throw failure('confirmed craft click lost its inventory window')
     }
     const expected = window.slots.map(value => copy(value))
+    // The plugin rewrites only this source box's container component while
+    // moving its contents. Its shell/owner identity and every other slot and
+    // cursor remain strict. Final box NBT and ledger settlement are separate.
+    const slotEqual = (before, after, index) => quickBox && index === quickSourceSlot
+      ? boxShell(before) !== null && isDeepStrictEqual(boxShell(before), boxShell(after))
+      : equal(before, after)
     let cursor = copy(window.selectedItem)
     const value = expected[slot]
     if (mode === 0) {
@@ -212,7 +240,7 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
         else if (!equal(cursor, lastRejected.carried)) {
           lastMismatch = { reason: 'cursor', expected: summarize(cursor), observed: summarize(lastRejected.carried) }
         } else {
-          const index = expected.findIndex((value, index) => index !== 0 && !equal(value, lastRejected.slots[index]))
+          const index = expected.findIndex((value, index) => index !== 0 && !slotEqual(value, lastRejected.slots[index], index))
           if (index >= 0) lastMismatch = { reason: 'slot', slot: index, expected: summarize(expected[index]), observed: summarize(lastRejected.slots[index]) }
         }
       }
@@ -279,7 +307,7 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
         const matches = mode === 1
           ? accept(slots, carried)
           : equal(cursor, carried) && expected.every((value, index) =>
-            (ignoredRecipePreview && index === 0) || equal(value, slots[index]))
+            (ignoredRecipePreview && index === 0) || slotEqual(value, slots[index], index))
         if (matches && (!offhand || !offhand.mismatch)) {
           confirmed = { slots, carried, stateId: packet.stateId,
             rawSlots: deserialize(serialize(raw)), rawCarried: deserialize(serialize(packet.carriedItem)) }
