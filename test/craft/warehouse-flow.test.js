@@ -140,6 +140,23 @@ function fixture () {
     counts: () => ({ withdrawCalls, depositCalls }) }
 }
 
+test('a table-open failure is marked retryable only after physical recovery finishes', async t => {
+  const { CraftController } = require('../../src/craft/controller')
+  const f = fixture(); t.after(() => f.db.close())
+  const input = f.seed('alice', 'oak_planks', 2)
+  f.executor.execute = async () => {
+    throw Object.assign(new Error('crafting table window did not open'), { recoveryRequired: true })
+  }
+  const controller = new CraftController({ ...f, botId: 'bot-a' })
+  await assert.rejects(controller.run({ actor: 'Alice', owner: { uuid: 'alice' }, item: 'stick', quantity: 4 }),
+    error => error.message === 'crafting table window did not open；实物恢复和对账已完成')
+  assert.deepEqual(controller.ledger.pending(), [])
+  assert.deepEqual(f.getInventory(), [])
+  assert.equal(f.db.getBalance('alice', input.itemKey), 2)
+  assert.equal(f.stored.get(input.itemKey).count, 2)
+  assert.equal(f.db.getOwnerTotalByItemId('alice', 'minecraft:stick'), 0)
+})
+
 // Physical box opening is a seam; reservations, fingerprint changes, conversion,
 // strict return confirmation and the controller's complete chain are real.
 function withBoxedStock (f) {

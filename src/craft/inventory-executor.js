@@ -697,27 +697,38 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
   }
 
   async function openCraftingWindow (table, check) {
-    if (bot.currentWindow) return bot.currentWindow
+    if (bot.currentWindow) throw error('unexpected window before opening crafting table', true)
     if (typeof bot.activateBlock !== 'function') return null
     let resolveWindow
     let openedWindow
     const pending = new Promise(resolve => { resolveWindow = resolve })
     const onOpen = window => { openedWindow = window; resolveWindow(window) }
-    bot.once?.('windowOpen', onOpen)
-    try {
-      await bot.activateBlock(table)
-    } catch (cause) {
-      bot.removeListener?.('windowOpen', onOpen)
-      throw error('crafting table window could not be opened', true, cause)
-    }
+    bot.on?.('windowOpen', onOpen)
     // currentWindow exists as soon as open_window arrives; windowOpen means
     // Mineflayer has also received the initial inventory contents.
-    let window = openedWindow
-    const windowDeadline = Date.now() + 5_000
+    let window
     try {
-      while (!window && Date.now() < windowDeadline) {
+      for (let attempt = 1; attempt <= 3 && !window; attempt++) {
         check()
-        window = await Promise.race([pending, new Promise(resolve => setTimeout(() => resolve(null), 25))])
+        // Repeating activation is safe only before a menu has opened and
+        // before any crafting click. A menu still receiving its contents is
+        // waited on rather than activated again.
+        if (!openedWindow && !bot.currentWindow) {
+          validateArrival(table.position)
+          emitDebug('executor.window_open_attempt', { attempt,
+            position: { x: table.position.x, y: table.position.y, z: table.position.z } })
+          try { await bot.activateBlock(table) } catch (cause) {
+            throw error('crafting table window could not be opened', true, cause)
+          }
+        }
+        window = openedWindow
+        const windowDeadline = Date.now() + 5_000
+        while (!window && Date.now() < windowDeadline) {
+          check()
+          window = await Promise.race([pending, new Promise(resolve => setTimeout(() => resolve(null), 25))])
+        }
+        if (!window) emitDebug('executor.window_open_timeout', { attempt,
+          windowId: bot.currentWindow?.id ?? null, windowType: bot.currentWindow?.type ?? null })
       }
       check()
     } finally {

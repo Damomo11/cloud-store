@@ -329,7 +329,9 @@ function serverFixture (target, triggers, options = {}) {
   const table = { name: 'crafting_table', position: new Vec3(10, 64, 10) }
   bot.blockAt = () => table
   bot.findBlocks = () => [table.position]
+  let openAttempts = 0
   bot.activateBlock = async () => {
+    if (++openAttempts <= (options.ignoreOpens || 0)) return
     menu = windows.createWindow(3, 'minecraft:crafting', 'Crafting')
     for (let slot = 9; slot < 45; slot++) menu.updateSlot(slot + 1, copy(player.slots[slot]))
     bot.currentWindow = windows.createWindow(3, 'minecraft:crafting', 'Crafting')
@@ -346,6 +348,7 @@ function serverFixture (target, triggers, options = {}) {
   const executor = createInventoryExecutor(bot, catalog, config, { gotoNear: async () => {} }, (event, details) => events.push({ event, details }))
   const totals = () => catalog.aggregatePrismarineItems(player.slots.slice(9, 45).filter(Boolean)).map(value => [value.itemId, value.amount]).sort()
   return { bot, player, config, executor, step, clicks, events, totals, closedWindows, get shifts () { return shifts },
+    get openAttempts () { return openAttempts },
     splitVariantInput () {
       const a = copy(player.slots[9], Math.floor(triggers / 2))
       const b = copy(player.slots[9], triggers - a.count)
@@ -521,6 +524,30 @@ test('crafting waits for initial table contents after the window id is assigned'
   t.after(f.close)
   const result = await f.executor.execute({ step: f.step, triggers: 64 })
   assert.deepEqual(result.produced.map(value => [value.itemId, value.amount]), [['minecraft:piston', 64]])
+  assert.equal(f.openAttempts, 1)
+})
+
+test('a missed table activation retries before the first crafting click', async t => {
+  const f = serverFixture('piston', 64, { ignoreOpens: 1 })
+  t.after(f.close)
+  f.config.craft.timeoutMs = 30_000
+  const result = await f.executor.execute({ step: f.step, triggers: 64 })
+  assert.equal(f.openAttempts, 2)
+  assert.deepEqual(result.produced.map(value => [value.itemId, value.amount]), [['minecraft:piston', 64]])
+  assert.equal(f.events.filter(event => event.event === 'executor.window_open_timeout').length, 1)
+})
+
+test('three unopened table activations stop without consuming craft inputs', async t => {
+  const f = serverFixture('piston', 64, { ignoreOpens: 10 })
+  t.after(f.close)
+  f.config.craft.timeoutMs = 30_000
+  const before = f.totals()
+  await assert.rejects(f.executor.execute({ step: f.step, triggers: 64 }),
+    error => error.recoveryRequired && error.message === 'crafting table window did not open')
+  assert.equal(f.openAttempts, 3)
+  assert.equal(f.shifts, 0)
+  assert.deepEqual(f.totals(), before)
+  assert.equal(f.bot.listenerCount('windowOpen'), 0)
 })
 
 test('an incorrect wave output stops the batch before staging more inputs', async t => {

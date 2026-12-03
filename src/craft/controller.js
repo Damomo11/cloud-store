@@ -970,6 +970,7 @@ class CraftController {
               const reconciled = this.ledger.get(recovered.operationId)
               if (reconciled && !['completed', 'complete', 'failed'].includes(reconciled.state)) {
                 this.ledger.finish(recovered.operationId, 'failed', `合成失败后已完成实物恢复：${error.message}`)
+                error.message += '；实物恢复和对账已完成'
               }
             }
         } catch (recoverError) {

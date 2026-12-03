@@ -293,6 +293,23 @@ test('runCraftCommand propagates an unsettled failure without a success message'
   }
 })
 
+test('craft failure replies through the receiving bot after dispatch to another worker', async t => {
+  const sender = createFixture()
+  const worker = createFixture()
+  t.after(() => { sender.close(); worker.close() })
+  t.mock.method(console, 'error', () => {})
+  giveStock(sender, 'uuid-alice', 'minecraft:oak_planks', 16)
+  worker.service.craftController = { run: async () => { throw new Error('crafting table window did not open') } }
+  await sender.service.handleCraft('Alice', '!合成 stick 8', { uuid: 'uuid-alice', scope: 'personal' })
+  let failure
+  try { await sender.tasks[0].run(worker.service) } catch (error) { failure = error }
+  assert.ok(failure)
+  worker.service.handleCommandError('Alice', failure)
+  assert.equal(sender.sent.at(-1).text, '操作失败：crafting table window did not open')
+  assert.equal(worker.sent.length, 0)
+  assert.equal(worker.service.active, null)
+})
+
 test('craft logging follows the order to another worker and can be disabled during execution', async () => {
   const sender = createFixture()
   const worker = createFixture()

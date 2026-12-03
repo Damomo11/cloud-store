@@ -1325,6 +1325,8 @@ class CloudStoreService {
       this.msg(username, repair
         ? `给 ${context.targetUsername} 修装备失败：${error.message}`
         : `给 ${context.targetUsername} 的取货失败：${error.message}`)
+    } else if (typeof error?.craftNotify === 'function') {
+      error.craftNotify(`操作失败：${error.message}`)
     } else {
       this.msg(username, `操作失败：${error.message}`)
     }
@@ -3113,6 +3115,9 @@ class CloudStoreService {
       return result
     } catch (error) {
       this.debugCraft('service.command_failure', { message: error.message, target: command.target })
+      // Success already uses the receiving bot's notifier. Failures must use
+      // the same sender even when the pool selected a different worker.
+      error.craftNotify = notify
       throw error
     } finally {
       this.craftRequestDebugEnabled = previousDebug
