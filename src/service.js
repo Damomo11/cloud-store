@@ -156,7 +156,6 @@ class CloudStoreService {
     this.craftDebugWriter = line => console.log(line)
     this.cushionDebugWriter = line => console.log(line)
     this.webAuth = null
-    this.accountedResidual = new Map()
     // index.js 注入：重启前的全局收尾（断开所有 bot、关订阅/DB）与进程退出。
     this.hotReloadShutdownHook = null
     this.hotReloadExitHook = null
@@ -1574,6 +1573,8 @@ class CloudStoreService {
       this.msg(username, `${botName} 开最近容器同步失败（${error.message}），继续清背包；如有幻影物品以服务器实际为准。`)
     }
     const result = await this.warehouse.depositInventoryForOwner(this.config.momoOwner, 'momo')
+    // 背包里可能带着已记过 momo 账的残留：这次入库的部分销账，没能入库的部分继续保留标记。
+    this.markAccountedResidualStored(result.deposited)
     if (result.deposited.length) {
       console.warn(`[clear-backpack:${this.botId}] ${botName} cleared: ${this.formatItemList(result.deposited)}`)
       this.msg(username, `${botName} 背包已清空：${this.formatItemList(result.deposited)} 已存入仓库并记入 momo 兜底账。`)
@@ -5428,18 +5429,25 @@ class CloudStoreService {
   accountResidualAsMomo (items, message = '') {
     const normalized = this.mergeItems(items || []).filter(item => item.amount > 0)
     if (!normalized.length) return
-    this.db.addBalanceItems(this.config.momoOwner, normalized)
-    this.db.addTransaction('residual_to_momo', 'ok', this.config.momoOwner, 'momo', normalized, message)
-    for (const item of normalized) {
-      this.accountedResidual.set(item.itemKey, (this.accountedResidual.get(item.itemKey) || 0) + item.amount)
+    // 「已记账」数量和记账写在同一事务里落库。它只存在内存里的话，记账后、实物入库前
+    // 进程重启（热重载、崩溃），下次任务前同一批实物会再记一次。
+    const record = () => {
+      this.db.addBalanceItems(this.config.momoOwner, normalized)
+      this.db.addTransaction('residual_to_momo', 'ok', this.config.momoOwner, 'momo', normalized, message)
+      for (const item of normalized) {
+        this.db.addAccountedResidual?.(this.botId, item.itemKey, item.amount)
+      }
     }
+    if (typeof this.db.transaction === 'function') this.db.transaction(record)
+    else record()
     console.warn(`Residual inventory accounted as momo: ${this.formatItemList(normalized)} ${message}`)
   }
 
   unaccountedResidualItems (held) {
     const result = []
+    this.db.trimAccountedResidual?.(this.botId, new Map(held.map(item => [item.itemKey, item.amount])))
     for (const item of held) {
-      const accounted = this.accountedResidual.get(item.itemKey) || 0
+      const accounted = Number(this.db.getAccountedResidual?.(this.botId, item.itemKey) || 0)
       const amount = item.amount - accounted
       if (amount > 0) result.push({ ...item, amount })
     }
@@ -5448,10 +5456,7 @@ class CloudStoreService {
 
   markAccountedResidualStored (items) {
     for (const item of items || []) {
-      const current = this.accountedResidual.get(item.itemKey) || 0
-      const next = Math.max(0, current - item.amount)
-      if (next > 0) this.accountedResidual.set(item.itemKey, next)
-      else this.accountedResidual.delete(item.itemKey)
+      this.db.addAccountedResidual?.(this.botId, item.itemKey, -item.amount)
     }
   }
 
