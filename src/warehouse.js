@@ -4,7 +4,7 @@ const { distanceBetween } = require('./path/cushion-candidate-planner')
 const { CushionLeaseRegistry } = require('./path/cushion-lease-registry')
 const { CushionTravelController } = require('./path/cushion-travel-controller')
 const Vec3 = require('vec3')
-const { sleep, sumBy, notchYawDeg, notchPitchDeg } = require('./utils')
+const { sleep, sumBy, notchYawDeg, notchPitchDeg, stableStringify } = require('./utils')
 const { logLocalError } = require('./localErrorLog')
 const { isFatalProtocolReadError } = require('./botConnection')
 const { traceEvent, shortKey } = require('./traceLog')
@@ -411,7 +411,10 @@ class Warehouse {
             })
           : null
         let progress = true
-        while (progress && this.bot.inventory.items().length) {
+        let passCount = 0
+        const maxPassesPerChest = 32
+        while (progress && passCount < maxPassesPerChest && this.bot.inventory.items().length) {
+          passCount++
           progress = false
           // The bot inventory snapshot can lag behind the open window after a
           // shift-click. Use the window's live player-inventory slots so a
@@ -948,7 +951,7 @@ class Warehouse {
       if (row.slot === null || row.slot === undefined || row.slot < 0 || row.slot >= containerSlots) continue
       chest.usedSlots.add(row.slot)
       const info = inventorySpace.get(row.itemKey)
-      if (info) {
+      if (info && !info.noMerge) {
         chest.sameItemFree += Math.max(0, info.stackSize - Number(row.amount || 0))
       }
     }
@@ -1019,17 +1022,51 @@ class Warehouse {
     return best
   }
 
+  isNonMergeableInventoryItem (item) {
+    if (!item) return false
+    const itemId = `minecraft:${item.name}`
+    if (this.catalog?.isBeeContainer?.(itemId)) {
+      const components = Array.isArray(item.components) ? item.components : []
+      if (components.some(component => ['bees', 'block_entity_data', 'custom_data'].includes(component?.type))) {
+        return true
+      }
+      if (item.nbt) return true
+    }
+    return false
+  }
+
+  canStackPhysicallyInWindow (a, b) {
+    if (!a || !b) return false
+    if (a.name !== b.name) return false
+    if (a.type != null && b.type != null && a.type !== b.type) return false
+    const stackSize = Number(a.stackSize || b.stackSize || this.catalog?.getStackSize?.(`minecraft:${a.name}`) || 64)
+    if (stackSize <= 1) return false
+    const componentsA = Array.isArray(a.components) ? a.components : []
+    const componentsB = Array.isArray(b.components) ? b.components : []
+    const removedA = Array.isArray(a.removedComponents) ? a.removedComponents : []
+    const removedB = Array.isArray(b.removedComponents) ? b.removedComponents : []
+    if (this.catalog?.mcData?.supportFeature?.('itemsWithComponents') ||
+        componentsA.length || componentsB.length || removedA.length || removedB.length) {
+      return stableStringify({ components: componentsA, removedComponents: removedA }) ===
+        stableStringify({ components: componentsB, removedComponents: removedB })
+    }
+    return (a.metadata ?? null) === (b.metadata ?? null) &&
+      stableStringify(a.nbt ?? null) === stableStringify(b.nbt ?? null)
+  }
+
   currentDepositSpaceByItemKey () {
     const map = new Map()
     for (const item of this.bot.inventory.items()) {
       const normalized = this.catalog.fromPrismarineItem(item)
       const stackSize = item.stackSize || this.catalog.getStackSize(`minecraft:${item.name}`)
+      const noMerge = this.isNonMergeableInventoryItem(item)
       const existing = map.get(normalized.itemKey)
       if (existing) {
         existing.amount += item.count
         existing.stackSize = Math.max(existing.stackSize, stackSize)
+        if (!noMerge) existing.noMerge = false
       } else {
-        map.set(normalized.itemKey, { itemKey: normalized.itemKey, stackSize, amount: item.count })
+        map.set(normalized.itemKey, { itemKey: normalized.itemKey, stackSize, amount: item.count, noMerge })
       }
     }
     return map
@@ -1239,7 +1276,7 @@ class Warehouse {
       if (!slotItem) { empties.push(slot); continue }
       const key = this.catalog.fromPrismarineItem(slotItem).itemKey
       const free = Math.max(0, stackSizeOf(slotItem) - Number(slotItem.count || 0))
-      if (free > 0) slotFree.set(slot, { key, free })
+      if (free > 0) slotFree.set(slot, { key, free, item: slotItem })
     }
 
     const entries = []
@@ -1257,14 +1294,12 @@ class Warehouse {
       const sourceCount = Math.max(0, Number(sourceWindowItem.count || 0))
       if (!sourceCount) continue
       const stackSize = stackSizeOf(item)
-      // 规划落点序列：先并自己同 key 的部分堆（free 大的先），余下开自己的空格。
-      // 装不满整叠也照规划部分落账（这桶能吃多少吃多少，剩余光标放回源格
-      // 留给下一桶——桶 A 只有 34 可叠+0 空格时，64 沙子也该落 34 而不是
-      // 整叠跳过白跑一趟）。
+      // 规划落点序列：先并自己同 key 且物理组件一致的部分堆（free 大的先），余下开自己的空格。
+      // 含蜂蜂箱与空蜂箱/不同蜜蜂的蜂箱虽共用账本 itemKey，但服务端不可合并，必须跳过合并直接进空槽。
       const dests = []
       let left = sourceCount
       for (const [slot, info] of [...slotFree.entries()]
-        .filter(([, info]) => info.key === key && info.free > 0)
+        .filter(([, info]) => info.key === key && info.free > 0 && this.canStackPhysicallyInWindow(info.item, sourceWindowItem))
         .sort((a, b) => b[1].free - a[1].free)) {
         if (left <= 0) break
         const take = Math.min(info.free, left)
@@ -1277,7 +1312,7 @@ class Warehouse {
         const take = Math.min(stackSize, left)
         dests.push({ slot, take })
         left -= take
-        if (stackSize - take > 0) slotFree.set(slot, { key, free: stackSize - take })
+        if (stackSize - take > 0) slotFree.set(slot, { key, free: stackSize - take, item: sourceWindowItem })
       }
       if (!dests.length) {
         this.debug(`deposit planned skip ${item.name} x${sourceCount}: no own-slot capacity`)
@@ -1299,6 +1334,14 @@ class Warehouse {
     let moved = 0
     const deposited = []
     for (const entry of entries) {
+      const beforeDestCounts = new Map()
+      for (const dest of entry.dests) {
+        const currentDest = container.slots?.[dest.slot]
+        const destKey = currentDest ? this.catalog.fromPrismarineItem(currentDest).itemKey : null
+        beforeDestCounts.set(dest.slot, destKey === entry.key ? Number(currentDest.count || 0) : 0)
+      }
+      const hasMergedDest = entry.dests.some(dest => (beforeDestCounts.get(dest.slot) || 0) > 0)
+      let returnedToSource = false
       try {
         if (container.selectedItem) {
           // 上一叠异常残留的光标：先放回上一叠源格尝试清空（拿不起时这叠跳过）
@@ -1320,6 +1363,7 @@ class Warehouse {
         }
         if (container.selectedItem) {
           // 部分落账的剩余或规划外失败：放回源格，物品留给下一桶
+          returnedToSource = true
           await this.bot.clickWindow(entry.windowSlot, 0, 0)
           await cursorEmpty(800)
         }
@@ -1327,10 +1371,33 @@ class Warehouse {
           this.debug(`deposit planned cursor stuck for ${entry.item.name}: no credit`)
           continue
         }
-        // 记账：按源格实际剩余算落账量（部分落账记差额；整叠时源格清空、
-        // sourceCount 全落）。光标已清空，不存在在途歧义。
-        const remaining = Number(container.slots?.[entry.windowSlot]?.count || 0)
-        const movedCount = entry.sourceCount - remaining
+        // 等待落位确认：放回源格时需等源格回包恢复非空（防止 cursorEmpty 早于 set_slot
+        // 导致 remaining 误读为 0）；向非空合并槽点击且存在真实连接时等待 settle 确认未被退回。
+        if (returnedToSource) {
+          const settleDeadline = Date.now() + Math.max(200, Number(this.config?.timing?.containerSettleMs ?? 250))
+          while (Date.now() < settleDeadline && !container.slots?.[entry.windowSlot]) {
+            await sleep(25)
+          }
+        } else if (hasMergedDest && this.bot?._client) {
+          const settleMs = Math.max(0, Number(this.config?.timing?.containerSettleMs ?? 250))
+          if (settleMs > 0) await sleep(settleMs)
+        }
+        // 双向核对：必须同时满足“源格实际减少”与“预占目标格同 key 数量实际增加”，
+        // 杜绝因本地预测/回包时序差造成的假记账与死循环。
+        const sourceSlotItem = container.slots?.[entry.windowSlot]
+        const remaining = sourceSlotItem && this.catalog.fromPrismarineItem(sourceSlotItem).itemKey === entry.key
+          ? Number(sourceSlotItem.count || 0)
+          : (sourceSlotItem ? entry.sourceCount : 0)
+        const sourceDecrease = Math.max(0, entry.sourceCount - remaining)
+        let destIncrease = 0
+        for (const dest of entry.dests) {
+          const currentDest = container.slots?.[dest.slot]
+          if (!currentDest) continue
+          if (this.catalog.fromPrismarineItem(currentDest).itemKey !== entry.key) continue
+          const before = beforeDestCounts.get(dest.slot) || 0
+          destIncrease += Math.max(0, Number(currentDest.count || 0) - before)
+        }
+        const movedCount = Math.min(sourceDecrease, destIncrease)
         if (movedCount > 0) {
           moved += movedCount
           deposited.push({ ...this.catalog.fromPrismarineItem(entry.item), amount: movedCount })
@@ -1371,7 +1438,7 @@ class Warehouse {
         continue
       }
       const normalized = this.catalog.fromPrismarineItem(item)
-      if (normalized.itemKey === itemKey) {
+      if (normalized.itemKey === itemKey && this.canStackPhysicallyInWindow(item, inventoryItem)) {
         free += Math.max(0, (item.stackSize || stackSize) - item.count)
       }
     }
