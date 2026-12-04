@@ -30,6 +30,9 @@ const DEDUCTION_KEY_SALT = `${Date.now().toString(36)}${Math.random().toString(3
 // 第一只受理，其余直接回复"已在进行中"。
 const hotReloadProcessState = { running: false }
 
+// !任务清空 的进程级受理时间戳：防止 N 只 bot 同时听到指令各清一遍、各回一句。
+const taskClearProcessState = { lastAt: 0 }
+
 async function recoverAndResumeCraft (service, controller) {
   const recovered = await controller.recover()
   if (recovered?.status !== 'resumable') return recovered
@@ -663,6 +666,21 @@ class CloudStoreService {
         console.error(`[clear-backpack:${this.botId}] failed:`, error)
         this.msg(username, `${this.bot.username || this.botId} 清空背包失败：${error.message}`)
       })
+      return
+    }
+    // 任务清空同样绕过任务队列：它正是为"bot 全部忙死、普通指令进不去"的
+    // 场景准备的（2026-12-04 合成回库挂死事故）。任务池是进程级共享的，多只
+    // bot 会同时听到指令，用时间戳去重，只让第一只受理并回复。
+    if (normalizedCommand === '!任务清空') {
+      if (!this.isAdmin(username)) {
+        this.msg(username, '你没有权限使用任务清空命令。')
+        return
+      }
+      const now = Date.now()
+      if (now - taskClearProcessState.lastAt < 2000) return
+      taskClearProcessState.lastAt = now
+      const result = this.taskPool.hardClearAll('!任务清空')
+      this.msg(username, `任务已强制清空：排队 ${result.cancelledQueued} 个、运行中 ${result.inFlightCleared} 个（请求停止 ${result.stopRequested} 个），任务大锁与格子占用已复位。挂死任务直接抛弃，背包残留可用 !急救 处理。`)
       return
     }
     // 玩家输入记录：原样保留玩家怎么输入的（公屏/私聊渠道、原始文本），
