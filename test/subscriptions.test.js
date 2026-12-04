@@ -141,6 +141,52 @@ test('new server payment format is recognized and balance suffix is ignored', ()
   context.close(manager)
 })
 
+// 2026-12-01 服务器回执金额去小数去单位（「转账 5.00 TSLC」→「转账 5 C」，
+// 同期 bot-platform 的 top_up_confirm 因严格小数正则断流——这里识别层的
+// 金额是可选小数（\d+(?:\.\d{1,2})?）本就兼容，用例把新格式钉进回归：
+// 三层识别（管理页正则→内置→启发式）+ 转出排除在整数金额下全部保持语义。
+test('december integer amounts without currency decimals are recognized on every layer', () => {
+  const context = createContext()
+  const manager = new SubscriptionManager(context.db, context.config, { disableNetworkTime: true })
+  manager.networkTime.trusted = true
+  manager.networkTime.now = () => 1_800_000_000_000
+  context.db.upsertPlayer('uuid-alice', 'Alice')
+  context.db.upsertPlayer('uuid-nan', 'NanKinz2')
+
+  // 内置格式层：整数金额（无小数、单位只剩 C）照常入账。
+  const builtin = manager.handleSystemMessage('✔ 收到「Alice」转来的 5 C，剩余 1 C', 'BotOne')
+  assert.equal(builtin.matched, true)
+  assert.equal(builtin.player.username, 'Alice')
+  assert.equal(builtin.amountCents, 500)
+  assert.equal(manager.getWallet('uuid-alice').balanceCents, 500)
+  // 内置旧格式（[TSLLLLL] 你收到了来自 X 的 N C）同样吃整数。
+  const builtinLegacy = manager.handleSystemMessage('[TSLLLLL] 你收到了来自 Alice 的 3 C', 'BotOne')
+  assert.equal(builtinLegacy.matched, true)
+  assert.equal(builtinLegacy.amountCents, 300)
+
+  // 启发式层：用绝不会命中的自定义正则逼管道走第三层，整数金额照常入账。
+  manager.updateSettings({ ...manager.getSettings(), paymentRegex: String.raw`\[NEVER\]\s*(?<player>\S+)\s+的\s+(?<amount>\d+\.\d{2})\s+C` })
+  const heuristic = manager.handleSystemMessage('✔ 收到「Alice」转来 2 C，余额 1 C', 'BotOne')
+  assert.equal(heuristic.matched, true)
+  assert.equal(heuristic.amountCents, 200)
+  assert.equal(manager.getWallet('uuid-alice').balanceCents, 1000)
+
+  // 管理页「充值正则测试」探针：内置与启发式兜底对整数金额同样报命中。
+  const probe = manager.testPaymentRegex(manager.getSettings().paymentRegex, '✔ 收到「Alice」转来的 5 C，剩余 1 C')
+  assert.equal(probe.matched, true)
+  assert.equal(probe.amountCents, 500)
+
+  // 转出排除不受金额格式影响：bot 整数转账回执仍然拦在识别层之前。
+  const outgoing = manager.handleSystemMessage('✔ 已向「NanKinz2」转账 25 C，剩余 5 C', 'XMCBot01')
+  assert.equal(outgoing.matched, false)
+  assert.equal(manager.getWallet('uuid-nan').balanceCents, 0)
+
+  // 整数不是放开校验：三位小数仍拒绝并进未识别日志。
+  assert.equal(manager.handleSystemMessage('收到来自 Alice 的 5.555 C', 'BotOne').matched, false)
+  assert.ok(manager.listUnrecognizedPaymentLogs().some(row => row.message.includes('5.555')))
+  context.close(manager)
+})
+
 test('bot outgoing transfer receipt is not mistaken for a deposit', () => {
   const context = createContext()
   const manager = new SubscriptionManager(context.db, context.config, { disableNetworkTime: true })
