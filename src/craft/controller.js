@@ -159,13 +159,6 @@ const AUTO_RECOVER_TIMEOUT_MS = 120000
 // 等）不应把全库锁到人工介入；重试无果才降级为记异常销账（settleRecoveryDiff）。
 const RECOVER_RETRY_ATTEMPTS = 3
 const RECOVER_RETRY_DELAY_MS = 500
-function withTimeout (promise, ms) {
-  let timer
-  const timeout = new Promise((resolve, reject) => {
-    timer = setTimeout(() => reject(new Error(`自动恢复超时（${Math.round(ms / 1000)} 秒）`)), ms)
-  })
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
-}
 
 function sleep (ms) { return new Promise(resolve => setTimeout(resolve, ms)) }
 
@@ -711,7 +704,7 @@ class CraftController {
     // Recover before taking the new order's non-reentrant warehouse lock.
     if (this.ledger.pending(this.botId).length) {
       this.debug('controller.pending_recovery_start', { pendingCount: this.ledger.pending(this.botId).length })
-      const recovered = await withTimeout(this.recover(), AUTO_RECOVER_TIMEOUT_MS)
+      const recovered = await this.recover()
       this.debug('controller.pending_recovery_complete', { status: recovered.status, operationId: recovered.operationId || null })
       if (this.ledger.pending(this.botId).length) throw new Error('本机器人存在未恢复的合成任务，请先执行 !合成恢复。')
     }
@@ -956,7 +949,7 @@ class CraftController {
       if (!cancelled && this.ledger.pending(this.botId).length) {
         this.debug('controller.auto_recovery_start', { pendingCount: this.ledger.pending(this.botId).length })
         try {
-          const recovered = await this.measurePhase('auto_recovery', {}, () => withTimeout(this.recover(), AUTO_RECOVER_TIMEOUT_MS))
+          const recovered = await this.measurePhase('auto_recovery', {}, () => this.recover())
           this.debug('controller.auto_recovery_complete', {
             status: recovered.status,
             operationId: recovered.operationId || null,
@@ -1157,10 +1150,12 @@ class CraftController {
     }
   }
 
-  async depositReturn (operation, check) {
+  async depositReturn (operation, check, { warehouseLockHeld = false } = {}) {
     const deposited = await this.warehouse.depositAllPossible({
-      // 合成流程不再持全局仓库锁（见 run()），回库改用与 !存 一致的桶级租约并行模式。
+      // Ordinary returns acquire short barrel-selection locks. Recovery already
+      // holds the global lock across reconciliation: do not acquire it twice.
       barrelLease: true,
+      warehouseLockHeld,
       requireServerEvidence: true,
       craftBatch: true,
       onCraftDepositDebug: (event, details) => this.debug(event, { ...details, operationId: operation.id, transfer: 'deposit' }),
@@ -1219,11 +1214,19 @@ class CraftController {
     })
   }
 
-  async recover () {
+  async recover ({ timeoutMs = AUTO_RECOVER_TIMEOUT_MS } = {}) {
     if (this.active || this.executor?.isBusy()) throw new Error('旧合成操作尚未结束，不能开始恢复。')
     this.debug('controller.recovery_start', { botId: this.botId, pendingCount: this.ledger.pending(this.botId).length })
     const lease = { abort: new AbortController() }
     this.active = lease
+    // Abort the work itself, not just the caller waiting for it. Retain the
+    // active lease and lock until in-flight physical operations have drained.
+    const timeout = setTimeout(() => {
+      if (this.active !== lease) return
+      const error = new Error(`自动恢复超时（${Math.round(timeoutMs / 1000)} 秒）`)
+      error.recoveryTimeout = true
+      this.cancel(error)
+    }, Math.max(1, Number(timeoutMs) || AUTO_RECOVER_TIMEOUT_MS))
     const check = () => {
       if (lease.abort.signal.aborted) {
         const reason = lease.abort.signal.reason
@@ -1242,6 +1245,7 @@ class CraftController {
             check()
             this.debug('controller.recovery_attempt', { attempt: attempt + 1, maxAttempts: RECOVER_RETRY_ATTEMPTS })
             const result = await this.recoverLocked(check, { finalAttempt: attempt + 1 === RECOVER_RETRY_ATTEMPTS })
+            check()
             this.debug('controller.recovery_complete', { status: result.status, operationId: result.operationId || null, diffRegistered: Boolean(result.diffRegistered) })
             return result
           } catch (error) {
@@ -1272,8 +1276,9 @@ class CraftController {
         const result = this.settleRecoveryDiff(lastError, actual, check)
         this.debug('controller.recovery_complete', { status: result.status, operationId: result.operationId, diffRegistered: Boolean(result.diffRegistered) })
         return result
-      })
+      }, { signal: lease.abort.signal })
     } finally {
+      clearTimeout(timeout)
       if (this.active === lease) this.active = null
     }
   }
@@ -1444,7 +1449,7 @@ class CraftController {
     this.debug('controller.recovery_return_start', { operationId: operation.id, items: this.summarizeItems(this.inventory()) })
     let deposited
     try {
-      const returned = await this.depositReturn(operation, check)
+      const returned = await this.depositReturn(operation, check, { warehouseLockHeld: true })
       deposited = returned.deposited
       operation = returned.operation
     } catch (error) {
