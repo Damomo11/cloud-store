@@ -3288,7 +3288,10 @@ class StoreDb {
         this.adjustInventoryReservation(reservationId, ownerUuid, newBoxItem.itemKey, 1, reservationOptions)
         // 恢复补账时合成单可能已被管理员强制终止（state=failed）：源盒台账与
         // 提取重排只属于那个任务，跳过改写、只保留余额入账，恢复才能收尾。
-        if (reservationContext.tolerateMissingReservation !== true) {
+        // 仍在执行的合成单相反：余盒已经换成了新的物品键，源盒台账与恢复基线
+        // 必须跟着这次拆盒走，否则订单收尾时按旧键找不到源盒，之后的恢复也会
+        // 拿拆盒前的基线对比，把拆出的原料当成多出来的物品。
+        if (runningCraft || reservationContext.tolerateMissingReservation !== true) {
           this.recordCraftBoxSourceChange(reservationId, ownerUuid, oldBoxItemKey, newBoxItem.itemKey)
           this.rebaseCraftExtraction(reservationId, ownerUuid, oldBoxItemKey, newBoxItem, extracted)
         }

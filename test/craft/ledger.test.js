@@ -152,6 +152,53 @@ test('confirmed shulker repack transfers the craft reservation to extracted mate
   } finally { f.close() }
 })
 
+test('confirmed shulker repack moves the craft source-box ledger and baselines to the new box', () => {
+  const f = fixture()
+  const remainingBox = { ...boxedPlank, itemKey: 'box|oak-remaining', metaJson: '{"contents":56}' }
+  try {
+    f.db.addBalanceItems(owner.uuid, [qty(boxedPlank, 1), qty(plank, 8)])
+    const allocations = [{
+      ...qty(stick, 4),
+      withdrawMode: 'shulker_extract',
+      sourceShulkerItemKey: boxedPlank.itemKey,
+      sourceBoxCount: 1,
+      reservationItemKey: boxedPlank.itemKey,
+      reservationAmount: 1
+    }]
+    f.ledger.begin(input({
+      allocations,
+      data: { held: [], pending: null, stepIndex: 0, plan: { steps: 2 },
+        physicalTotals: [qty(boxedPlank, 1), qty(plank, 8)], boxReservations: f.ledger.boxReservations(allocations) }
+    }))
+    f.db.beginShulkerRepackRecovery('bot-a', {
+      ownerUuid: owner.uuid,
+      ownerUsername: owner.username,
+      oldBoxItemKey: boxedPlank.itemKey,
+      sourceChestId: 'chest-a',
+      targetItem: stick,
+      beforeAmount: 60,
+      requestedAmount: 4,
+      reservationContext: { reservationId: 'craft:1', sourceBox: true }
+    })
+    f.db.markShulkerRepackPhysicalChange('bot-a', remainingBox, [qty(stick, 4)])
+
+    f.db.commitShulkerRepackRecovery('bot-a')
+
+    // The remaining shell stays reserved until the order ends, and the extracted
+    // inputs stay reserved for the batch that is about to consume them.
+    assert.deepEqual(
+      f.db.db.prepare('SELECT item_key AS itemKey, amount FROM inventory_reservations WHERE reservation_id = ? ORDER BY item_key').all('craft:1'),
+      [{ itemKey: remainingBox.itemKey, amount: 1 }, { itemKey: stick.itemKey, amount: 4 }]
+    )
+    const data = f.ledger.get('craft:1').data
+    assert.deepEqual(data.boxReservations, [{ itemKey: remainingBox.itemKey, amount: 1 }])
+    // Baselines follow the confirmed box -> shell + inputs change, so a later
+    // recovery does not compare against the pre-extraction warehouse.
+    assert.deepEqual(Object.fromEntries(data.physicalTotals.map(item => [item.itemKey, item.amount])),
+      { [plank.itemKey]: 8, [remainingBox.itemKey]: 1, [stick.itemKey]: 4 })
+  } finally { f.close() }
+})
+
 test('repack commit for a released craft reservation books balances without reservations', () => {
   const f = fixture()
   const remainingBox = { ...boxedPlank, itemKey: 'box|oak-released', metaJson: '{"contents":56}' }
