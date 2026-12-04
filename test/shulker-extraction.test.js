@@ -796,6 +796,268 @@ test('shulker return accepts a delayed inventory update without clicking twice',
   assert.equal(refreshed, true)
 })
 
+test('shulker return rechecks the chest after closing when the deposit confirmation arrives late', async () => {
+  const boxInfo = { itemKey: 'box-key', itemId: 'minecraft:purple_shulker_box', displayName: '紫色潜影盒' }
+  const box = { name: 'purple_shulker_box', slot: 44, count: 1, stackSize: 1, normalized: boxInfo }
+  // While a container window is open, server slot packets only update that window.
+  // The bot's own inventory is copied from the window when it closes (mineflayer copyInventory).
+  const server = { boxInChest: false }
+  let inventory = [box]
+  let clicks = 0
+  let opens = 0
+  const snapshots = []
+  const openWindow = () => {
+    opens++
+    const slots = new Array(63).fill(null)
+    if (!server.boxInChest) slots[27 + box.slot - 9] = box
+    else slots[3] = { ...box, slot: 3 }
+    const window = {
+      inventoryStart: 27,
+      inventoryEnd: 63,
+      slots,
+      containerItems: () => slots.slice(0, 27).filter(Boolean),
+      close () { inventory = server.boxInChest ? [] : [box] }
+    }
+    return window
+  }
+  const bot = {
+    inventory: { inventoryStart: 9, items: () => inventory },
+    // The server applies the shift-click at once. Its packets do not reach this window
+    // before the confirmation timeouts run out.
+    clickWindow: async () => { clicks++; server.boxInChest = true }
+  }
+  const catalog = {
+    fromPrismarineItem: item => ({ ...item.normalized, amount: item.count }),
+    isShulkerBox: itemId => /shulker_box$/.test(itemId),
+    getStackSize: () => 1
+  }
+  const config = structuredClone(DEFAULT_CONFIG)
+  config.debug = false
+  config.timing.containerSettleMs = 0
+  config.timing.inventoryUpdateTimeoutMs = 200
+  const warehouse = new Warehouse(bot, {}, catalog, config)
+  warehouse.openContainerAt = async () => openWindow()
+  warehouse.refreshChestSnapshot = (chest, container) => { snapshots.push(container.containerItems().length) }
+
+  const returned = await warehouse.returnShulkerToChest({ chestId: '1,2,3', x: 1, y: 2, z: 3, blockName: 'barrel' }, box)
+
+  assert.equal(returned.itemKey, boxInfo.itemKey)
+  assert.equal(clicks, 1, 'the box was already put back, so it must not be clicked twice')
+  assert.equal(opens, 2, 'the chest is reopened once to confirm the box by its real contents')
+  assert.deepEqual(inventory, [])
+  assert.deepEqual(snapshots, [0, 1], 'the chest record ends up listing the returned box')
+})
+
+test('shulker return still fails when the box stays in the backpack', async () => {
+  const boxInfo = { itemKey: 'box-key', itemId: 'minecraft:purple_shulker_box', displayName: '紫色潜影盒' }
+  const box = { name: 'purple_shulker_box', slot: 44, count: 1, stackSize: 1, normalized: boxInfo }
+  let inventory = [box]
+  let clicks = 0
+  let opens = 0
+  const openWindow = () => {
+    opens++
+    const slots = new Array(63).fill(null)
+    slots[27 + box.slot - 9] = box
+    return {
+      inventoryStart: 27,
+      inventoryEnd: 63,
+      slots,
+      containerItems: () => [],
+      close () { inventory = [box] }
+    }
+  }
+  const bot = {
+    inventory: { inventoryStart: 9, items: () => inventory },
+    // The server rejects the click and the box stays where it was.
+    clickWindow: async () => { clicks++ }
+  }
+  const catalog = {
+    fromPrismarineItem: item => ({ ...item.normalized, amount: item.count }),
+    isShulkerBox: itemId => /shulker_box$/.test(itemId),
+    getStackSize: () => 1
+  }
+  const config = structuredClone(DEFAULT_CONFIG)
+  config.debug = false
+  config.timing.containerSettleMs = 0
+  config.timing.inventoryUpdateTimeoutMs = 200
+  const warehouse = new Warehouse(bot, {}, catalog, config)
+  warehouse.openContainerAt = async () => openWindow()
+  warehouse.refreshChestSnapshot = () => {}
+
+  await assert.rejects(
+    () => warehouse.returnShulkerToChest({ chestId: '1,2,3', x: 1, y: 2, z: 3, blockName: 'barrel' }, box),
+    /失败，实际放入 0 个潜影盒/
+  )
+
+  assert.equal(clicks, 1)
+  assert.equal(opens, 1, 'no chest recheck when the box never left the backpack')
+  assert.deepEqual(inventory, [box])
+})
+
+test('shulker return still fails when the box landed with a different fingerprint', async () => {
+  const boxInfo = { itemKey: 'box-key', itemId: 'minecraft:purple_shulker_box', displayName: '紫色潜影盒' }
+  const box = { name: 'purple_shulker_box', slot: 44, count: 1, stackSize: 1, normalized: boxInfo }
+  const server = { boxInChest: false }
+  let inventory = [box]
+  let clicks = 0
+  let opens = 0
+  const openWindow = () => {
+    opens++
+    const slots = new Array(63).fill(null)
+    if (!server.boxInChest) slots[27 + box.slot - 9] = box
+    else slots[3] = { ...box, slot: 3, normalized: { ...boxInfo, itemKey: 'box-key-as-seen-inside-the-chest' } }
+    return {
+      inventoryStart: 27,
+      inventoryEnd: 63,
+      slots,
+      containerItems: () => slots.slice(0, 27).filter(Boolean),
+      close () { inventory = server.boxInChest ? [] : [box] }
+    }
+  }
+  const bot = {
+    inventory: { inventoryStart: 9, items: () => inventory },
+    clickWindow: async () => { clicks++; server.boxInChest = true }
+  }
+  const catalog = {
+    fromPrismarineItem: item => ({ ...item.normalized, amount: item.count }),
+    isShulkerBox: itemId => /shulker_box$/.test(itemId),
+    getStackSize: () => 1
+  }
+  const config = structuredClone(DEFAULT_CONFIG)
+  config.debug = false
+  config.timing.containerSettleMs = 0
+  config.timing.inventoryUpdateTimeoutMs = 200
+  const warehouse = new Warehouse(bot, {}, catalog, config)
+  warehouse.openContainerAt = async () => openWindow()
+  warehouse.refreshChestSnapshot = () => {}
+
+  await assert.rejects(
+    () => warehouse.returnShulkerToChest({ chestId: '1,2,3', x: 1, y: 2, z: 3, blockName: 'barrel' }, box),
+    /失败，实际放入 0 个潜影盒/
+  )
+
+  assert.equal(clicks, 1)
+  assert.equal(opens, 2, 'the chest is reopened, but the box in it is not the one that was returned')
+})
+
+test('shulker return keeps its own failure when the chest cannot be reopened for the recheck', async () => {
+  const boxInfo = { itemKey: 'box-key', itemId: 'minecraft:purple_shulker_box', displayName: '紫色潜影盒' }
+  const box = { name: 'purple_shulker_box', slot: 44, count: 1, stackSize: 1, normalized: boxInfo }
+  const server = { boxInChest: false }
+  let inventory = [box]
+  let clicks = 0
+  let opens = 0
+  const openWindow = () => {
+    const slots = new Array(63).fill(null)
+    if (!server.boxInChest) slots[27 + box.slot - 9] = box
+    else slots[3] = { ...box, slot: 3 }
+    return {
+      inventoryStart: 27,
+      inventoryEnd: 63,
+      slots,
+      containerItems: () => slots.slice(0, 27).filter(Boolean),
+      close () { inventory = server.boxInChest ? [] : [box] }
+    }
+  }
+  const bot = {
+    inventory: { inventoryStart: 9, items: () => inventory },
+    clickWindow: async () => { clicks++; server.boxInChest = true }
+  }
+  const catalog = {
+    fromPrismarineItem: item => ({ ...item.normalized, amount: item.count }),
+    isShulkerBox: itemId => /shulker_box$/.test(itemId),
+    getStackSize: () => 1
+  }
+  const config = structuredClone(DEFAULT_CONFIG)
+  config.debug = false
+  config.timing.containerSettleMs = 0
+  config.timing.inventoryUpdateTimeoutMs = 200
+  const warehouse = new Warehouse(bot, {}, catalog, config)
+  warehouse.openContainerAt = async () => {
+    opens++
+    if (opens > 1) throw new Error('open_container_timeout')
+    return openWindow()
+  }
+  warehouse.refreshChestSnapshot = () => {}
+
+  await assert.rejects(
+    () => warehouse.returnShulkerToChest({ chestId: '1,2,3', x: 1, y: 2, z: 3, blockName: 'barrel' }, box),
+    /放回 .* 失败，实际放入 0 个潜影盒。$/
+  )
+
+  assert.equal(clicks, 1)
+  assert.equal(opens, 2)
+})
+
+test('shulker extraction commits the journal when the box return is only confirmed after closing', async () => {
+  const target = { itemKey: 'target-key', itemId: 'minecraft:cherry_planks', displayName: '樱花木板', amount: 2 }
+  const oldBoxInfo = { itemKey: 'old-box', itemId: 'minecraft:shulker_box', displayName: '潜影盒' }
+  const newBoxInfo = { itemKey: 'new-box', itemId: oldBoxInfo.itemId, displayName: '潜影盒' }
+  const oldBox = { name: 'shulker_box', slot: 44, count: 1, stackSize: 1, normalized: oldBoxInfo }
+  const newBox = { ...oldBox, normalized: newBoxInfo }
+  const server = { boxInChest: false }
+  let inventory = [oldBox]
+  const operations = []
+  const db = {
+    getItemByKey: key => key === target.itemKey ? target : (key === oldBoxInfo.itemKey ? oldBoxInfo : null),
+    getBalance: () => 1,
+    listSlotsForItemKey: () => [{ chestId: '1,2,3', x: 1, y: 2, z: 3, blockName: 'barrel', slot: 4, amount: 1 }],
+    beginShulkerRepackRecovery: () => { operations.push('prepared') },
+    markShulkerRepackPhysicalChange: () => { operations.push('physical_changed') },
+    commitShulkerRepackRecovery: () => { operations.push('committed') },
+    clearShulkerRepackRecovery: () => {},
+    getShulkerRepackRecovery: () => null
+  }
+  const catalog = {
+    fromPrismarineItem: item => ({ ...item.normalized, amount: item.count }),
+    isShulkerBox: itemId => /shulker_box$/.test(itemId),
+    getStackSize: () => 64,
+    extractShulkerContents: box => box.itemKey === newBoxInfo.itemKey ? [] : [{ item: target, amount: 2 }]
+  }
+  const openChest = () => {
+    const slots = new Array(63).fill(null)
+    if (!server.boxInChest) slots[27 + 44 - 9] = newBox
+    else slots[3] = { ...newBox, slot: 3 }
+    const window = {
+      inventoryStart: 27, inventoryEnd: 63, slots,
+      containerItems: () => slots.slice(0, 27).filter(Boolean)
+    }
+    window.close = () => { inventory = server.boxInChest ? [] : [newBox] }
+    return window
+  }
+  const bot = {
+    username: 'BotA',
+    inventory: { inventoryStart: 9, items: () => inventory },
+    clickWindow: async () => { server.boxInChest = true }
+  }
+  const config = structuredClone(DEFAULT_CONFIG)
+  config.server.botName = 'BotA'
+  config.debug = false
+  config.timing.containerSettleMs = 0
+  config.timing.inventoryUpdateTimeoutMs = 200
+  const warehouse = new Warehouse(bot, db, catalog, config)
+  warehouse.takeOneShulkerFromChest = async () => oldBox
+  warehouse.openQuickShulkerWindow = async () => { inventory = [newBox]; return { close () {} } }
+  warehouse.waitForContainerItemCount = async () => 2
+  warehouse.tryWithdrawExactFrom = async () => 2
+  warehouse.openContainerAt = async () => openChest()
+  warehouse.refreshChestSnapshot = () => {}
+
+  const result = await warehouse.withdrawFromShulkerBoxes({
+    withdrawMode: 'shulker_extract',
+    ownerUuid: 'owner',
+    ownerUsername: 'Player',
+    itemKey: target.itemKey,
+    amount: 2,
+    sourceShulkerItemKey: oldBoxInfo.itemKey,
+    sourceBoxCount: 1,
+    reservationContext: { reservationId: 'craft:1', sourceBox: true }
+  })
+
+  assert.equal(result.withdrawn[0].amount, 2)
+  assert.deepEqual(operations, ['prepared', 'physical_changed', 'committed'])
+})
+
 test('deposit confirms a shulker from the clicked window slot when inventory metadata stays stale', async () => {
   const oldBoxInfo = { itemKey: 'old-box-key', itemId: 'minecraft:purple_shulker_box', displayName: '紫色潜影盒' }
   const mutatedBoxInfo = { ...oldBoxInfo, itemKey: 'plugin-mutated-key' }
