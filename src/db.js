@@ -308,6 +308,14 @@ class StoreDb {
         FOREIGN KEY (item_key) REFERENCES items(item_key) ON DELETE CASCADE
       );
 
+      CREATE TABLE IF NOT EXISTS accounted_residuals (
+        bot_id TEXT NOT NULL,
+        item_key TEXT NOT NULL,
+        amount INTEGER NOT NULL CHECK (amount > 0),
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (bot_id, item_key)
+      );
+
       CREATE TABLE IF NOT EXISTS bot_accounts (
         id TEXT PRIMARY KEY,
         username TEXT NOT NULL UNIQUE,
@@ -688,6 +696,15 @@ class StoreDb {
       const deleteOldBalances = this.db.prepare('DELETE FROM balances WHERE item_key = ?')
       const updateSlots = this.db.prepare('UPDATE chest_slots SET item_key = ? WHERE item_key = ?')
       const updatePendingRepack = this.db.prepare('UPDATE shulker_repack_recovery SET old_box_item_key = ? WHERE old_box_item_key = ?')
+      const oldAccountedResiduals = this.db.prepare('SELECT bot_id AS botId, amount FROM accounted_residuals WHERE item_key = ?')
+      const insertAccountedResidual = this.db.prepare(`
+        INSERT INTO accounted_residuals (bot_id, item_key, amount)
+        VALUES (?, ?, ?)
+        ON CONFLICT(bot_id, item_key) DO UPDATE SET
+          amount = accounted_residuals.amount + excluded.amount,
+          updated_at = CURRENT_TIMESTAMP
+      `)
+      const deleteOldAccountedResiduals = this.db.prepare('DELETE FROM accounted_residuals WHERE item_key = ?')
       const oldPlayerOverrides = this.db.prepare(`
         SELECT player_uuid AS playerUuid, display_name AS displayName
         FROM player_item_name_overrides
@@ -734,6 +751,10 @@ class StoreDb {
         deleteOldBalances.run(move.old.itemKey)
         updateSlots.run(move.canonical.itemKey, move.old.itemKey)
         updatePendingRepack.run(move.canonical.itemKey, move.old.itemKey)
+        for (const residual of oldAccountedResiduals.all(move.old.itemKey)) {
+          insertAccountedResidual.run(residual.botId, move.canonical.itemKey, residual.amount)
+        }
+        deleteOldAccountedResiduals.run(move.old.itemKey)
         for (const override of oldPlayerOverrides.all(move.old.itemKey)) {
           insertPlayerOverride.run(override.playerUuid, move.canonical.itemKey, move.canonical.itemId, override.displayName)
         }
@@ -4049,7 +4070,8 @@ class StoreDb {
       inventoryMismatches: this.db.prepare('SELECT COUNT(*) AS count FROM inventory_mismatches').get().count,
       items: this.db.prepare('SELECT COUNT(*) AS count FROM items').get().count,
       botRecoveryTasks: this.db.prepare('SELECT COUNT(*) AS count FROM bot_recovery_tasks').get().count,
-      shulkerRepackRecoveries: this.db.prepare('SELECT COUNT(*) AS count FROM shulker_repack_recovery').get().count
+      shulkerRepackRecoveries: this.db.prepare('SELECT COUNT(*) AS count FROM shulker_repack_recovery').get().count,
+      accountedResiduals: this.db.prepare('SELECT COUNT(*) AS count FROM accounted_residuals').get().count
     }
 
     this.transaction(() => {
@@ -4065,10 +4087,52 @@ class StoreDb {
       this.db.prepare('DELETE FROM player_disabled_global_aliases').run()
       this.db.prepare('DELETE FROM bot_recovery_tasks').run()
       this.db.prepare('DELETE FROM shulker_repack_recovery').run()
+      this.db.prepare('DELETE FROM accounted_residuals').run()
       this.db.prepare('DELETE FROM items').run()
     })
 
     return counts
+  }
+
+  // 已记入 momo 账、实物还在机器人背包里没入库的残留数量，按机器人和物品持久化：
+  // 记账和入库之间进程重启后，同一批实物不能再记一次。
+  getAccountedResidual (botId, itemKey) {
+    const row = this.db.prepare('SELECT amount FROM accounted_residuals WHERE bot_id = ? AND item_key = ?')
+      .get(String(botId || ''), String(itemKey || ''))
+    return row ? row.amount : 0
+  }
+
+  addAccountedResidual (botId, itemKey, delta) {
+    const change = Number(delta)
+    if (!Number.isSafeInteger(change)) throw new Error('残留记账数量的变化必须是整数。')
+    const id = String(botId || '')
+    const key = String(itemKey || '')
+    const current = this.getAccountedResidual(id, key)
+    const next = Math.max(0, current + change)
+    if (next === current) return current
+    if (next === 0) {
+      this.db.prepare('DELETE FROM accounted_residuals WHERE bot_id = ? AND item_key = ?').run(id, key)
+    } else {
+      this.db.prepare(`
+        INSERT INTO accounted_residuals (bot_id, item_key, amount)
+        VALUES (?, ?, ?)
+        ON CONFLICT(bot_id, item_key) DO UPDATE SET
+          amount = excluded.amount,
+          updated_at = CURRENT_TIMESTAMP
+      `).run(id, key, next)
+    }
+    return next
+  }
+
+  // 标记只对还在背包里的实物有意义。物品已被别的流程入库或者丢失时，多出来的
+  // 部分作废，免得以后同种物品的残留被少记。
+  trimAccountedResidual (botId, heldByKey) {
+    const id = String(botId || '')
+    const rows = this.db.prepare('SELECT item_key AS itemKey, amount FROM accounted_residuals WHERE bot_id = ?').all(id)
+    for (const row of rows) {
+      const held = Number(heldByKey.get(row.itemKey) || 0)
+      if (held < row.amount) this.addAccountedResidual(id, row.itemKey, held - row.amount)
+    }
   }
 
   getItemByKey (itemKey) {
