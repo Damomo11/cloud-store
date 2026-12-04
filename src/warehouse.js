@@ -1547,8 +1547,15 @@ class Warehouse {
 
     // 路线排序：多个分配按"当前位置 → 最近源桶"做最近邻链，避免按规划顺序
     // 满场折返跑（2026-12-03 黏液块 3862 单：同一木桶折返三趟、全场 zigzag）。
-    const orderedAllocations = this.orderAllocationsByRoute(allocations)
-    for (const allocation of orderedAllocations) {
+    const pendingAllocations = [...allocations]
+    while (pendingAllocations.length) {
+      // Re-plan after each actual transfer: fallback barrels and movement may
+      // differ from the initial route. Use the same source policy as execution.
+      const [allocation] = this.orderAllocationsByRoute(pendingAllocations, {
+        firstOnly: true,
+        sourceChestIds: packingSources
+      })
+      pendingAllocations.splice(pendingAllocations.indexOf(allocation), 1)
       if (allocation.withdrawMode === 'shulker_extract') {
         if (options.requireServerEvidence) throw new Error('合成取料只支持已登记的散装库存。')
         const result = await this.withdrawFromShulkerBoxes(allocation, { lease: true })
@@ -2512,7 +2519,9 @@ class Warehouse {
     // 会回退到其他"账本有、木桶也有记录"的同内容盒子，避免账实漂移直接导致取货失败。
     const extractFromSource = async (sourceKey, sourceItem) => {
       const slots = this.db.listSlotsForItemKey(sourceKey)
-      const chestGroups = this.orderChestGroupsForWithdrawal(this.groupSlotsForWithdrawal(slots), remaining)
+      // Slot amounts count boxes, not their contents. Comparing them with
+      // remaining item units can prefer a distant full barrel over a nearby box.
+      const chestGroups = this.orderChestGroupsForWithdrawal(this.groupSlotsForWithdrawal(slots), boxesRemaining)
 
       this.debug(`shulker extract ${targetItem.displayName || allocation.itemKey} need=${remaining} boxes=${boxesRemaining} source=${sourceItem.displayName || sourceKey}`)
       this.trace('locate', 'shulker_box_locate', {
@@ -2709,13 +2718,13 @@ class Warehouse {
             // Confirm the real slot/cursor delta, permitting only the known
             // source box's container component to change during extraction.
             // Repack/NBT reconciliation below still checks the final contents.
-            let moved = await this.tryWithdrawExactFrom(quickWindow, allocation.itemKey, toTake, [], {
+            let moved = quickWindow && toTake > 0 ? await this.tryWithdrawExactFrom(quickWindow, allocation.itemKey, toTake, [], {
               confirmServerClicks: true, requireServerEvidence: Boolean(allocation.reservationContext?.sourceBox),
               quickSourceSlot: quickWindow.inventoryStart + sourceSlot - 9,
               packStacks: Boolean(allocation.reservationContext?.sourceBox)
               // 注意：盒在手上打开，盒内容窗口只有本 bot 能碰，无他 bot 任务占用可放行，
               // 不传 foreignSlotCheck（桶位占用映射到盒内容格是错的，会误放行+误计数）。
-            })
+            }) : 0
             this.debug(`shulker extract open source=${sourceKey} available=${available} moved=${moved} remaining=${remaining}`)
             this.trace('take', 'shulker_take_result', {
               sourceBox: { key: sourceKey, keyTail: shortKey(sourceKey) },
@@ -2732,9 +2741,11 @@ class Warehouse {
               quickWindow.close()
               quickWindow = null
             }
-            await sleep(Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250)))
-
+            // A successful extraction below waits for the exact updated box
+            // fingerprint and contents; sleeping first only delays that check.
+            // Failed transfers still retain the settling delay before recovery.
             if (moved <= 0) {
+              await sleep(Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250)))
               if (repackState) this.db.clearShulkerRepackRecovery(this.botId)
               repackState = ''
               boxToReturn = liveSourceBox()
@@ -3635,35 +3646,28 @@ class Warehouse {
   // 3) 拿不到位置或只有一个桶时维持原序。
   // 取货分配的最近邻路线排序：从机器人当前位置出发，每步挑"源桶最近"的分配。
   // 没有槽位记录的分配（搜货模式）排到最后，保持原相对顺序。
-  orderAllocationsByRoute (allocations) {
+  orderAllocationsByRoute (allocations, { firstOnly = false, sourceChestIds = null } = {}) {
     if (!Array.isArray(allocations) || allocations.length < 2) return allocations
     const pos = this.bot?.entity?.position
     if (!pos) return allocations
-    const chests = this.db.listChests()
+    const chests = new Map(this.db.listChests().map(chest => [chest.chestId, chest]))
     const cache = new Map()
     const keyOf = allocation => (allocation.withdrawMode === 'shulker_extract'
       ? allocation.sourceShulkerItemKey
       : allocation.itemKey)
-    const chestPositionFor = allocation => {
+    const chestFor = (allocation, position) => {
       const key = keyOf(allocation)
       if (!key) return null
-      if (cache.has(key)) return cache.get(key)
-      let result = null
-      try {
-        const groups = this.groupSlotsForWithdrawal(this.db.listSlotsForItemKey(key))
-        let best = null
-        for (const group of groups) {
-          const chest = chests.find(c => c.chestId === group.chestId)
-          if (!chest || typeof chest.x !== 'number') continue
-          const d = Math.abs(chest.x - pos.x) + Math.abs(chest.y - pos.y) + Math.abs(chest.z - pos.z)
-          if (!best || d < best.d) best = { d, chest }
-        }
-        result = best ? best.chest : null
-      } catch {
-        result = null
+      if (!cache.has(key)) {
+        let groups = this.groupSlotsForWithdrawal(this.db.listSlotsForItemKey(key))
+        if (sourceChestIds) groups = groups.filter(group => sourceChestIds.has(group.chestId))
+        cache.set(key, groups)
       }
-      cache.set(key, result)
-      return result
+      const need = allocation.withdrawMode === 'shulker_extract'
+        ? allocation.sourceBoxCount : allocation.amount
+      const [group] = this.orderChestGroupsForWithdrawal(cache.get(key), need, position)
+      const chest = group && chests.get(group.chestId)
+      return chest && [chest.x, chest.y, chest.z].every(Number.isFinite) ? chest : null
     }
     const remaining = [...allocations]
     const ordered = []
@@ -3671,37 +3675,40 @@ class Warehouse {
     while (remaining.length) {
       let bestIndex = -1
       let bestDist = Infinity
+      let nextChest = null
       for (let i = 0; i < remaining.length; i++) {
-        const chest = chestPositionFor(remaining[i])
+        // Re-evaluate all candidate barrels from this position. Do not cache a
+        // single barrel chosen from the original starting point.
+        const chest = chestFor(remaining[i], current)
         if (!chest) continue
-        const d = Math.abs(chest.x - current.x) + Math.abs(chest.y - current.y) + Math.abs(chest.z - current.z)
+        const d = Math.hypot(chest.x + 0.5 - current.x, chest.y - current.y, chest.z + 0.5 - current.z)
         if (d < bestDist) {
           bestDist = d
           bestIndex = i
+          nextChest = chest
         }
       }
       if (bestIndex < 0) {
-        // 剩下的都没有位置记录：保持原顺序垫后
         ordered.push(...remaining)
         break
       }
       const [next] = remaining.splice(bestIndex, 1)
       ordered.push(next)
-      const chest = chestPositionFor(next)
-      if (chest) current = { x: chest.x, y: chest.y, z: chest.z }
+      if (firstOnly) break
+      current = { x: nextChest.x + 0.5, y: nextChest.y, z: nextChest.z + 0.5 }
     }
     this.debug(`withdraw route order: ${ordered.map(a => shortKey(keyOf(a))).join(' → ')}`)
     return ordered
   }
 
-  orderChestGroupsForWithdrawal (groups, remainingNeed) {
+  orderChestGroupsForWithdrawal (groups, remainingNeed, position = null) {
     if (!Array.isArray(groups) || groups.length <= 1) return groups
-    const pos = this.bot?.entity?.position || this.homePosition
+    const pos = position || this.bot?.entity?.position || this.homePosition
     if (!pos) return groups
     const dist = group => {
       const slot = group.slots[0]
       if (!slot || !Number.isFinite(slot.x) || !Number.isFinite(slot.z)) return 0
-      return Math.hypot(slot.x + 0.5 - pos.x, (slot.y || pos.y) - pos.y, slot.z + 0.5 - pos.z)
+      return Math.hypot(slot.x + 0.5 - pos.x, (slot.y ?? pos.y) - pos.y, slot.z + 0.5 - pos.z)
     }
     const need = Number(remainingNeed) > 0 ? Number(remainingNeed) : Infinity
     const byId = (a, b) => a.chestId.localeCompare(b.chestId)

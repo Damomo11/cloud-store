@@ -876,7 +876,13 @@ test('deposit skips stale inventory entries after the open window slot is empty'
   assert.deepEqual(inventory, [])
 })
 
-test('shulker extraction returns the changed box to its source chest before updating balances', async () => {
+test('shulker extraction returns the changed box without an unconditional settle delay before updating balances', async t => {
+  const scheduledDelays = []
+  const realSetTimeout = global.setTimeout
+  t.mock.method(global, 'setTimeout', (fn, ms, ...args) => {
+    scheduledDelays.push(ms)
+    return realSetTimeout(fn, 0, ...args)
+  })
   const target = { itemKey: 'target-key', itemId: 'minecraft:diamond', displayName: '钻石', amount: 2 }
   const oldBoxInfo = { itemKey: 'old-box', itemId: 'minecraft:purple_shulker_box', displayName: '潜影盒' }
   const oldBox = { slot: 36, count: 1, normalized: oldBoxInfo }
@@ -908,6 +914,7 @@ test('shulker extraction returns the changed box to its source chest before upda
   const config = structuredClone(DEFAULT_CONFIG)
   config.debug = false
   config.timing.containerSettleMs = 0
+  config.timing.containerSettleMs = 250
   const warehouse = new Warehouse(bot, db, catalog, config)
   warehouse.takeOneShulkerFromChest = async chest => {
     assert.equal(chest.chestId, '1,2,3')
@@ -943,6 +950,7 @@ test('shulker extraction returns the changed box to its source chest before upda
   assert.equal(balanceUpdate[2][0].amount, 2)
   assert.deepEqual(preparedDetails.reservationContext, { reservationId: 'craft:test' })
   assert.deepEqual(operations, ['prepared', 'physical_changed', 'returned', 'committed'])
+  assert.deepEqual(scheduledDelays, [], 'exact box-content verification replaces the fixed pre-verification sleep')
 })
 
 test('shulker extraction keeps the physical-change journal when the balance commit fails', async () => {

@@ -31,6 +31,7 @@ function createFixture () {
   }
 
   const db = {
+    getBalance: () => 1,
     getItemByKey: key => {
       if (key === TARGET.itemKey) return { ...TARGET }
       if (key === 'box-key') return { ...BOX_RECORD }
