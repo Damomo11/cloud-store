@@ -3277,8 +3277,12 @@ class StoreDb {
       }
       if (reservationContext?.sourceBox === true) {
         this.adjustInventoryReservation(reservationId, ownerUuid, newBoxItem.itemKey, 1, reservationOptions)
-        this.recordCraftBoxSourceChange(reservationId, ownerUuid, oldBoxItemKey, newBoxItem.itemKey)
-        this.rebaseCraftExtraction(reservationId, ownerUuid, oldBoxItemKey, newBoxItem, extracted)
+        // 恢复补账时合成单可能已被管理员强制终止（state=failed）：源盒台账与
+        // 提取重排只属于那个任务，跳过改写、只保留余额入账，恢复才能收尾。
+        if (reservationContext.tolerateMissingReservation !== true) {
+          this.recordCraftBoxSourceChange(reservationId, ownerUuid, oldBoxItemKey, newBoxItem.itemKey)
+          this.rebaseCraftExtraction(reservationId, ownerUuid, oldBoxItemKey, newBoxItem, extracted)
+        }
       }
     }
     this.addTransaction('shulker_repack', 'ok', ownerUuid, username || this.ownerLabel(ownerUuid), extracted,
