@@ -1153,10 +1153,12 @@ class StoreDb {
     })
   }
 
-  // 预留行还在，说明持有它的任务或合成单仍在执行。
-  hasInventoryReservation (reservationId) {
-    return Boolean(this.db.prepare('SELECT 1 FROM inventory_reservations WHERE reservation_id = ? LIMIT 1')
-      .get(String(reservationId || '')))
+  // 预留行还在，说明持有它的任务或合成单仍在执行。传入物品键时只查这一行。
+  hasInventoryReservation (reservationId, itemKey = '') {
+    const id = String(reservationId || '')
+    return Boolean(itemKey
+      ? this.db.prepare('SELECT 1 FROM inventory_reservations WHERE reservation_id = ? AND item_key = ? LIMIT 1').get(id, itemKey)
+      : this.db.prepare('SELECT 1 FROM inventory_reservations WHERE reservation_id = ? LIMIT 1').get(id))
   }
 
   adjustInventoryReservation (reservationId, ownerUuid, itemKey, delta, { missingReservation = 'throw' } = {}) {
@@ -3274,13 +3276,20 @@ class StoreDb {
       this.adjustBalance(ownerUuid, item.itemKey, Number(item.amount || 0))
     }
     if (reservationId) {
-      // 仍在执行的合成单必须完整转移预留：拆出原料 +N、拆后余盒 +1。逐行跳过缺失会让
-      // 拆出的原料失去预留，合成落账时报消耗超出预留。
-      const runningCraft = reservationId.startsWith('craft:') && this.hasInventoryReservation(reservationId)
-      const reservationOptions = !runningCraft && reservationContext?.tolerateMissingReservation === true
+      // 仍在执行的任务必须完整转移预留：拆出物品 +N，合成取料再加上拆后余盒 +1。
+      // 逐行跳过缺失会让拆出的物品失去预留：合成落账时报消耗超出预留，普通取货
+      // 拆出的物品则会被下一次取货再次分配。
+      const runningReservation = this.hasInventoryReservation(reservationId)
+      const reservationOptions = !runningReservation && reservationContext?.tolerateMissingReservation === true
         ? { missingReservation: 'skip' }
         : {}
-      this.adjustInventoryReservation(reservationId, ownerUuid, oldBoxItemKey, -1, reservationOptions)
+      // 普通取货回退到同所有者的其他同内容盒时，任务预留的是计划源盒，没有这一行可扣。
+      // 合成取料只能用本单预留的源盒，缺行照常抛错回滚。
+      const unreservedFallbackBox = runningReservation && reservationContext?.sourceBox !== true &&
+        !this.hasInventoryReservation(reservationId, oldBoxItemKey)
+      if (!unreservedFallbackBox) {
+        this.adjustInventoryReservation(reservationId, ownerUuid, oldBoxItemKey, -1, reservationOptions)
+      }
       for (const item of extracted) {
         this.adjustInventoryReservation(reservationId, ownerUuid, item.itemKey, Number(item.amount || 0), reservationOptions)
       }
@@ -3291,7 +3300,7 @@ class StoreDb {
         // 仍在执行的合成单相反：余盒已经换成了新的物品键，源盒台账与恢复基线
         // 必须跟着这次拆盒走，否则订单收尾时按旧键找不到源盒，之后的恢复也会
         // 拿拆盒前的基线对比，把拆出的原料当成多出来的物品。
-        if (runningCraft || reservationContext.tolerateMissingReservation !== true) {
+        if (runningReservation || reservationContext.tolerateMissingReservation !== true) {
           this.recordCraftBoxSourceChange(reservationId, ownerUuid, oldBoxItemKey, newBoxItem.itemKey)
           this.rebaseCraftExtraction(reservationId, ownerUuid, oldBoxItemKey, newBoxItem, extracted)
         }
