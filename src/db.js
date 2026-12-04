@@ -937,6 +937,9 @@ class StoreDb {
     } catch {
       row.reservationContext = {}
     }
+    // 恢复补账可能跨越进程重启/任务清空：原预留行此时已被合法清理。
+    // 允许缺失，跳过预留增减（实物与余额照常入账），避免恢复永远重试失败。
+    row.reservationContext.tolerateMissingReservation = true
     delete row.reservationContextJson
     try {
       row.extractedItems = JSON.parse(row.extractedItemsJson || '[]')
@@ -1150,7 +1153,7 @@ class StoreDb {
     })
   }
 
-  adjustInventoryReservation (reservationId, ownerUuid, itemKey, delta) {
+  adjustInventoryReservation (reservationId, ownerUuid, itemKey, delta, { missingReservation = 'throw' } = {}) {
     const id = String(reservationId || '')
     const owner = String(ownerUuid || '')
     const key = String(itemKey || '')
@@ -1162,6 +1165,10 @@ class StoreDb {
       SELECT amount FROM inventory_reservations
       WHERE reservation_id = ? AND owner_uuid = ? AND item_key = ?
     `).get(id, owner, key)
+    // 恢复日志补账时预留可能已被跨进程清理（热重载/任务清空）：行不存在说明
+    // 预留系统已复位，跳过比抛错正确——余额与实物照常入账，也不再给死预留
+    // 插入新行（否则死预留会永久占住余额）。行存在但数量不足仍是真异常，照抛。
+    if (!row && missingReservation === 'skip') return 0
     const next = Number(row?.amount || 0) + change
     if (next < 0) throw new Error(`inventory reservation would become negative: ${key}`)
     if (next === 0) {
@@ -3261,12 +3268,15 @@ class StoreDb {
       this.adjustBalance(ownerUuid, item.itemKey, Number(item.amount || 0))
     }
     if (reservationId) {
-      this.adjustInventoryReservation(reservationId, ownerUuid, oldBoxItemKey, -1)
+      const reservationOptions = reservationContext?.tolerateMissingReservation === true
+        ? { missingReservation: 'skip' }
+        : {}
+      this.adjustInventoryReservation(reservationId, ownerUuid, oldBoxItemKey, -1, reservationOptions)
       for (const item of extracted) {
-        this.adjustInventoryReservation(reservationId, ownerUuid, item.itemKey, Number(item.amount || 0))
+        this.adjustInventoryReservation(reservationId, ownerUuid, item.itemKey, Number(item.amount || 0), reservationOptions)
       }
       if (reservationContext?.sourceBox === true) {
-        this.adjustInventoryReservation(reservationId, ownerUuid, newBoxItem.itemKey, 1)
+        this.adjustInventoryReservation(reservationId, ownerUuid, newBoxItem.itemKey, 1, reservationOptions)
         this.recordCraftBoxSourceChange(reservationId, ownerUuid, oldBoxItemKey, newBoxItem.itemKey)
         this.rebaseCraftExtraction(reservationId, ownerUuid, oldBoxItemKey, newBoxItem, extracted)
       }
