@@ -3332,6 +3332,16 @@ class StoreDb {
     })
   }
 
+  getItemsByItemId (itemId) {
+    return this.db.prepare(`
+      SELECT item_key AS itemKey, item_id AS itemId, display_name AS displayName,
+             nbt_json AS nbtJson, meta_json AS metaJson
+      FROM items
+      WHERE item_id = ?
+      ORDER BY nbt_json = '' DESC, created_at ASC
+    `).all(itemId)
+  }
+
   getOwnerItemsByItemId (ownerUuid, itemId) {
     return this.db.prepare(`
       SELECT b.owner_uuid AS ownerUuid, b.item_key AS itemKey,
@@ -3835,15 +3845,17 @@ class StoreDb {
         AND sc.amount > 0
         AND (
           lower(contained.display_name) = lower(?)
+          OR replace(lower(contained.display_name), ' ', '') = replace(lower(?), ' ', '')
           OR lower(contained.display_name) LIKE '%' || lower(?) || '%'
           OR lower(contained.item_id) = lower(?)
         )
       GROUP BY b.owner_uuid, sc.shulker_item_key, sc.contained_item_id
-      ORDER BY lower(contained.display_name) = lower(?) DESC,
+      ORDER BY (lower(contained.display_name) = lower(?)
+                OR replace(lower(contained.display_name), ' ', '') = replace(lower(?), ' ', '')) DESC,
                totalContainedAmount DESC,
                box.display_name COLLATE NOCASE ASC
       LIMIT 10
-    `).all(ownerUuid, text, text, text, text)
+    `).all(ownerUuid, text, text, text, text, text, text)
   }
 
   findItemsByDisplayQuery (query, playerUuid = '') {
@@ -3854,6 +3866,7 @@ class StoreDb {
              nbt_json AS nbtJson, meta_json AS metaJson
       FROM items
       WHERE lower(display_name) = lower(?)
+         OR replace(lower(display_name), ' ', '') = replace(lower(?), ' ', '')
          OR lower(display_name) LIKE '%' || lower(?) || '%'
          OR lower(item_id) = lower(?)
          OR EXISTS (
@@ -3870,9 +3883,10 @@ class StoreDb {
            WHERE pa.player_uuid = ? AND pa.item_key = items.item_key
              AND (pa.alias_lower = lower(?) OR pa.alias_lower LIKE '%' || lower(?) || '%')
          )
-      ORDER BY lower(display_name) = lower(?) DESC, created_at ASC
+      ORDER BY (lower(display_name) = lower(?)
+                OR replace(lower(display_name), ' ', '') = replace(lower(?), ' ', '')) DESC, created_at ASC
       LIMIT 10
-    `).all(text, text, text, text, text, playerUuid, playerUuid, playerUuid, text, text, text)
+    `).all(text, text, text, text, text, text, playerUuid, playerUuid, playerUuid, text, text, text, text)
   }
 
   findOwnerItemsByDisplayQuery (ownerUuid, query, playerUuid = '') {
@@ -3888,6 +3902,7 @@ class StoreDb {
         AND b.amount > 0
         AND (
           lower(i.display_name) = lower(?)
+          OR replace(lower(i.display_name), ' ', '') = replace(lower(?), ' ', '')
           OR lower(i.display_name) LIKE '%' || lower(?) || '%'
           OR lower(i.item_id) = lower(?)
           OR EXISTS (
@@ -3905,9 +3920,10 @@ class StoreDb {
               AND (pa.alias_lower = lower(?) OR pa.alias_lower LIKE '%' || lower(?) || '%')
           )
         )
-      ORDER BY lower(i.display_name) = lower(?) DESC, i.created_at ASC
+      ORDER BY (lower(i.display_name) = lower(?)
+                OR replace(lower(i.display_name), ' ', '') = replace(lower(?), ' ', '')) DESC, i.created_at ASC
       LIMIT 10
-    `).all(ownerUuid, text, text, text, text, text, playerUuid, playerUuid, playerUuid, text, text, text)
+    `).all(ownerUuid, text, text, text, text, text, text, playerUuid, playerUuid, playerUuid, text, text, text, text)
   }
 
   findItemByShortCode (code) {
