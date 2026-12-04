@@ -3118,9 +3118,14 @@ class Warehouse {
     // 开桶前仍要等他 bot 的整桶独占租约（异常回存等）放租，本流程自身不再
     // 整桶独占、也不登记槽位占用。
     if (lease) await this.waitBarrelLeaseRelease(chest.chestId)
+    const settleMs = Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250))
     let container
     try {
       container = await this.openContainerAt(chest)
+      // 复核放回结果要和点击前的同指纹盒数量比较；读不到容器内容的窗口不记基线。
+      const countable = Array.isArray(container?.slots) || typeof container?.containerItems === 'function' ||
+        typeof container?.items === 'function'
+      const before = countable ? this.countContainerItem(container, normalized.itemKey) : null
       let moved = await this.tryDepositInto(container, item)
       if (moved <= 0) {
         moved = await this.waitForInventorySlotDecrease(item.slot, normalized.itemId, item.count, {
@@ -3128,11 +3133,44 @@ class Warehouse {
           timeoutMs: Math.max(500, Number(this.config.timing?.inventoryUpdateTimeoutMs || 2000))
         })
       }
-      await sleep(Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250)))
+      await sleep(settleMs)
       // 刷账本前先等他 bot 的任务占用解除（超时闯入）：防止把他 bot 的在途物品记进本桶快照。
       if (lease) await this.waitBarrelSlotsFree(chest.chestId, [], 2000)
       this.refreshChestSnapshot(chest, container)
       if (moved !== 1) {
+        // 木桶窗口开着时背包视图不会更新，关窗那一刻才与服务器同步，所以上面按背包
+        // 判断的兜底看不到迟到的回包。关窗后盒子已经不在背包里，说明点击其实生效了，
+        // 只是窗口内没等到确认：重开木桶按实物确认并刷新桶记录，不再当放回失败。
+        this.closeContainerQuietly(container)
+        container = null
+        await sleep(settleMs)
+        let landed = false
+        if (!this.findInventoryItemByKey(normalized.itemKey)) {
+          try {
+            if (lease) await this.waitBarrelLeaseRelease(chest.chestId)
+            container = await this.openContainerAt(chest)
+            landed = before !== null &&
+              this.countContainerItem(container, normalized.itemKey) >= before + Number(item.count || 1)
+            if (lease) await this.waitBarrelSlotsFree(chest.chestId, [], 2000)
+            this.refreshChestSnapshot(chest, container)
+          } catch (error) {
+            // 复核只是给放回结果多一次机会；复核自己出错时仍按放回失败处理，报错不变。
+            this.trace('error', 'shulker_return_recheck_failed', {
+              chest: this.describeChest(chest),
+              box: { keyTail: shortKey(normalized.itemKey) },
+              message: error?.message || String(error),
+              decision: '关窗后重开木桶复核放回结果时出错，按放回失败处理'
+            })
+          }
+        }
+        if (landed) {
+          this.trace('return', 'shulker_return_confirmed_after_close', {
+            chest: this.describeChest(chest),
+            box: { keyTail: shortKey(normalized.itemKey) },
+            decision: '窗口内没等到放回确认，关窗同步背包后盒子已不在背包，重开木桶确认盒子已在桶内'
+          })
+          return normalized
+        }
         this.trace('error', 'shulker_return_failed', {
           chest: this.describeChest(chest),
           box: { keyTail: shortKey(normalized.itemKey) },
@@ -3149,7 +3187,7 @@ class Warehouse {
       return normalized
     } finally {
       this.closeContainerQuietly(container)
-      await sleep(Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250)))
+      await sleep(settleMs)
     }
   }
 
