@@ -13,6 +13,7 @@ const CRAFT_DEBUG_COMMAND = /^!调试\s+合成日志\s+(开|关)$/
 const CUSHION_TRAVEL_COMMAND = /^!调试\s+坐垫移动\s+(开|关)$/
 const CUSHION_LOG_COMMAND = /^!调试\s+坐垫日志\s+(开|关)$/
 const TASK_FUSE_COMMAND = /^!调试\s+任务熔断$/
+const TASK_CLEAR_COMMAND = /^!任务清空$/
 const CUSHION_DEBUG_COMMAND = /^!调试\s+检测坐垫$/
 const DEBUG_GO_COMMAND = /^!调试\s+前往$/
 const CUSHION_DEBUG_RADIUS = 6
@@ -796,6 +797,11 @@ class CloudStoreService {
       this.msg(username, `任务熔断已触发：已清空 ${result.cancelledQueued} 个排队任务，并请求停止 ${result.stopRequested} 个运行任务；恢复记录未删除，任务排空后自动恢复派发。`)
       return
     }
+    if (TASK_CLEAR_COMMAND.test(text)) {
+      const result = this.taskPool.hardClearAll('!任务清空')
+      this.msg(username, `任务已强制清空：排队 ${result.cancelledQueued} 个、运行中 ${result.inFlightCleared} 个（请求停止 ${result.stopRequested} 个），任务大锁与格子占用已复位。挂死任务直接抛弃，背包残留可用 !急救 处理。`)
+      return
+    }
     const match = text.match(CRAFT_DEBUG_COMMAND)
     if (!match) {
       this.handleCraftDebugCommand(username, text)
@@ -899,9 +905,19 @@ class CloudStoreService {
       return true
     }
 
+    if (TASK_CLEAR_COMMAND.test(command)) {
+      if (typeof this.taskPool?.hardClearAll !== 'function') {
+        if (reply) this.msg(username, '当前任务池不支持强制清空。')
+        return false
+      }
+      const result = this.taskPool.hardClearAll('!任务清空')
+      if (reply) this.msg(username, `任务已强制清空：排队 ${result.cancelledQueued} 个、运行中 ${result.inFlightCleared} 个（请求停止 ${result.stopRequested} 个），任务大锁与格子占用已复位。挂死任务直接抛弃，背包残留可用 !急救 处理。`)
+      return true
+    }
+
     const match = command.match(CRAFT_DEBUG_COMMAND)
     if (!match) {
-      if (reply) this.msg(username, '格式：!调试 合成日志 开/关、!调试 坐垫移动 开/关、!调试 坐垫日志 开/关、!调试 任务熔断、!调试 检测坐垫 或 !调试 前往')
+      if (reply) this.msg(username, '格式：!调试 合成日志 开/关、!调试 坐垫移动 开/关、!调试 坐垫日志 开/关、!调试 任务熔断、!任务清空、!调试 检测坐垫 或 !调试 前往')
       return false
     }
 

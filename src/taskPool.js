@@ -25,6 +25,13 @@ class AsyncMutex {
       release()
     }
   }
+
+  // 管理员强制清场用：抛弃当前等待链。持有者结束时的 release() 解析的是它自己
+  // 捕获的那颗 promise，不受影响；新调用从空链起步。挂死在旧链上的等待者被
+  // 一并放弃（配合 hardClearAll 抛弃对应任务），不会泄漏成新的阻塞。
+  reset () {
+    this.tail = Promise.resolve()
+  }
 }
 
 class BotTaskPool {
@@ -191,6 +198,41 @@ class BotTaskPool {
     this.fused = false
     this.fuseDrain = null
     fuse.resolveDrained()
+  }
+
+  // !任务清空：连挂死任务一起强制清场。熔断只能"请求"运行任务停止，任务若
+  // 卡死在不可取消的 await 上（2026-12-04 事故：合成回库恢复重试全程持有仓库
+  // 大锁，所有存货在选桶处无限等锁），熔断永远清不掉。这里做硬复位：抛弃
+  // 任务链、强制解除 worker 占坑、重置仓库大锁等待链与桶级占用表。
+  hardClearAll (reason = '!任务清空') {
+    const cancelled = this.queue.splice(0)
+    for (const task of cancelled) {
+      notifyTaskCancelled(task, reason)
+      task.resolve?.(null)
+    }
+    let stopRequested = 0
+    for (const worker of this.workers) {
+      try {
+        if (worker.cancelActiveTask?.(reason)) stopRequested++
+      } catch (error) {
+        console.warn(`[task-clear] failed to stop ${worker.botId || worker.bot?.username || 'worker'}: ${error.message}`)
+      }
+    }
+    const inFlightCleared = this.inFlight.size
+    for (const [worker, task] of this.inFlight) {
+      try { task.resolve?.(null) } catch {}
+      if (worker) worker.active = null
+    }
+    this.inFlight.clear()
+    this.packingRecoveryLeases.clear()
+    this.fused = false
+    this.fuseDrain = null
+    if (this.warehouseMutex?.reset) this.warehouseMutex.reset()
+    this.warehouseState?.barrelLeases?.clear?.()
+    this.resolveCraftDrainWaiters()
+    this.resolvePackingDrainWaiters()
+    this.dispatch()
+    return { cancelledQueued: cancelled.length, stopRequested, inFlightCleared }
   }
 
   eligibleWorkerForTask (task) {
