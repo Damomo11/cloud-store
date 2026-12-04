@@ -937,9 +937,6 @@ class StoreDb {
     } catch {
       row.reservationContext = {}
     }
-    // 恢复补账可能跨越进程重启/任务清空：原预留行此时已被合法清理。
-    // 允许缺失，跳过预留增减（实物与余额照常入账），避免恢复永远重试失败。
-    row.reservationContext.tolerateMissingReservation = true
     delete row.reservationContextJson
     try {
       row.extractedItems = JSON.parse(row.extractedItemsJson || '[]')
@@ -1153,7 +1150,8 @@ class StoreDb {
     })
   }
 
-  // 预留行还在，说明持有它的任务或合成单仍在执行。传入物品键时只查这一行。
+  // 预留行已全部不存在，说明持有它的任务或合成单已经结束并释放：普通取货收尾、
+  // !合成清空，或进程启动时清理上一个进程的预留。传入物品键时只查这一行。
   hasInventoryReservation (reservationId, itemKey = '') {
     const id = String(reservationId || '')
     return Boolean(itemKey
@@ -1161,7 +1159,7 @@ class StoreDb {
       : this.db.prepare('SELECT 1 FROM inventory_reservations WHERE reservation_id = ? LIMIT 1').get(id))
   }
 
-  adjustInventoryReservation (reservationId, ownerUuid, itemKey, delta, { missingReservation = 'throw' } = {}) {
+  adjustInventoryReservation (reservationId, ownerUuid, itemKey, delta) {
     const id = String(reservationId || '')
     const owner = String(ownerUuid || '')
     const key = String(itemKey || '')
@@ -1173,10 +1171,6 @@ class StoreDb {
       SELECT amount FROM inventory_reservations
       WHERE reservation_id = ? AND owner_uuid = ? AND item_key = ?
     `).get(id, owner, key)
-    // 恢复日志补账时预留可能已被跨进程清理（热重载/任务清空）：行不存在说明
-    // 预留系统已复位，跳过比抛错正确——余额与实物照常入账，也不再给死预留
-    // 插入新行（否则死预留会永久占住余额）。行存在但数量不足仍是真异常，照抛。
-    if (!row && missingReservation === 'skip') return 0
     const next = Number(row?.amount || 0) + change
     if (next < 0) throw new Error(`inventory reservation would become negative: ${key}`)
     if (next === 0) {
@@ -3275,35 +3269,23 @@ class StoreDb {
       this.upsertItem(item)
       this.adjustBalance(ownerUuid, item.itemKey, Number(item.amount || 0))
     }
-    if (reservationId) {
-      // 仍在执行的任务必须完整转移预留：拆出物品 +N，合成取料再加上拆后余盒 +1。
-      // 逐行跳过缺失会让拆出的物品失去预留：合成落账时报消耗超出预留，普通取货
-      // 拆出的物品则会被下一次取货再次分配。
-      const runningReservation = this.hasInventoryReservation(reservationId)
-      const reservationOptions = !runningReservation && reservationContext?.tolerateMissingReservation === true
-        ? { missingReservation: 'skip' }
-        : {}
+    // 仍在持有的预留必须完整转移：拆出的物品 +N，合成取料再加上拆后余盒 +1。逐行跳过
+    // 缺失会让拆出的物品对其他任务显示为可用，也会让同一合成单的下一批取料找不到源盒。
+    if (reservationId && this.hasInventoryReservation(reservationId)) {
       // 普通取货回退到同所有者的其他同内容盒时，任务预留的是计划源盒，没有这一行可扣。
       // 合成取料只能用本单预留的源盒，缺行照常抛错回滚。
-      const unreservedFallbackBox = runningReservation && reservationContext?.sourceBox !== true &&
+      const unreservedFallbackBox = reservationContext?.sourceBox !== true &&
         !this.hasInventoryReservation(reservationId, oldBoxItemKey)
       if (!unreservedFallbackBox) {
-        this.adjustInventoryReservation(reservationId, ownerUuid, oldBoxItemKey, -1, reservationOptions)
+        this.adjustInventoryReservation(reservationId, ownerUuid, oldBoxItemKey, -1)
       }
       for (const item of extracted) {
-        this.adjustInventoryReservation(reservationId, ownerUuid, item.itemKey, Number(item.amount || 0), reservationOptions)
+        this.adjustInventoryReservation(reservationId, ownerUuid, item.itemKey, Number(item.amount || 0))
       }
       if (reservationContext?.sourceBox === true) {
-        this.adjustInventoryReservation(reservationId, ownerUuid, newBoxItem.itemKey, 1, reservationOptions)
-        // 恢复补账时合成单可能已被管理员强制终止（state=failed）：源盒台账与
-        // 提取重排只属于那个任务，跳过改写、只保留余额入账，恢复才能收尾。
-        // 仍在执行的合成单相反：余盒已经换成了新的物品键，源盒台账与恢复基线
-        // 必须跟着这次拆盒走，否则订单收尾时按旧键找不到源盒，之后的恢复也会
-        // 拿拆盒前的基线对比，把拆出的原料当成多出来的物品。
-        if (runningReservation || reservationContext.tolerateMissingReservation !== true) {
-          this.recordCraftBoxSourceChange(reservationId, ownerUuid, oldBoxItemKey, newBoxItem.itemKey)
-          this.rebaseCraftExtraction(reservationId, ownerUuid, oldBoxItemKey, newBoxItem, extracted)
-        }
+        this.adjustInventoryReservation(reservationId, ownerUuid, newBoxItem.itemKey, 1)
+        this.recordCraftBoxSourceChange(reservationId, ownerUuid, oldBoxItemKey, newBoxItem.itemKey)
+        this.rebaseCraftExtraction(reservationId, ownerUuid, oldBoxItemKey, newBoxItem, extracted)
       }
     }
     this.addTransaction('shulker_repack', 'ok', ownerUuid, username || this.ownerLabel(ownerUuid), extracted,
