@@ -111,6 +111,37 @@ function targetChestReconciledError (f, recordedItem) {
   })
 }
 
+test('automatic recovery returns held materials without reacquiring its own warehouse lock', async () => {
+  const f = fixture()
+  try {
+    const { AsyncMutex } = require('../../src/taskPool')
+    const mutex = new AsyncMutex()
+    let held = false
+    let nestedRequests = 0
+    f.warehouse.withWarehouseLock = (fn, options) => mutex.run(async () => {
+      held = true
+      try { return await fn() } finally { held = false }
+    }, options)
+    const deposit = f.warehouse.depositAllPossible
+    f.warehouse.depositAllPossible = async options => {
+      if (held && options.barrelLease && !options.warehouseLockHeld) {
+        nestedRequests++
+        throw new Error('recovery would deadlock while reacquiring its own warehouse lock')
+      }
+      assert.equal(options.barrelLease, true, 'recovery must retain barrel slot leases')
+      return deposit(options)
+    }
+    const plank = f.seed('alice', 'oak_planks', 2)
+    await assert.rejects(f.controller.run(f.request()), /missing ingredient/)
+    assert.equal(nestedRequests, 0)
+    assert.equal(f.controller.ledger.pending('bot-a').length, 0)
+    assert.equal(f.db.getBalance('alice', plank.itemKey), 2)
+    assert.equal(f.bot.inventory.items().length, 0)
+    assert.equal(held, false)
+    await mutex.run(() => {})
+  } finally { f.close() }
+})
+
 function seedResumableCraft (f, id) {
   const plank = f.seed('alice', 'oak_planks', 2)
   const owner = { uuid: 'alice', username: 'Alice', scope: 'personal' }

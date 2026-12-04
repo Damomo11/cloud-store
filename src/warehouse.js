@@ -57,7 +57,7 @@ class Warehouse {
     this.catalog = nextCatalog
   }
 
-  withWarehouseLock (fn) {
+  withWarehouseLock (fn, options = {}) {
     // 大锁现在只剩少数短临界区在用；排队等锁超过 1 秒说明还有 sweep 在持锁干
     // 重活，打一条 debug 把等待耗时暴露出来，便于发现“锁被长任务占住”的回归。
     if (!this.warehouseMutex) return fn()
@@ -66,7 +66,7 @@ class Warehouse {
       const waited = Date.now() - startedAt
       if (waited > 1000) this.debug(`warehouse lock waited ${waited}ms`)
       return fn()
-    })
+    }, options)
   }
 
   debug (message) {
@@ -328,22 +328,23 @@ class Warehouse {
       // 任务占用预占模式：选桶+预登记桶内槽位占用在锁内（毫秒级，快），走位/
       // 开桶/放物品在锁外（秒级，多只 bot 并行各存各的桶）。空槽与同 key 格都
       // 可能被 shift-click 落货，一并预占；开窗后再按窗口实际内容同步换登记。
-      const chest = options.barrelLease
-        ? await this.withWarehouseLock(() => {
-            const c = this.nextDepositChest(skipped, nextChestArgs)
-            if (c) {
-              const candidates = this.depositLedgerCandidates(c.chestId)
-              this.leaseBarrelSlots(c.chestId, candidates.slots)
-              this.trace('deposit', 'deposit_slots_preoccupied', {
-                chest: this.describeChest(c),
-                slotCount: candidates.slots.length,
-                emptySlots: candidates.emptySlots,
-                sameKeySlots: candidates.sameKeySlots,
-                decision: `任务占用预占：登记空槽 ${candidates.emptySlots} 个 + 同 key 格 ${candidates.sameKeySlots} 个`
-              })
-            }
-            return c
+      const selectAndLease = () => {
+        const c = this.nextDepositChest(skipped, nextChestArgs)
+        if (c) {
+          const candidates = this.depositLedgerCandidates(c.chestId)
+          this.leaseBarrelSlots(c.chestId, candidates.slots)
+          this.trace('deposit', 'deposit_slots_preoccupied', {
+            chest: this.describeChest(c),
+            slotCount: candidates.slots.length,
+            emptySlots: candidates.emptySlots,
+            sameKeySlots: candidates.sameKeySlots,
+            decision: `任务占用预占：登记空槽 ${candidates.emptySlots} 个 + 同 key 格 ${candidates.sameKeySlots} 个`
           })
+        }
+        return c
+      }
+      const chest = options.barrelLease
+        ? (options.warehouseLockHeld ? selectAndLease() : await this.withWarehouseLock(selectAndLease))
         : this.nextDepositChest(skipped, nextChestArgs)
       if (!chest) {
         await verifyQueuedCraftContainers()

@@ -14,12 +14,32 @@ class AsyncMutex {
     this.tail = Promise.resolve()
   }
 
-  async run (fn) {
+  async run (fn, { signal } = {}) {
+    signal?.throwIfAborted()
     const previous = this.tail
     let release
     this.tail = new Promise(resolve => { release = resolve })
-    await previous
+    let detach
     try {
+      if (signal) {
+        await new Promise((resolve, reject) => {
+          const onAbort = () => reject(signal.reason)
+          detach = () => signal.removeEventListener('abort', onAbort)
+          signal.addEventListener('abort', onAbort, { once: true })
+          previous.then(resolve, reject)
+          if (signal.aborted) onAbort()
+        })
+      } else await previous
+    } catch (error) {
+      // Skip this waiter only after its predecessor drains. Releasing now
+      // would let later callers run concurrently with the current lock owner.
+      previous.then(release, release)
+      throw error
+    } finally {
+      detach?.()
+    }
+    try {
+      signal?.throwIfAborted()
       return await fn()
     } finally {
       release()
