@@ -152,11 +152,13 @@ test('confirmed shulker repack transfers the craft reservation to extracted mate
   } finally { f.close() }
 })
 
-test('failed shulker reservation transfer rolls back the physical balance update', () => {
+test('repack commit for a released craft reservation books balances without reservations', () => {
   const f = fixture()
-  const remainingBox = { ...boxedPlank, itemKey: 'box|rollback-remaining', metaJson: '{"contents":56}' }
+  const remainingBox = { ...boxedPlank, itemKey: 'box|oak-released', metaJson: '{"contents":56}' }
   try {
     f.db.addBalanceItems(owner.uuid, [qty(boxedPlank, 1)])
+    // Nothing holds `craft:missing` any more: the operation already ended, for
+    // example aborted with !合成清空, and released its reservation.
     f.db.beginShulkerRepackRecovery('bot-a', {
       ownerUuid: owner.uuid,
       ownerUsername: owner.username,
@@ -165,7 +167,41 @@ test('failed shulker reservation transfer rolls back the physical balance update
       targetItem: stick,
       beforeAmount: 60,
       requestedAmount: 4,
-      reservationContext: { reservationId: 'craft:missing' }
+      reservationContext: { reservationId: 'craft:missing', sourceBox: true }
+    })
+    f.db.markShulkerRepackPhysicalChange('bot-a', remainingBox, [qty(stick, 4)])
+
+    f.db.commitShulkerRepackRecovery('bot-a')
+
+    assert.equal(f.db.getBalance(owner.uuid, boxedPlank.itemKey), 0)
+    assert.equal(f.db.getBalance(owner.uuid, remainingBox.itemKey), 1)
+    assert.equal(f.db.getBalance(owner.uuid, stick.itemKey), 4)
+    assert.deepEqual(
+      f.db.db.prepare('SELECT item_key AS itemKey, amount FROM inventory_reservations WHERE reservation_id = ?').all('craft:missing'),
+      []
+    )
+    assert.equal(f.db.getShulkerRepackRecovery('bot-a'), null)
+  } finally { f.close() }
+})
+
+test('live craft reservation without its source box rolls back the physical balance update', () => {
+  const f = fixture()
+  const remainingBox = { ...boxedPlank, itemKey: 'box|oak-rollback', metaJson: '{"contents":56}' }
+  try {
+    f.db.addBalanceItems(owner.uuid, [qty(boxedPlank, 1)])
+    // craft:1 is still running and reserves planks, but never reserved this box.
+    // Craft extraction always reports its source box; it may not fall back to an
+    // unreserved box the way an ordinary withdrawal can.
+    f.ledger.begin(input())
+    f.db.beginShulkerRepackRecovery('bot-a', {
+      ownerUuid: owner.uuid,
+      ownerUsername: owner.username,
+      oldBoxItemKey: boxedPlank.itemKey,
+      sourceChestId: 'chest-a',
+      targetItem: stick,
+      beforeAmount: 60,
+      requestedAmount: 4,
+      reservationContext: { reservationId: 'craft:1', sourceBox: true }
     })
     f.db.markShulkerRepackPhysicalChange('bot-a', remainingBox, [qty(stick, 4)])
 
@@ -174,6 +210,10 @@ test('failed shulker reservation transfer rolls back the physical balance update
     assert.equal(f.db.getBalance(owner.uuid, remainingBox.itemKey), 0)
     assert.equal(f.db.getBalance(owner.uuid, stick.itemKey), 0)
     assert.equal(f.db.getShulkerRepackRecovery('bot-a').state, 'physical_changed')
+    assert.deepEqual(
+      f.db.db.prepare('SELECT item_key AS itemKey, amount FROM inventory_reservations WHERE reservation_id = ?').all('craft:1'),
+      [{ itemKey: plank.itemKey, amount: 4 }]
+    )
   } finally { f.close() }
 })
 

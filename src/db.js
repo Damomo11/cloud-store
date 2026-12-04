@@ -1153,6 +1153,12 @@ class StoreDb {
     })
   }
 
+  // 预留行还在，说明持有它的任务或合成单仍在执行。
+  hasInventoryReservation (reservationId) {
+    return Boolean(this.db.prepare('SELECT 1 FROM inventory_reservations WHERE reservation_id = ? LIMIT 1')
+      .get(String(reservationId || '')))
+  }
+
   adjustInventoryReservation (reservationId, ownerUuid, itemKey, delta, { missingReservation = 'throw' } = {}) {
     const id = String(reservationId || '')
     const owner = String(ownerUuid || '')
@@ -3268,7 +3274,10 @@ class StoreDb {
       this.adjustBalance(ownerUuid, item.itemKey, Number(item.amount || 0))
     }
     if (reservationId) {
-      const reservationOptions = reservationContext?.tolerateMissingReservation === true
+      // 仍在执行的合成单必须完整转移预留：拆出原料 +N、拆后余盒 +1。逐行跳过缺失会让
+      // 拆出的原料失去预留，合成落账时报消耗超出预留。
+      const runningCraft = reservationId.startsWith('craft:') && this.hasInventoryReservation(reservationId)
+      const reservationOptions = !runningCraft && reservationContext?.tolerateMissingReservation === true
         ? { missingReservation: 'skip' }
         : {}
       this.adjustInventoryReservation(reservationId, ownerUuid, oldBoxItemKey, -1, reservationOptions)
