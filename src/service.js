@@ -4877,7 +4877,7 @@ class CloudStoreService {
         const ownerUuids = this.withdrawSourceOwners({ uuid: playerUuid }, storageOwner).map(owner => owner.uuid)
         const drawable = error.candidates.filter(item => ownerUuids.some(ownerUuid =>
           this.db.getOwnerItemsByItemKey(ownerUuid, item.itemKey).length > 0 ||
-          this.db.getOwnerShulkersContainingItemKey(ownerUuid, item.itemKey).length > 0
+          this.db.getOwnerShulkersContainingItemKey(ownerUuid, item.itemKey, { locatedOnly: true }).length > 0
         ))
         if (drawable.length === 1) {
           const item = drawable[0]
@@ -4919,7 +4919,7 @@ class CloudStoreService {
       .filter(candidate => ownerUuids.some(ownerUuid => {
         const loose = this.db.getOwnerItemsByItemKey(ownerUuid, candidate.item.itemKey)
         if (loose.length) return true
-        const shulkers = this.db.getOwnerShulkersContainingItemKey(ownerUuid, candidate.item.itemKey)
+        const shulkers = this.db.getOwnerShulkersContainingItemKey(ownerUuid, candidate.item.itemKey, { locatedOnly: true })
         return shulkers.length > 0
       }))
       .sort((a, b) => (b.level - a.level) || (b.pure - a.pure))
@@ -4979,9 +4979,9 @@ class CloudStoreService {
 
   resolveShulkerRowsForWithdraw (ownerUuid, request) {
     if (request.itemKey) {
-      return this.db.getOwnerShulkersContainingItemKey(ownerUuid, request.itemKey)
+      return this.db.getOwnerShulkersContainingItemKey(ownerUuid, request.itemKey, { locatedOnly: true })
     }
-    return this.db.getOwnerShulkersContainingItemId(ownerUuid, request.itemId)
+    return this.db.getOwnerShulkersContainingItemId(ownerUuid, request.itemId, { locatedOnly: true })
   }
 
   resolveShulkerContentsForOwnerQuery (ownerUuid, name, playerUuid = '') {

@@ -3638,7 +3638,8 @@ class StoreDb {
     return row.amount
   }
 
-  getOwnerShulkersContainingItemId (ownerUuid, itemId) {
+  // 库存查询保留待定位资产；取货规划只使用有木桶位置记录的源盒。
+  getOwnerShulkersContainingItemId (ownerUuid, itemId, { locatedOnly = false } = {}) {
     return this.db.prepare(`
       SELECT b.owner_uuid AS ownerUuid,
              sc.shulker_item_key AS shulkerItemKey,
@@ -3671,12 +3672,16 @@ class StoreDb {
           WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) > 0
         AND sc.contained_item_id = ?
         AND sc.amount > 0
+        AND (? = 0 OR EXISTS (
+          SELECT 1 FROM chest_slots cs
+          WHERE cs.item_key = sc.shulker_item_key AND cs.amount > 0
+        ))
       GROUP BY b.owner_uuid, sc.shulker_item_key, sc.contained_item_key
       ORDER BY totalContainedAmount DESC, box.display_name COLLATE NOCASE ASC
-    `).all(ownerUuid, itemId)
+    `).all(ownerUuid, itemId, locatedOnly ? 1 : 0)
   }
 
-  getOwnerShulkersContainingItemKey (ownerUuid, itemKey) {
+  getOwnerShulkersContainingItemKey (ownerUuid, itemKey, { locatedOnly = false } = {}) {
     return this.db.prepare(`
       SELECT b.owner_uuid AS ownerUuid,
              sc.shulker_item_key AS shulkerItemKey,
@@ -3709,8 +3714,12 @@ class StoreDb {
           WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) > 0
         AND sc.contained_item_key = ?
         AND sc.amount > 0
+        AND (? = 0 OR EXISTS (
+          SELECT 1 FROM chest_slots cs
+          WHERE cs.item_key = sc.shulker_item_key AND cs.amount > 0
+        ))
       ORDER BY totalContainedAmount DESC, box.display_name COLLATE NOCASE ASC
-    `).all(ownerUuid, itemKey)
+    `).all(ownerUuid, itemKey, locatedOnly ? 1 : 0)
   }
 
   getOwnerCraftShulkerContents (ownerUuid) {

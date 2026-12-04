@@ -818,7 +818,7 @@ class CloudStoreWebServer {
       })
       const rows = this.db.getOwnerItemsByItemId(ownerUuid, material.itemId)
       const shulkerRows = includeBoxed
-        ? this.db.getOwnerShulkersContainingItemId(ownerUuid, material.itemId)
+        ? this.db.getOwnerShulkersContainingItemId(ownerUuid, material.itemId, { locatedOnly: true })
         : []
       const aliases = this.db.getPlayerItemNameOverrides(viewerUuid, [
         ...rows.map(row => row.itemKey),
