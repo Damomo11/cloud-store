@@ -1644,6 +1644,9 @@ class ItemCatalog {
     const potionVariantName = this.describePotionVariant(itemId, item.components)
     if (potionVariantName) return potionVariantName
 
+    const fireworkVariantName = this.describeFireworkVariant(itemId, item.components, item.nbt)
+    if (fireworkVariantName) return fireworkVariantName
+
     if (this.normalizeItemId(itemId) === 'minecraft:enchanted_book') {
       const enchantments = this.extractEnchantments(item.components)
       if (enchantments.length) {
@@ -1666,6 +1669,15 @@ class ItemCatalog {
 
     const potionVariantName = this.describePotionVariant(itemId, meta.components)
     if (potionVariantName) return potionVariantName
+
+    const fireworkVariantName = this.describeFireworkVariant(
+      itemId,
+      meta.components,
+      this.normalizeItemId(itemId) === 'minecraft:firework_rocket' && nbtJson
+        ? this.parseStoredJson(nbtJson, null)
+        : null
+    )
+    if (fireworkVariantName) return fireworkVariantName
 
     if (this.normalizeItemId(itemId) === 'minecraft:enchanted_book') {
       const enchantments = this.extractEnchantments(meta.components)
@@ -1728,6 +1740,53 @@ class ItemCatalog {
     const localized = this.language[`item.minecraft.${simple}.effect.${name}`]
     if (!localized) return ''
     return suffix ? `${localized}${suffix}` : localized
+  }
+
+  // 烟花火箭细分展示：区分普通纯飞行烟花与带烟火之星的爆炸烟花，
+  // 并附带飞行等级中文数字（如“烟花火箭 一/二/三”、“爆炸烟花 一/二/三”）。
+  describeFireworkVariant (itemId, components, nbt = null) {
+    if (this.normalizeItemId(itemId) !== 'minecraft:firework_rocket') return ''
+    const data = this.extractFireworksData(components, nbt)
+    const rawFlight = Number.parseInt(data?.flightDuration, 10)
+    const flight = Number.isFinite(rawFlight) && rawFlight > 0 ? rawFlight : 1
+    const explosive = Array.isArray(data?.explosions) && data.explosions.length > 0
+    const prefix = explosive ? '爆炸烟花' : '烟花火箭'
+    return `${prefix} ${this.levelName(flight)}`
+  }
+
+  extractFireworksData (components, nbt = null) {
+    const fireworkComponent = Array.isArray(components)
+      ? components.find(component => component?.type === 'fireworks')
+      : null
+    const raw = fireworkComponent?.data
+    if (raw && typeof raw === 'object') {
+      const unwrapped = raw.value && typeof raw.value === 'object' ? raw.value : raw
+      const rawFlight = unwrapped.flightDuration ?? unwrapped.flight_duration
+      const flightDuration = rawFlight && typeof rawFlight === 'object' && 'value' in rawFlight
+        ? rawFlight.value
+        : rawFlight
+      const rawExplosions = unwrapped.explosions
+      const explosions = Array.isArray(rawExplosions)
+        ? rawExplosions
+        : Array.isArray(rawExplosions?.value?.value)
+          ? rawExplosions.value.value
+          : Array.isArray(rawExplosions?.value)
+            ? rawExplosions.value
+            : []
+      return { flightDuration, explosions }
+    }
+
+    const legacy = nbt?.value?.Fireworks?.value || nbt?.Fireworks
+    if (legacy && typeof legacy === 'object') {
+      const rawFlight = legacy.Flight?.value ?? legacy.Flight
+      const explosions = legacy.Explosions?.value?.value ?? legacy.Explosions
+      return {
+        flightDuration: rawFlight,
+        explosions: Array.isArray(explosions) ? explosions : []
+      }
+    }
+
+    return { flightDuration: 1, explosions: [] }
   }
 
   extractBeeCountFromComponents (components) {

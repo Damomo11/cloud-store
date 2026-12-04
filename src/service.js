@@ -2823,18 +2823,18 @@ class CloudStoreService {
   async handleQuery (username, text, storageOwner = null) {
     const parts = text.split(/\s+/).filter(Boolean)
     let owner = storageOwner || { ...this.getPlayer(username), scope: 'personal' }
-    let itemName = parts[1]
+    let itemName = parts.slice(1).join(' ')
 
-    if (parts.length === 3 && parts[1].toLowerCase() === 'momo') {
+    if (parts.length >= 3 && parts[1].toLowerCase() === 'momo') {
       if (!this.isAdmin(username)) {
         this.msg(username, '你没有权限查询 momo。')
         return
       }
       owner = { uuid: this.config.momoOwner, username: 'momo' }
-      itemName = parts[2]
+      itemName = parts.slice(2).join(' ')
     }
 
-    if (!itemName || parts.length > 3) {
+    if (!itemName) {
       this.msg(username, '查询只支持单一物品，格式：!查 石头')
       return
     }
@@ -3366,7 +3366,7 @@ class CloudStoreService {
     const owner = { ...player, scope: 'personal', strictPersonal: true }
 
     if (command.action === '查') {
-      if (!command.rest || /\s/.test(command.rest)) {
+      if (!command.rest) {
         this.msg(username, '查询只支持单一物品，格式：个人 查 石头')
         return
       }
@@ -3491,7 +3491,7 @@ class CloudStoreService {
     }
 
     if (command.action === '查') {
-      if (!command.rest || /\s/.test(command.rest)) {
+      if (!command.rest) {
         this.msg(username, `查询只支持单一物品，格式：!${warehouse.name} 查 石头`)
         return
       }
@@ -4868,8 +4868,9 @@ class CloudStoreService {
     if (alias.item) return alias.item
     if (alias.layer === 'disabled') throw new Error(`你已禁用全局别名：${name}`)
 
+    let resolved
     try {
-      return this.catalog.resolveName(name)
+      resolved = this.catalog.resolveName(name)
     } catch (error) {
       const matches = this.db.findItemsByDisplayQuery(name, playerUuid)
       if (!matches.length) {
@@ -4883,8 +4884,13 @@ class CloudStoreService {
         if (phonetic.length === 1) return phonetic[0]
         throw error
       }
-      const exact = matches.filter(item => item.displayName.toLowerCase() === String(name).trim().toLowerCase())
-      const candidates = exact.length ? exact : matches
+      const trimmed = String(name || '').trim().toLowerCase()
+      const compact = trimmed.replace(/\s+/g, '')
+      const exact = matches.filter(item => item.displayName.toLowerCase() === trimmed)
+      const compactExact = exact.length
+        ? exact
+        : matches.filter(item => item.displayName.toLowerCase().replace(/\s+/g, '') === compact)
+      const candidates = compactExact.length ? compactExact : matches
       if (candidates.length > 1) {
         const names = candidates.map(item => this.formatCandidateForWithdraw(item)).slice(0, 5).join('，')
         const ambiguity = new Error(`物品名不够精确：${name}，匹配到 ${names}`)
@@ -4898,6 +4904,28 @@ class CloudStoreService {
         displayName: item.displayName
       }
     }
+
+    // 烟花火箭按飞行等级和是否含爆炸星区分成了不同变体（烟花火箭 一/爆炸烟花 一等）；
+    // 若直接返回无 itemKey 的裸 itemId，buildWithdrawPlan 会把所有变体（含爆炸烟花）混在一起取出。
+    // 这里必须在 try/catch 外消歧：若放在 try 内抛出会被下面的 findItemsByDisplayQuery 兜底吞掉。
+    if (resolved.itemId === 'minecraft:firework_rocket' && typeof this.db?.getItemsByItemId === 'function') {
+      const variants = this.db.getItemsByItemId(resolved.itemId)
+      if (variants.length > 1) {
+        const names = variants.map(item => this.formatCandidateForWithdraw(item)).slice(0, 5).join('，')
+        const ambiguity = new Error(`物品名不够精确：${name}，匹配到 ${names}`)
+        ambiguity.candidates = variants
+        throw ambiguity
+      }
+      if (variants.length === 1) {
+        const item = variants[0]
+        return {
+          itemKey: item.itemKey,
+          itemId: item.itemId,
+          displayName: item.displayName
+        }
+      }
+    }
+    return resolved
   }
 
   resolveStoredItemForWithdraw (name, playerUuid = '', storageOwner = null) {
@@ -5006,8 +5034,13 @@ class CloudStoreService {
     } catch (error) {
       const matches = this.db.findOwnerItemsByDisplayQuery(ownerUuid, raw, playerUuid)
       if (!matches.length) return []
-      const exact = matches.filter(item => item.displayName.toLowerCase() === raw.toLowerCase())
-      return exact.length ? exact : matches
+      const trimmed = raw.toLowerCase()
+      const compact = trimmed.replace(/\s+/g, '')
+      const exact = matches.filter(item => item.displayName.toLowerCase() === trimmed)
+      const compactExact = exact.length
+        ? exact
+        : matches.filter(item => item.displayName.toLowerCase().replace(/\s+/g, '') === compact)
+      return compactExact.length ? compactExact : matches
     }
   }
 
@@ -5238,7 +5271,7 @@ class CloudStoreService {
         continue
       }
 
-      if (nameParts.length && canResolve(nameParts.join(' '))) flushDefaultRequest()
+      if (nameParts.length && !canResolve([...nameParts, token].join(' ')) && canResolve(nameParts.join(' '))) flushDefaultRequest()
       nameParts.push(token)
     }
 
