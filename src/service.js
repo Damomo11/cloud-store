@@ -1,3 +1,4 @@
+const { resolvePlayerEntity: resolveCurrentPlayerEntity } = require('./playerEntityResolver')
 const { clampInt, sanitizeChatText, sleep, sumBy, notchYawDeg, notchPitchDeg } = require('./utils')
 const { startTrace, traceEvent, traceSummary, traceStandalone, shortKey } = require('./traceLog')
 const { runHotReload } = require('./hotReload')
@@ -5522,32 +5523,10 @@ class CloudStoreService {
     return Boolean(this.active?.cancelled || this.active?.dead)
   }
 
-  // 解析玩家的当前实体。bot.players[name].entity 在跨维度传送后会失效
-  // （旧维度引用被清空或指向旧坐标），此时扫 bot.entities 里的玩家实体兜底。
-  // 返回 { entity, source }：source 记录命中途径，供日志区分。
+  // Shared resolver: verify the real session UUID or a YuiMorph-derived UUID.
+  // No entity-id identity cache; source identifies the successful lookup path.
   resolvePlayerEntity (username) {
-    const name = String(username || '')
-    if (!name) return { entity: null, source: '' }
-    const direct = this.bot.players?.[name]
-    if (direct?.entity?.position) {
-      return { entity: direct.entity, source: 'players' }
-    }
-    const lower = name.toLowerCase()
-    // 大小写变体（含改名/装饰符号）：players 表里按前缀找
-    const variantKey = Object.keys(this.bot.players || {}).find(key =>
-      key.toLowerCase() === lower && this.bot.players[key]?.entity?.position)
-    if (variantKey) return { entity: this.bot.players[variantKey].entity, source: 'players-variant' }
-    // 实体表兜底：跨维度后 spawn 包已到、players 引用未重新关联时，
-    // bot.entities 里有真实玩家实体（username 与玩家名一致）。
-    const entities = this.bot.entities || {}
-    const entityValues = typeof entities.values === 'function' ? [...entities.values()] : Object.values(entities)
-    const match = entityValues.find(entity =>
-      entity?.type === 'player' &&
-      typeof entity.username === 'string' &&
-      entity.username.toLowerCase() === lower &&
-      entity.position)
-    if (match) return { entity: match, source: 'entities' }
-    return { entity: null, source: '' }
+    return resolveCurrentPlayerEntity(this.bot, username)
   }
 
   getPlayer (username) {

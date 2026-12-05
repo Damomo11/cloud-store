@@ -1,3 +1,4 @@
+const { installPlayerIdentityTracker } = require('./playerEntityResolver')
 const fs = require('node:fs')
 const path = require('node:path')
 const crypto = require('node:crypto')
@@ -61,6 +62,7 @@ function createBot (config, onMsaCode) {
   }
 
   const bot = mineflayer.createBot(options)
+  installPlayerIdentityTracker(bot)
 
   if (runtime.viaCompat) {
     // 26.3 的 sync_entity_position 没有 26.1 的速度字段，mineflayer 处理器会 NaN；

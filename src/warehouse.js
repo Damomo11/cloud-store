@@ -1,3 +1,4 @@
+const { resolvePlayerEntity: resolveCurrentPlayerEntity } = require('./playerEntityResolver')
 const { GoalBlock, GoalNear } = require('mineflayer-pathfinder').goals
 const warehouseMovements = require('./warehouseMovements')
 const { distanceBetween } = require('./path/cushion-candidate-planner')
@@ -6050,25 +6051,9 @@ class Warehouse {
     await sleep(100)
   }
 
-  // bot.players[name].entity 跨维度传送后会失效；先直查，再按大小写变体，
-  // 最后扫 bot.entities 玩家实体兜底。与 service.resolvePlayerEntity 同一套语义。
+  // Use the same UUID identity checks for aiming as for arrival detection.
   resolvePlayerEntity (username) {
-    const name = String(username || '')
-    if (!name) return null
-    const direct = this.bot.players?.[name]
-    if (direct?.entity?.position) return direct.entity
-    const lower = name.toLowerCase()
-    const variantKey = Object.keys(this.bot.players || {}).find(key =>
-      key.toLowerCase() === lower && this.bot.players[key]?.entity?.position)
-    if (variantKey) return this.bot.players[variantKey].entity
-    const entities = this.bot.entities || {}
-    const entityValues = typeof entities.values === 'function' ? [...entities.values()] : Object.values(entities)
-    const match = entityValues.find(entity =>
-      entity?.type === 'player' &&
-      typeof entity.username === 'string' &&
-      entity.username.toLowerCase() === lower &&
-      entity.position)
-    return match || null
+    return resolveCurrentPlayerEntity(this.bot, username).entity
   }
 
   async equipItemInHand (item) {
