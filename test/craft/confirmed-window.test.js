@@ -697,3 +697,47 @@ for (const mode of ['stale local slot', 'serverGrid']) {
     assert.deepEqual(f.clicks.map(packet => [packet.windowId, packet.slot]), [[0, -1]])
   })
 }
+
+function rereadFixture (options = {}) {
+  const player = windows.createWindow(0, 'minecraft:inventory', 'Inventory')
+  const dye = new Item(registry.itemsByName.black_dye.id, 1)
+  const serverSlots = player.slots.map(value => Item.toNotch(value))
+  if (options.serverGrid) serverSlots[1] = Item.toNotch(dye)
+  const client = new EventEmitter()
+  client.write = (name, packet) => {
+    if (name === 'window_click' && !options.noResponse) {
+      client.emit('window_items', { windowId: 0, items: serverSlots, carriedItem: Item.toNotch(options.serverCursor ? dye : null) })
+    }
+  }
+  const bot = { registry, supportFeature: registry.supportFeature, inventory: player, _client: client, closeWindow: () => {} }
+  const catalog = new ItemCatalog('1.21.11', {}, { serverEnchantmentsFile: '/missing-test-mappings.json' })
+  const click = createConfirmedWindowClicker(bot, catalog, { craft: { confirmTimeoutMs: 200 } })
+  return { click, bot }
+}
+
+test('the menu reread answers as soon as the server menu arrives, clean or not', async () => {
+  for (const [options, expected] of [
+    [{}, { responded: true, clean: true }],
+    [{ serverGrid: true }, { responded: true, clean: false }],
+    [{ serverCursor: true }, { responded: true, clean: false }]
+  ]) {
+    const f = rereadFixture(options)
+    const startedAt = performance.now()
+    assert.deepEqual(await f.click.reread(f.bot.inventory), expected)
+    assert.ok(performance.now() - startedAt < 100, 'a menu with residue must not wait out the clean timeout')
+  }
+})
+
+test('the menu reread reports a server that never answers', async () => {
+  const f = rereadFixture({ noResponse: true })
+  assert.deepEqual(await f.click.reread(f.bot.inventory), { responded: false, clean: false })
+})
+
+test('close still waits for a clean menu and keeps answering with a boolean', async () => {
+  const residue = rereadFixture({ serverGrid: true })
+  const startedAt = performance.now()
+  assert.equal(await residue.click.close(residue.bot.inventory), false)
+  assert.ok(performance.now() - startedAt >= 150, 'close still gives the server time to return the items')
+  const clean = rereadFixture({})
+  assert.equal(await clean.click.close(clean.bot.inventory), true)
+})

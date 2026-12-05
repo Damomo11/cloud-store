@@ -1597,6 +1597,12 @@ class CloudStoreService {
     }
   }
 
+  // 背包之外的残留：打开的窗口、光标上的物品、2×2 合成格（物品栏第 0–4 格）。这里只看
+  // 本地视图，是真是假交给随后的服务器菜单判定。
+  hasResidueOutsideBackpack () {
+    return Boolean(this.bot.currentWindow || this.bot.inventory.selectedItem || this.bot.inventory.slots?.slice(0, 5).some(Boolean))
+  }
+
   // !清空背包：把机器人身上的物品全部以 momo 兜底账存入云仓库，
   // 物理入库同时刷新对应木桶的库存记录。用于清理机器人意外捡拾的杂物。
   async handleClearBackpack (username) {
@@ -1610,9 +1616,31 @@ class CloudStoreService {
       this.msg(username, `${botName} 有未完成的任务恢复记录，背包物品要先走自动恢复流程，暂不手动清理。`)
       return
     }
-    const held = this.catalog.aggregatePrismarineItems(this.bot.inventory.items())
-    if (!held.length) {
-      this.msg(username, `${botName} 背包空空的，没有需要清理的物品。`)
+    // 窗口、光标和 2×2 合成格里的物品也算机器人身上的：先按服务器确认收进背包，再随
+    // 背包一并入库。服务器不确认时不动它们，只清背包并如实提示。背包放不下的物品留
+    // 在原地，背包入库腾出空位后再收一次。
+    const heldItems = () => this.catalog.aggregatePrismarineItems(this.bot.inventory.items())
+    const collectOutside = async () => {
+      // 本地背包有东西、背包之外没有残留时不必问服务器；本地背包看起来是空的则一定
+      // 先让服务器重发菜单——本地视图可能把服务器写进快捷栏的物品记到了别的格子上。
+      if (heldItems().length && !this.hasResidueOutsideBackpack()) return { blocked: false, failed: false }
+      try {
+        const collected = await this.getCraftController().collectNonBackpackResidue(() => this.warehouse.assertConnectionHealthy?.())
+        if (collected.collected.length) {
+          this.msg(username, `${botName} 已把窗口、光标和合成格里的物品收回背包：${this.formatItemList(collected.collected)}。`)
+        }
+        return { blocked: collected.blocked, failed: false }
+      } catch (error) {
+        const left = this.hasResidueOutsideBackpack()
+        this.msg(username, `${botName} 清理窗口、光标或合成格残留未完成（${error.message}）${left ? '，这些物品保持原样' : ''}。`)
+        return { blocked: left, failed: true }
+      }
+    }
+    let state = await collectOutside()
+    if (!heldItems().length) {
+      this.msg(username, state.blocked
+        ? `${botName} 背包空空的；窗口、光标或合成格里的物品没能收回背包，请稍后重试或人工核对。`
+        : `${botName} 背包空空的，没有需要清理的物品。`)
       return
     }
     // 清背包前先打开离 bot 最近的已登记容器一次：开箱会迫使服务器下发完整
@@ -1632,24 +1660,36 @@ class CloudStoreService {
     } catch (error) {
       this.msg(username, `${botName} 开最近容器同步失败（${error.message}），继续清背包；如有幻影物品以服务器实际为准。`)
     }
-    // 背包里可能带着已记过 momo 账、还没入库的残留：这部分只入库，不再记一遍。
-    const creditedResidual = new Map(
-      this.creditedResidualItems(this.catalog.aggregatePrismarineItems(this.bot.inventory.items()))
-        .map(item => [item.itemKey, item.amount])
-    )
-    const result = await this.warehouse.depositInventoryForOwner(this.config.momoOwner, 'momo', { alreadyCredited: creditedResidual })
-    // 这次入库的残留销账，没能入库的部分继续保留标记。
-    this.markAccountedResidualStored(result.deposited)
-    if (result.storedWithoutCredit?.length) {
-      this.db.addTransaction('momo_residual_physical_store', 'ok', this.config.momoOwner, 'momo', result.storedWithoutCredit, 'clear backpack, already_accounted_as_momo')
-      console.warn(`[clear-backpack:${this.botId}] ${botName} stored without crediting again: ${this.formatItemList(result.storedWithoutCredit)}`)
+    const depositBackpack = async () => {
+      // 背包里可能带着已记过 momo 账、还没入库的残留：这部分只入库，不再记一遍。
+      const creditedResidual = new Map(
+        this.creditedResidualItems(this.catalog.aggregatePrismarineItems(this.bot.inventory.items()))
+          .map(item => [item.itemKey, item.amount])
+      )
+      const result = await this.warehouse.depositInventoryForOwner(this.config.momoOwner, 'momo', { alreadyCredited: creditedResidual })
+      // 这次入库的残留销账，没能入库的部分继续保留标记。
+      this.markAccountedResidualStored(result.deposited)
+      if (result.storedWithoutCredit?.length) {
+        this.db.addTransaction('momo_residual_physical_store', 'ok', this.config.momoOwner, 'momo', result.storedWithoutCredit, 'clear backpack, already_accounted_as_momo')
+        console.warn(`[clear-backpack:${this.botId}] ${botName} stored without crediting again: ${this.formatItemList(result.storedWithoutCredit)}`)
+      }
+      if (result.deposited.length) {
+        console.warn(`[clear-backpack:${this.botId}] ${botName} cleared: ${this.formatItemList(result.deposited)}`)
+        this.msg(username, `${botName} 背包已清空：${this.formatItemList(result.deposited)} 已存入仓库并记入 momo 兜底账。`)
+      }
+      if (result.leftover?.length) {
+        this.msg(username, `${botName} 还有 ${this.formatItemList(result.leftover)} 未能入库，请检查仓库空间。`)
+      }
     }
-    if (result.deposited.length) {
-      console.warn(`[clear-backpack:${this.botId}] ${botName} cleared: ${this.formatItemList(result.deposited)}`)
-      this.msg(username, `${botName} 背包已清空：${this.formatItemList(result.deposited)} 已存入仓库并记入 momo 兜底账。`)
+    await depositBackpack()
+    // 因背包放不下而留在原地的物品：背包入库腾出空位后再收一次。服务器没确认的那次
+    // 不自动重试，避免对着不回包的服务器反复点击。
+    if (state.blocked && !state.failed) {
+      state = await collectOutside()
+      if (heldItems().length) await depositBackpack()
     }
-    if (result.leftover?.length) {
-      this.msg(username, `${botName} 还有 ${this.formatItemList(result.leftover)} 未能入库，请检查仓库空间。`)
+    if (state.blocked) {
+      this.msg(username, `${botName} 窗口、光标或合成格里还有物品没能收回背包，请人工核对。`)
     }
   }
 
@@ -3206,24 +3246,33 @@ class CloudStoreService {
     // 背包的清洁检查直接失败（2026-11-05 22:38 矿车合成被"背包 潜影盒×1"打挂）。
     // 必须在控制器取仓库锁之前执行：flushResidual 的入库封装自己会拿同一把
     // 不可重入锁，锁内再调会死锁。窗口/光标/合成格异常不再拦截（所有者拍板）：
-    // 直接关窗归位（settleResidue 幂等），关窗退回的物品随本次清理一并回仓。
+    // 背包之外的残留先收进背包（以服务器菜单为准），随本次清理一并回仓。
     try {
       const residue = this.bot.inventory.items()
-      if (residue.length || this.bot.currentWindow || this.bot.inventory.selectedItem) {
+      if (residue.length || this.hasResidueOutsideBackpack()) {
         this.debugCraft('service.residual_cleanup_start', { items: residue.map(item => {
           const normalized = this.catalog.fromPrismarineItem(item)
           return { itemId: normalized.itemId, amount: normalized.amount, fingerprint: shortKey(normalized.itemKey) }
-        }) })
+        }), outside: this.hasResidueOutsideBackpack() })
         const controller = this.getCraftController()
-        let cursorParkingBlocked = false
-        try {
-          await controller.settleResidue()
-        } catch (error) {
-          if (!error.cursorParkingBlocked) throw error
-          cursorParkingBlocked = true
+        // 只有本地视图显示背包之外有残留时才清理；背包放不下的物品先留在原地，背包
+        // 回存腾出空位后再收一次。任务取消后清理随即中止，和其余的开工前清理一样不提示。
+        const check = () => {
+          if (this.isActiveCancelled()) {
+            const cancelled = new Error('任务已取消，背包外残留清理中止。')
+            cancelled.silent = true
+            throw cancelled
+          }
+          this.warehouse.assertConnectionHealthy?.()
         }
+        const collect = () => this.hasResidueOutsideBackpack()
+          ? controller.collectNonBackpackResidue(check).then(result => result.blocked)
+          : false
+        let blocked = await collect()
         if (this.isActiveCancelled()) return
-        notify('检测到机器人背包残留物品，正在按归属回仓清理，随后自动开工合成。')
+        if (this.catalog.aggregatePrismarineItems(this.bot.inventory.items()).length) {
+          notify('检测到机器人背包残留物品，正在按归属回仓清理，随后自动开工合成。')
+        }
 
         const returnInventory = async () => {
           const beforeReturn = this.catalog.aggregatePrismarineItems(this.bot.inventory.items())
@@ -3236,8 +3285,8 @@ class CloudStoreService {
 
         const beforeReturn = await returnInventory()
         if (this.isActiveCancelled()) return
-        if (cursorParkingBlocked || this.bot.inventory.selectedItem) {
-          await controller.settleResidue()
+        if (blocked || this.hasResidueOutsideBackpack()) {
+          blocked = await collect()
           if (this.isActiveCancelled()) return
           await returnInventory()
           if (this.isActiveCancelled()) return
