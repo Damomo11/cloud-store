@@ -118,7 +118,7 @@ test('stale local result slot: the cleanup takes the server menu as truth and su
   assert.deepEqual(f.clientTotals(), [['minecraft:shulker_box', 1]])
   assert.deepEqual(f.serverTotals(), [['minecraft:shulker_box', 1]])
   assert.deepEqual(clickTrace(f.clicks), [PROBE], 'only the no-op menu request was sent')
-  assert.deepEqual(f.closes, [0])
+  assert.deepEqual(f.closes, [], 'the player menu is read without closing it')
   assert.deepEqual(f.dropped, [])
 })
 
@@ -153,7 +153,7 @@ test('an item the server put into hotbar slot 5 is misfiled into a local armor s
   assert.deepEqual(clickTrace(f.clicks), [PROBE])
 })
 
-test('a vanilla server returns grid and cursor items on close: the cleanup sends no item click', async t => {
+test('a vanilla server: the cleanup never asks it to return items, it moves them itself', async t => {
   const f = menuFixture()
   t.after(() => f.executor.cancel())
   f.server.updateSlot(9, copy(f.item('crimson_planks', 20)))
@@ -163,17 +163,26 @@ test('a vanilla server returns grid and cursor items on close: the cleanup sends
 
   const result = await f.executor.collectNonBackpackResidue()
 
-  assert.deepEqual(result, { collected: [], blocked: false })
-  assert.deepEqual(clickTrace(f.clicks), [PROBE])
-  assert.deepEqual(f.closes, [0])
+  assert.equal(result.blocked, false)
+  assert.deepEqual(sorted(result.collected), [['minecraft:crimson_planks', 10], ['minecraft:diamond', 3], ['minecraft:glass_bottle', 2]])
+  // 光标上的先放下；合成格按 1–4 取：木板并入背包里已有的堆，其余放进空格。
+  assert.deepEqual(clickTrace(f.clicks), [
+    PROBE,
+    [0, 10, 0, 0],
+    [0, 1, 0, 0], [0, 9, 0, 0],
+    [0, 4, 0, 0], [0, 11, 0, 0]
+  ])
+  assert.deepEqual(f.closes, [], 'closing the menu would make the server return the items')
   assert.deepEqual(f.dropped, [])
+  assert.ok(f.server.slots.slice(0, 5).every(value => !value))
+  assert.equal(f.server.selectedItem, null)
+  assert.deepEqual(f.serverTotals(), [['minecraft:crimson_planks', 30], ['minecraft:diamond', 3], ['minecraft:glass_bottle', 2]])
   assert.ok(f.bot.inventory.slots.slice(0, 5).every(value => !value))
   assert.equal(f.bot.inventory.selectedItem, null)
-  assert.deepEqual(f.serverTotals(), [['minecraft:crimson_planks', 30], ['minecraft:diamond', 3], ['minecraft:glass_bottle', 2]])
   assert.deepEqual(f.clientTotals(), f.serverTotals())
 })
 
-test('a clean backpack and menu: one menu reread, no item click', async t => {
+test('a clean backpack and menu: one menu reread, no item click, no close', async t => {
   const f = menuFixture()
   t.after(() => f.executor.cancel())
 
@@ -181,12 +190,14 @@ test('a clean backpack and menu: one menu reread, no item click', async t => {
 
   assert.deepEqual(result, { collected: [], blocked: false })
   assert.deepEqual(clickTrace(f.clicks), [PROBE])
+  assert.deepEqual(f.closes, [])
 })
 
-// 服务器关窗后合成格或光标上仍留着物品（不是原版行为，但线上不能排除）：逐个取出来放进背包。
+// 清理不关物品栏界面，所以结果不取决于服务器关窗后是否留着物品；下面这组用例用「关窗后
+// 仍留着物品」的服务器再走一遍同一条路径。
 const keepsResidue = { keepGrid: true, keepCursor: true }
 
-test('grid items the server keeps after close are moved into the backpack by confirmed clicks', async t => {
+test('grid items are moved into the backpack by confirmed clicks', async t => {
   const f = menuFixture(keepsResidue)
   t.after(() => f.executor.cancel())
   f.server.updateSlot(9, copy(f.item('crimson_planks', 20)))
@@ -217,7 +228,7 @@ test('grid items the server keeps after close are moved into the backpack by con
   assert.deepEqual(f.dropped, [])
 })
 
-test('a cursor item the server keeps after close is placed into an empty backpack slot', async t => {
+test('a cursor item is placed into an empty backpack slot', async t => {
   const f = menuFixture(keepsResidue)
   t.after(() => f.executor.cancel())
   f.server.selectedItem = copy(f.item('shulker_box', 1))
@@ -305,8 +316,9 @@ test('a server that keeps showing an item in the result slot is reported, not cl
   assert.equal(f.server.selectedItem, null)
 })
 
-// 背包放不下光标上的物品时，原版会在界面关闭的瞬间把它丢在地上。
-test('a full backpack and a cursor item: nothing is sent, so a vanilla server cannot drop the item', async t => {
+// 背包放不下光标上的物品：物品留在光标上。清理不关物品栏界面——原版会在界面关闭时把
+// 放不回背包的物品丢在地上。
+test('a full backpack and a cursor item: the item stays on the cursor and nothing is dropped', async t => {
   const f = menuFixture()
   t.after(() => f.executor.cancel())
   const boxes = f.item('shulker_box', 1)
@@ -321,8 +333,8 @@ test('a full backpack and a cursor item: nothing is sent, so a vanilla server ca
   const result = await f.executor.collectNonBackpackResidue()
 
   assert.deepEqual(result, { collected: [], blocked: true })
-  assert.deepEqual(f.closes, [], 'closing the menu would make the server drop the cursor item')
-  assert.deepEqual(f.clicks, [])
+  assert.deepEqual(f.closes, [], 'closing the menu would make the server drop the items')
+  assert.deepEqual(clickTrace(f.clicks), [PROBE], 'nothing is picked up that could not be put down')
   assert.deepEqual(f.dropped, [])
   assert.equal(f.server.selectedItem.count, 5)
   assert.equal(f.server.slots[1].count, 2)
@@ -341,15 +353,15 @@ test('after the backpack is stored, the same cleanup goes ahead and collects the
   f.server.updateSlot(1, copy(f.item('diamond', 2)))
   assert.deepEqual(await f.executor.collectNonBackpackResidue(), { collected: [], blocked: true })
 
-  // 调用方把背包入库之后：光标物品由关窗退回背包，合成格里的钻石再由点击取出。
+  // 调用方把背包入库之后：光标上的绿宝石先放下，合成格里的钻石再由点击取出。
   for (let slot = 9; slot < 45; slot++) {
     f.server.updateSlot(slot, null)
     f.bot.inventory.updateSlot(slot, null)
   }
-  assert.deepEqual(await f.executor.collectNonBackpackResidue(), {
-    collected: [{ ...f.catalog.fromPrismarineItem(f.item('diamond', 2)), amount: 2 }], blocked: false
-  })
-  assert.deepEqual(clickTrace(f.clicks), [PROBE, [0, 1, 0, 0], [0, 10, 0, 0]])
+  const result = await f.executor.collectNonBackpackResidue()
+  assert.equal(result.blocked, false)
+  assert.deepEqual(sorted(result.collected), [['minecraft:diamond', 2], ['minecraft:emerald', 5]])
+  assert.deepEqual(clickTrace(f.clicks), [PROBE, PROBE, [0, 9, 0, 0], [0, 1, 0, 0], [0, 10, 0, 0]])
   assert.equal(f.server.slots[9].name, 'emerald')
   assert.equal(f.server.slots[9].count, 5)
   assert.equal(f.server.slots[10].name, 'diamond')
@@ -361,15 +373,17 @@ test('a full backpack reported by a stale local view alone does not block: the s
   t.after(() => f.executor.cancel())
   const boxes = f.item('shulker_box', 1)
   for (let slot = 9; slot < 45; slot++) f.bot.inventory.updateSlot(slot, copy(boxes))
-  // 本地光标显示持物，服务器上其实没有。
+  // 本地视图说背包是满的、光标上有东西；服务器上背包是空的、光标是空的。
   f.bot.inventory.selectedItem = copy(f.item('emerald', 5))
   f.server.updateSlot(1, copy(f.item('diamond', 2)))
 
   const result = await f.executor.collectNonBackpackResidue()
 
-  // 没有容器窗口要关时先不关窗：本地视图说背包放不下光标物品，留给调用方先回存背包。
-  assert.deepEqual(result, { collected: [], blocked: true })
+  assert.equal(result.blocked, false)
+  assert.deepEqual(sorted(result.collected), [['minecraft:diamond', 2]])
   assert.deepEqual(f.closes, [])
+  assert.deepEqual(clickTrace(f.clicks), [PROBE, [0, 1, 0, 0], [0, 9, 0, 0]])
+  assert.equal(f.bot.inventory.selectedItem, null)
 })
 
 test('a stale full local view with a container window open: the window must close, so the server menu decides', async t => {
@@ -490,6 +504,25 @@ test('the controller delegates the cleanup to its executor', async t => {
   // 物品进了背包：交给调用方按既有残留流程回仓，窗口/光标/合成格不再有残留。
   assert.doesNotMatch(controller.residueDescription(), /合成格|光标|窗口/)
   assert.match(controller.residueDescription(), /背包 Diamond×2/)
+})
+
+// 原版在物品栏界面关闭时把 2×2 合成格里的物品退回背包，背包放不下就丢在地上。清理
+// 自己从不丢弃，也就不能让服务器替它退回：背包放不下时物品必须留在合成格。
+test('grid items a full backpack cannot take back: the cleanup must not make the server drop them', async t => {
+  const f = menuFixture()
+  t.after(() => f.executor.cancel())
+  const boxes = f.item('shulker_box', 1)
+  fill(f.server, range(9, 45), boxes)
+  fill(f.bot.inventory, range(9, 45), copy(boxes))
+  f.server.updateSlot(1, copy(f.item('diamond', 2)))
+  f.bot.inventory.updateSlot(1, copy(f.item('diamond', 2)))
+
+  const result = await f.executor.collectNonBackpackResidue()
+
+  assert.deepEqual(f.dropped, [], 'the diamonds must still exist')
+  assert.deepEqual(result, { collected: [], blocked: true })
+  assert.equal(f.server.slots[1].count, 2)
+  assert.deepEqual(clickTrace(f.clicks), [PROBE], 'nothing is picked up that could not be put down')
 })
 
 function range (from, to) {

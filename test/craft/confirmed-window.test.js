@@ -704,15 +704,19 @@ function rereadFixture (options = {}) {
   const serverSlots = player.slots.map(value => Item.toNotch(value))
   if (options.serverGrid) serverSlots[1] = Item.toNotch(dye)
   const client = new EventEmitter()
+  const closes = []
   client.write = (name, packet) => {
+    if (name === 'close_window') closes.push(packet.windowId)
     if (name === 'window_click' && !options.noResponse) {
       client.emit('window_items', { windowId: 0, items: serverSlots, carriedItem: Item.toNotch(options.serverCursor ? dye : null) })
     }
   }
-  const bot = { registry, supportFeature: registry.supportFeature, inventory: player, _client: client, closeWindow: () => {} }
+  // 和真实的 closeWindow 一样：发关窗包，再清掉当前窗口。
+  const bot = { registry, supportFeature: registry.supportFeature, inventory: player, _client: client, currentWindow: null,
+    closeWindow: window => { closes.push(window.id); bot.currentWindow = null } }
   const catalog = new ItemCatalog('1.21.11', {}, { serverEnchantmentsFile: '/missing-test-mappings.json' })
   const click = createConfirmedWindowClicker(bot, catalog, { craft: { confirmTimeoutMs: 200 } })
-  return { click, bot }
+  return { click, bot, closes }
 }
 
 test('the menu reread answers as soon as the server menu arrives, clean or not', async () => {
@@ -726,6 +730,31 @@ test('the menu reread answers as soon as the server menu arrives, clean or not',
     assert.deepEqual(await f.click.reread(f.bot.inventory), expected)
     assert.ok(performance.now() - startedAt < 100, 'a menu with residue must not wait out the clean timeout')
   }
+})
+
+// 关闭物品栏界面会让服务器把合成格和光标上的物品退回背包，放不下的丢在地上。读菜单是为了
+// 决定搬什么，不能先让服务器替自己搬。
+test('the menu reread reads the player menu without closing it', async () => {
+  const f = rereadFixture({ serverGrid: true, serverCursor: true })
+  assert.deepEqual(await f.click.reread(f.bot.inventory), { responded: true, clean: false })
+  assert.deepEqual(f.closes, [])
+})
+
+test('the menu reread still closes a container window before asking for the player menu', async () => {
+  const f = rereadFixture({ serverGrid: true })
+  const container = windows.createWindow(7, 'minecraft:generic_9x3', 'Barrel')
+  for (let slot = 9; slot < 45; slot++) container.updateSlot(slot + 18, copy(f.bot.inventory.slots[slot]))
+  f.bot.currentWindow = container
+
+  assert.deepEqual(await f.click.reread(container), { responded: true, clean: false })
+  assert.equal(f.bot.currentWindow, null)
+  assert.deepEqual(f.closes, [7])
+})
+
+test('close keeps closing the player menu: recovery wants the server to return the materials', async () => {
+  const f = rereadFixture({ serverGrid: true })
+  assert.equal(await f.click.close(f.bot.inventory), false)
+  assert.deepEqual(f.closes, [0])
 })
 
 test('the menu reread reports a server that never answers', async () => {
