@@ -4715,6 +4715,158 @@ class StoreDb {
     })
   }
 
+  getInventorySlotSummaryMap (ownerUuids = []) {
+    const owners = [...new Set((ownerUuids || []).map(value => String(value || '')).filter(Boolean))]
+    const filtered = owners.length > 0 && owners.length <= 200
+    const placeholders = filtered ? owners.map(() => '?').join(', ') : ''
+    const ledgerWhere = filtered ? `WHERE owner_uuid IN (${placeholders})` : ''
+    const unlocatedWhere = filtered ? `WHERE amount > 0 AND owner_uuid IN (${placeholders})` : 'WHERE amount > 0'
+    const params = filtered ? owners : []
+    const map = new Map()
+    const ensure = (ownerUuid, itemKey) => {
+      const id = `${ownerUuid}\0${itemKey}`
+      let entry = map.get(id)
+      if (!entry) {
+        entry = { slotCount: 0, locatedAmount: 0, unlocatedAmount: 0 }
+        map.set(id, entry)
+      }
+      return entry
+    }
+    for (const row of this.db.prepare(`
+      SELECT owner_uuid AS ownerUuid, item_key AS itemKey, COUNT(*) AS slotCount, SUM(amount) AS locatedAmount
+      FROM slot_ledger ${ledgerWhere}
+      GROUP BY owner_uuid, item_key
+    `).all(...params)) {
+      const entry = ensure(row.ownerUuid, row.itemKey)
+      entry.slotCount = Number(row.slotCount || 0)
+      entry.locatedAmount = Number(row.locatedAmount || 0)
+    }
+    for (const row of this.db.prepare(`
+      SELECT owner_uuid AS ownerUuid, item_key AS itemKey, amount AS unlocatedAmount
+      FROM slot_ledger_unlocated ${unlocatedWhere}
+    `).all(...params)) {
+      const entry = ensure(row.ownerUuid, row.itemKey)
+      entry.unlocatedAmount = Number(row.unlocatedAmount || 0)
+    }
+    return map
+  }
+
+  listInventorySlotDetails (ownerUuid, itemKey) {
+    const owner = String(ownerUuid || '')
+    const key = String(itemKey || '')
+    const slots = (owner && key) ? this.db.prepare(`
+      SELECT s.chest_id AS chestId, s.x, s.y, s.z, s.slot, s.amount,
+             s.owner_uuid AS ownerUuid, s.item_key AS itemKey, s.updated_at AS updatedAt,
+             COALESCE(c.block_name, 'minecraft:barrel') AS blockName,
+             EXISTS(SELECT 1 FROM slot_ledger_pending p WHERE p.chest_id = s.chest_id) AS pending
+      FROM slot_ledger s
+      LEFT JOIN chests c ON c.chest_id = s.chest_id
+      WHERE s.owner_uuid = ? AND s.item_key = ? AND s.amount > 0
+      ORDER BY s.y, s.x, s.z, s.slot
+    `).all(owner, key).map(row => ({
+      chestId: row.chestId,
+      x: Number(row.x),
+      y: Number(row.y),
+      z: Number(row.z),
+      slot: Number(row.slot),
+      amount: Number(row.amount || 0),
+      blockName: row.blockName,
+      pending: Boolean(row.pending),
+      updatedAt: row.updatedAt || ''
+    })) : []
+    const locatedAmount = slots.reduce((sum, row) => sum + row.amount, 0)
+    const unlocatedAmount = (owner && key) ? this.getUnlocatedAmount(owner, key) : 0
+    const balance = (owner && key) ? this.getBalance(owner, key) : 0
+    return { ownerUuid: owner, itemKey: key, balance, locatedAmount, unlocatedAmount, slots }
+  }
+
+  // 指定整格（+ 可选无着账）精确转移：只改这些格子的主人，并校验格子数量/归属与待确认操作。
+  transferSlots (fromOwnerUuid, toOwnerUuid, itemKey, { slots = [], unlocatedAmount = 0 } = {}) {
+    const from = String(fromOwnerUuid || '')
+    const to = String(toOwnerUuid || '')
+    const key = String(itemKey || '')
+    const unlocated = Number(unlocatedAmount || 0)
+    if (!from || !to || !key) throw new Error('划转缺少主人或物品。')
+    if (!Number.isSafeInteger(unlocated) || unlocated < 0) throw new Error('无着账划转数量必须是非负安全整数。')
+    if (!Array.isArray(slots)) throw new Error('待转移格子列表无效。')
+
+    const seen = new Set()
+    const parsedSlots = []
+    for (const entry of slots) {
+      let coords = null
+      if (entry && entry.x !== undefined && entry.y !== undefined && entry.z !== undefined) {
+        const x = Number(entry.x)
+        const y = Number(entry.y)
+        const z = Number(entry.z)
+        if (![x, y, z].every(Number.isSafeInteger)) throw new Error('格子坐标无效。')
+        if (entry.chestId && String(entry.chestId) !== `${x},${y},${z}`) throw new Error('格子坐标与木桶 ID 不一致。')
+        coords = { x, y, z }
+      } else {
+        coords = parseChestId(entry?.chestId)
+      }
+      if (!coords) throw new Error('格子坐标无效。')
+      const slot = Number(entry?.slot)
+      if (!Number.isSafeInteger(slot) || slot < 0) throw new Error('格子槽位编号无效。')
+      const hasExpected = entry?.amount !== undefined && entry?.amount !== null && entry?.amount !== ''
+      const expectedAmount = hasExpected ? Number(entry.amount) : null
+      if (hasExpected && (!Number.isSafeInteger(expectedAmount) || expectedAmount <= 0)) {
+        throw new Error('格子预期数量必须是正整数。')
+      }
+      const chestId = `${coords.x},${coords.y},${coords.z}`
+      const id = `${chestId}#${slot}`
+      if (seen.has(id)) throw new Error('存在重复勾选的格子，原账未改。')
+      seen.add(id)
+      parsedSlots.push({ chestId, x: coords.x, y: coords.y, z: coords.z, slot, expectedAmount })
+    }
+
+    if (!parsedSlots.length && unlocated === 0) throw new Error('请至少选择一个格子或填写无着账转移数量。')
+    if (from === to) return { unlocated: 0, located: 0, total: 0, slots: [] }
+
+    return this.transaction(() => {
+      const checkPending = this.db.prepare('SELECT 1 FROM slot_ledger_pending WHERE chest_id = ? LIMIT 1')
+      for (const chestId of new Set(parsedSlots.map(row => row.chestId))) {
+        if (checkPending.get(chestId)) {
+          throw new Error(`木桶 ${chestId} 仍有机器人未确认的实物操作，请等待完成或同步后再转移；原账未改。`)
+        }
+      }
+      const findSlot = this.db.prepare(`
+        SELECT owner_uuid AS ownerUuid, item_key AS itemKey, amount
+        FROM slot_ledger
+        WHERE x = ? AND y = ? AND z = ? AND slot = ?
+      `)
+      const movedSlots = []
+      let located = 0
+      for (const pick of parsedSlots) {
+        const row = findSlot.get(pick.x, pick.y, pick.z, pick.slot)
+        if (!row || row.ownerUuid !== from || row.itemKey !== key ||
+            (pick.expectedAmount !== null && Number(row.amount) !== pick.expectedAmount)) {
+          throw new Error(`木桶 ${pick.chestId} 第 ${pick.slot} 格的归属或数量已变化，转移已回滚，请刷新后重试。`)
+        }
+        const amount = Number(row.amount)
+        located += amount
+        movedSlots.push({ chestId: pick.chestId, x: pick.x, y: pick.y, z: pick.z, slot: pick.slot, amount })
+      }
+      if (unlocated > 0 && this.getUnlocatedAmount(from, key) < unlocated) {
+        throw new Error('无着账数量不足，转移已回滚，请刷新后重试。')
+      }
+      const total = located + unlocated
+      if (!Number.isSafeInteger(total) || !Number.isSafeInteger(this.getBalance(to, key) + total)) {
+        throw new Error('划转后数量超出安全整数范围。')
+      }
+      if (unlocated > 0) {
+        this.adjustUnlocated(from, key, -unlocated)
+        this.adjustUnlocated(to, key, unlocated)
+      }
+      const move = this.db.prepare('UPDATE slot_ledger SET owner_uuid = ?, updated_at = CURRENT_TIMESTAMP WHERE x = ? AND y = ? AND z = ? AND slot = ? AND owner_uuid = ? AND item_key = ? AND amount = ?')
+      for (const slot of movedSlots) {
+        if (move.run(to, slot.x, slot.y, slot.z, slot.slot, from, key, slot.amount).changes !== 1) {
+          throw new Error('格子账已变动，划转已回滚。')
+        }
+      }
+      return { unlocated, located, total, slots: movedSlots }
+    })
+  }
+
   // 只从人工分配好的格子账建立汇总；缓存实物和旧汇总绝不能反向覆盖主人。
   ensureSlotLedgerReady () {
     if (this.slotLedgerReady) return { reconciledChests: 0 }
