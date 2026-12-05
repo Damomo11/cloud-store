@@ -323,6 +323,16 @@ class CraftController {
     check()
   }
 
+  // settle 管得到的是窗口和光标。没有窗口可关、光标也空着时，本地缓存里还可能留着上次
+  // 快捷拆盒带来的合成格幻影：先让服务器重发完整玩家菜单覆盖本地视图再判断。服务器
+  // 确认已清空就照常开工；服务器仍报有物品才当真残留拦下，不替它清本地格子。
+  async settleStaleMenu (check = () => {}) {
+    check()
+    if (!this.bot.inventory.slots?.slice(0, 5).some(Boolean)) return
+    await this.executor?.prepareInputs?.(check,
+      `开工前向服务器重读背包菜单，仍未确认窗口、光标及合成格已清空（${this.residueDescription()}）；需要人工核对。`)
+  }
+
   // One settle attempt must clear window + cursor; crafting-grid phantoms are
   // server-side-packet staleness and get corrected by the container re-read.
   async assertSettledResidue (check) {
@@ -720,7 +730,10 @@ class CraftController {
         // 未归位（服务器包 staleness 的幻影），关窗重读即可纠正。之前直接断言
         // 会把幻影当真残留拒绝开工（2026-11-05 金苹果合成即被此路径打挂）。
         // 真背包物品残留 settle 后依然 fail-fast，不会误开工。
-        await this.measurePhase('preflight', {}, () => this.settleResidue())
+        await this.measurePhase('preflight', {}, async () => {
+          await this.settleResidue()
+          await this.settleStaleMenu()
+        })
         this.assertCleanInventory()
         this.debug('controller.preflight_complete', { inventory: this.summarizeItems(this.inventory()) })
         const rows = this.availableItems(request.owner.uuid)
@@ -1028,7 +1041,10 @@ class CraftController {
         delete resumeData.recoveryReconciled
         operation = this.ledger.checkpoint(id, 'ready', resumeData)
         await this.validateOwner?.(operation.owner, operation.actor)
-        await this.measurePhase('preflight', { operationId: id, resumed: true }, () => this.settleResidue(check))
+        await this.measurePhase('preflight', { operationId: id, resumed: true }, async () => {
+          await this.settleResidue(check)
+          await this.settleStaleMenu(check)
+        })
         this.assertCleanInventory()
         await this.measurePhase('home', { operationId: id, resumed: true }, () => this.warehouse.goHomeIfAway())
         for (let index = start.stepIndex; index < plan.craftSteps.length; index++) {

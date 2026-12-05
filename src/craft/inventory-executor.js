@@ -1070,7 +1070,7 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
     return { window, collectResultResidual }
   }
 
-  async function prepareInputs (check = () => {}) {
+  async function prepareInputs (check = () => {}, unconfirmedMessage = '合成取料后未能确认窗口、光标及合成格已清空。') {
     check()
     if (!bot.currentWindow && !bot.inventory.selectedItem && !bot.inventory.slots?.slice(0, 5).some(Boolean)) return
     emitDebug('executor.inputs_residue', {
@@ -1082,7 +1082,7 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
     // the shell. Reuse the authoritative close probe; never clear local slots
     // or park a cursor until the server proves the actual player-menu state.
     if (!confirmedClick || !await confirmedClick.close(bot.currentWindow || bot.inventory)) {
-      throw error('合成取料后未能确认窗口、光标及合成格已清空。', true)
+      throw error(unconfirmedMessage, true)
     }
     check()
   }
