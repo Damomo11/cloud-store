@@ -333,6 +333,27 @@ class CraftController {
       `开工前向服务器重读背包菜单，仍未确认窗口、光标及合成格已清空（${this.residueDescription()}）；需要人工核对。`)
   }
 
+  // 非背包区域全清理：窗口、光标、2×2 合成格里的物品收回背包。执行器支持服务端确认时
+  // 先向服务器重读菜单，只搬服务器确认存在的物品；否则沿用本地自愈（关窗 + 光标归位）。
+  // 返回 { collected, blocked }：blocked 表示背包放不下、仍有物品留在原地，调用方先回存
+  // 背包后再调一次。
+  async collectNonBackpackResidue (check = () => {}) {
+    check()
+    const executor = this.executor
+    if (typeof executor?.collectNonBackpackResidue === 'function' && executor.supportsConfirmedClicks?.()) {
+      return executor.collectNonBackpackResidue(check)
+    }
+    let blocked = false
+    try {
+      await this.settleResidue(check)
+    } catch (error) {
+      if (!error.cursorParkingBlocked) throw error
+      blocked = true
+    }
+    blocked ||= Boolean(this.bot.inventory.selectedItem || this.bot.inventory.slots?.slice(1, 5).some(Boolean))
+    return { collected: [], blocked }
+  }
+
   // One settle attempt must clear window + cursor; crafting-grid phantoms are
   // server-side-packet staleness and get corrected by the container re-read.
   async assertSettledResidue (check) {

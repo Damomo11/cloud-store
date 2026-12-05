@@ -183,3 +183,39 @@ test('新订单开工：服务器确认合成格有物品时仍然拒绝', async
   )
   assert.equal(controller.isBusy(), false)
 })
+
+// 执行器不支持服务端确认点击（旧协议、轻量适配器）：全清理退回本地自愈。
+const localOnlyExecutor = {
+  collectNonBackpackResidue () { throw new Error('the executor must not be asked without confirmed clicks') },
+  supportsConfirmedClicks: () => false
+}
+
+test('不支持服务端确认时：光标物品按本地自愈归位到背包空槽', async () => {
+  const { controller, bot } = fixture({ selectedItem: { name: 'stick', displayName: '木棍', count: 3 } })
+  controller.executor = localOnlyExecutor
+
+  assert.deepEqual(await controller.collectNonBackpackResidue(), { collected: [], blocked: false })
+  assert.equal(bot.inventory.selectedItem, null)
+  assert.doesNotThrow(() => controller.assertCleanInventory())
+})
+
+test('不支持服务端确认且背包放不下光标物品：返回 blocked，不抛错', async () => {
+  const slots = new Array(46).fill(null)
+  const box = { name: 'shulker_box', displayName: '潜影盒', count: 1, stackSize: 1 }
+  for (let slot = 9; slot < 45; slot++) slots[slot] = { ...box }
+  const { controller, bot } = fixture({ slots, selectedItem: { ...box } })
+  controller.executor = localOnlyExecutor
+
+  assert.deepEqual(await controller.collectNonBackpackResidue(), { collected: [], blocked: true })
+  assert.equal(bot.inventory.selectedItem.name, 'shulker_box')
+})
+
+test('不支持服务端确认且合成格里留着物品：如实报告仍有物品没收回', async () => {
+  const slots = new Array(46).fill(null)
+  slots[1] = { name: 'stick', displayName: '木棍', count: 2 }
+  const { controller } = fixture({ slots })
+  controller.executor = localOnlyExecutor
+
+  assert.deepEqual(await controller.collectNonBackpackResidue(), { collected: [], blocked: true })
+  assert.equal(controller.bot.inventory.slots[1].count, 2)
+})
