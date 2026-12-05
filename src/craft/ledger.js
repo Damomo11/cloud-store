@@ -1,5 +1,7 @@
 'use strict'
 
+const { compactCraftSnapshots, expandCraftSnapshots } = require('./snapshots')
+
 const TERMINAL = new Set(['completed', 'complete', 'failed'])
 
 function integer (value, label) {
@@ -139,7 +141,10 @@ class CraftLedger {
   normalizeData (data, defaults = {}, strict = false) {
     const validObject = data && typeof data === 'object' && !Array.isArray(data)
     if (strict && !validObject) throw new Error('craft operation data must be an object')
-    const source = validObject ? clone(data) : {}
+    const withLedger = !strict && validObject && Array.isArray(data.physicalTotals)
+      ? { ...data, physicalLedgerTotals: this.db.getLedgerTotals() }
+      : data
+    const source = validObject ? clone(strict ? data : compactCraftSnapshots(withLedger, this.db.db)) : {}
     const next = { ...defaults, ...source }
     if (strict && !Array.isArray(next.held)) throw new Error('craft operation held data must be an array')
     next.held = Array.isArray(next.held) ? items(next.held, 'held item') : []
@@ -178,12 +183,10 @@ class CraftLedger {
     for (const allocation of allocations) {
       if (allocation.ownerUuid && allocation.ownerUuid !== owner.uuid) throw new Error('craft allocation owner does not match operation owner')
     }
-    const data = this.normalizeData(input.data || input.plan, { plan: clone(input.plan || {}) })
-
     return this.transaction(() => {
+      const data = this.normalizeData(input.data || input.plan, { plan: clone(input.plan || {}) })
       const existing = this.db.db.prepare('SELECT id FROM craft_operations WHERE id = ?').get(id)
       if (existing) return this.getCraftOperation(id)
-      if (Array.isArray(data.physicalTotals)) data.physicalLedgerTotals = this.db.getLedgerTotals()
       this.db.db.prepare(`
         INSERT INTO craft_operations
           (id, bot_id, owner_json, actor, target_json, state, phase, data_json, reservations_json)
@@ -250,7 +253,7 @@ class CraftLedger {
       target: parse(row.targetJson, 'target data'),
       state: row.state,
       phase: row.phase,
-      data: this.normalizeData(parse(row.dataJson, 'operation data'), {}, true),
+      data: expandCraftSnapshots(this.normalizeData(parse(row.dataJson, 'operation data'), {}, true), this.db.db, { terminal: TERMINAL.has(row.state) }),
       reservations,
       message: row.message || '',
       createdAt: row.createdAt,
@@ -371,7 +374,6 @@ class CraftLedger {
       if (!operation) throw new Error(`craft operation not found: ${operationId}`)
       if (TERMINAL.has(operation.state)) throw new Error(`craft operation is already ${operation.state}`)
       const nextData = this.normalizeData(data)
-      if (Array.isArray(data.physicalTotals)) nextData.physicalLedgerTotals = this.db.getLedgerTotals()
       this.db.db.prepare(`UPDATE craft_operations SET phase = ?, data_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`)
         .run(String(phase || ''), JSON.stringify(nextData), operationId)
       return this.getCraftOperation(operationId)
@@ -522,7 +524,6 @@ class CraftLedger {
         (operation_id, batch_key, before_json, after_json, consumed_json, produced_json)
         VALUES (?, ?, ?, ?, ?, ?)`)
         .run(operationId, batchKey, JSON.stringify(before), JSON.stringify(after), JSON.stringify(consumed), JSON.stringify(produced))
-      if (Array.isArray(nextData.physicalTotals)) nextData.physicalLedgerTotals = this.db.getLedgerTotals()
       this.db.db.prepare(`UPDATE craft_operations
         SET phase = 'storing', data_json = ?, reservations_json = ?, updated_at = CURRENT_TIMESTAMP
         WHERE id = ?`)

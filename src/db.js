@@ -4,6 +4,7 @@ const crypto = require('node:crypto')
 const { AsyncLocalStorage } = require('node:async_hooks')
 const Database = require('better-sqlite3')
 const { stableStringify } = require('./utils')
+const { compactCraftSnapshots } = require('./craft/snapshots')
 
 // 26.3 via 首次部署时刻（2026-11-17 18:37:29 +08:00 = UTC 10:37:29，本地 commit
 // 0727790）。items.created_at 早于它的行，metaJson 容器内容数字是 1.21.11
@@ -3344,7 +3345,7 @@ class StoreDb {
       }
     }
     this.db.prepare('UPDATE craft_operations SET data_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-      .run(JSON.stringify(data), reservationId)
+      .run(JSON.stringify(compactCraftSnapshots(data, this.db)), reservationId)
   }
 
   removeBalanceItems (ownerUuid, items) {
