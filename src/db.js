@@ -18,6 +18,8 @@ function parseChestId (chestId) {
   return [x, y, z].every(Number.isSafeInteger) ? { x, y, z } : null
 }
 
+const { sameSlotName } = require('./itemUpdateIdentity')
+
 class StoreDb {
   constructor (dbPath, config) {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true })
@@ -4426,7 +4428,7 @@ class StoreDb {
     }
     context = this.mergeSlotLedgerContexts([context])
     return this.transaction(() => {
-      const changes = { added: [], removed: [], increased: [], decreased: [], conflicts: [] }
+      const changes = { added: [], removed: [], increased: [], decreased: [], conflicts: [], reidentified: [] }
       const list = Array.isArray(slots) ? slots : []
       // 先登记物品档案：下面写格子账时物品键要能过外键（第一次出现的新物品）
       for (const slot of list) this.upsertItem(slot)
@@ -4478,6 +4480,22 @@ class StoreDb {
               changes.increased.push(change)
             }
             continue
+          }
+          // Same-name server updates retain ownership only at the same slot
+          // with unchanged quantity. Exact keys remain distinct everywhere else.
+          const hinted = this.slotContentHint(context, index, cur.itemKey)
+          if (prev && Number(prev.amount) === cur.amount && (!hinted || hinted === prev.ownerUuid)) {
+            const before = this.getItemByKey(prev.itemKey)
+            const after = this.getItemByKey(cur.itemKey)
+            const manual = this.db.prepare('SELECT 1 FROM items WHERE item_key IN (?, ?) AND display_name_manual = 1').get(prev.itemKey, cur.itemKey)
+            if (!manual && sameSlotName(before, after)) {
+              this.db.prepare('UPDATE slot_ledger SET item_key = ?, updated_at = CURRENT_TIMESTAMP WHERE x = ? AND y = ? AND z = ? AND slot = ?')
+                .run(cur.itemKey, pos.x, pos.y, pos.z, index)
+              changes.reidentified.push({ slot: index, ownerUuid: prev.ownerUuid, oldItemKey: prev.itemKey, itemKey: cur.itemKey, amount: cur.amount })
+              this.addTransaction('item_identity_update', 'ok', prev.ownerUuid, this.getOwnerLabelForMismatch(prev.ownerUuid), [{ ...after, amount: cur.amount }],
+                `同格同名物品更新；chest=${chestId}; slot=${index}; old=${prev.itemKey}; new=${cur.itemKey}; amount=${cur.amount}`)
+              continue
+            }
           }
           // 格子里出现了格子账不认识的物品（原来空着，或内容被整个换掉）
           if (prev) {

@@ -246,3 +246,54 @@ test('slot-ledger withdrawals refuse missing owner before opening a barrel', asy
   warehouse.openContainerAt = async () => assert.fail('must not open')
   await assert.rejects(warehouse.withdrawAllocationsLocked([{ ...stone, amount: 1 }]), /缺少物品主人/)
 })
+
+test('same-slot fingerprint update stops stale pinned withdrawal before clicks or missing deductions', async t => {
+  const { db, warehouse, chest, window } = fixture(t)
+  const source = chest(1, [{ ...stone, slot: 0, amount: 5, ownerUuid: 'owner' }])
+  const updated = { ...stone, itemKey: 'minecraft:stone|server-update' }
+  const container = window([raw(updated, 5)])
+  warehouse.openContainerAt = async () => container
+  warehouse.tryWithdrawExactFrom = async () => assert.fail('stale plan must not click')
+  const allocation = { ...stone, amount: 3, ownerUuid: 'owner', sourcePlan: { sources: [{ ...source, slots: [{ slot: 0, count: 3 }], amount: 3 }] } }
+  db.reserveInventory('task', [allocation])
+  await assert.rejects(warehouse.withdrawAllocationsLocked([allocation]), error => {
+    assert.equal(error.code, 'ITEM_IDENTITY_UPDATED')
+    assert.equal(error.identityTransferStarted, false)
+    assert.deepEqual(error.keyUpdates, [{ slot: 0, ownerUuid: 'owner', oldItemKey: stone.itemKey, itemKey: updated.itemKey, amount: 5 }])
+    return true
+  })
+  assert.equal(db.getBalance('owner', updated.itemKey), 5)
+  assert.equal(db.getBalance(db.momoOwner, updated.itemKey), 0)
+  assert.equal(db.db.prepare('SELECT COUNT(*) n FROM inventory_mismatches').get().n, 0)
+  assert.equal(warehouse.warehouseState.barrelSlotLeases.size, 0)
+  assert.equal(container.slots[0].count, 5)
+})
+
+test('identity update after another barrel transfer forbids automatic replay', async t => {
+  const { warehouse, chest } = fixture(t)
+  const a = chest(1, [{ ...stone, slot: 0, amount: 5, ownerUuid: 'owner' }])
+  const b = chest(2, [{ ...dirt, slot: 0, amount: 5, ownerUuid: 'owner' }])
+  let calls = 0
+  warehouse.withdrawFromOneBarrel = async stop => {
+    if (++calls === 2) throw Object.assign(new Error('identity updated'), { code: 'ITEM_IDENTITY_UPDATED' })
+    for (const [job] of stop.serves) job.remaining = 0
+    return { withdrawn: [{ ...stone, amount: 1 }] }
+  }
+  await assert.rejects(warehouse.withdrawAllocationsLocked([
+    { ...stone, ownerUuid: 'owner', amount: 1, sourcePlan: { sources: [{ ...a, amount: 1, slots: [{ slot: 0, count: 1 }], routeIndex: 0 }] } },
+    { ...dirt, ownerUuid: 'owner', amount: 1, sourcePlan: { sources: [{ ...b, amount: 1, slots: [{ slot: 0, count: 1 }], routeIndex: 1 }] } }
+  ]), error => error.code === 'ITEM_IDENTITY_UPDATED' && error.identityTransferStarted === true)
+})
+
+test('an update outside pinned slots preserves that slot owner without redirecting the exact request', async t => {
+  const { db, warehouse, chest, window } = fixture(t)
+  const source = chest(1, [{ ...stone, slot: 0, amount: 5, ownerUuid: 'owner' }, { ...stone, slot: 1, amount: 5, ownerUuid: 'owner' }])
+  const updated = { ...stone, itemKey: 'minecraft:stone|updated-outside-plan' }
+  warehouse.openContainerAt = async () => window([raw(stone, 5), raw(updated, 5)])
+  const result = await warehouse.withdrawAllocationsLocked([{ ...stone, ownerUuid: 'owner', amount: 3,
+    sourcePlan: { sources: [{ ...source, amount: 3, slots: [{ slot: 0, count: 3 }] }] } }])
+  assert.equal(result.withdrawn[0].itemKey, stone.itemKey)
+  assert.equal(result.withdrawn[0].amount, 3)
+  assert.equal(db.getBalance('owner', updated.itemKey), 5)
+  assert.equal(db.getBalance('owner', stone.itemKey), 2)
+})

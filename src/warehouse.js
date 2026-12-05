@@ -1778,7 +1778,13 @@ class Warehouse {
         missing.push(...result.missing)
         continue
       }
-      const result = await this.withdrawFromOneBarrel(stop, options)
+      let result
+      try {
+        result = await this.withdrawFromOneBarrel(stop, options)
+      } catch (error) {
+        if (error.code === 'ITEM_IDENTITY_UPDATED') error.identityTransferStarted = withdrawn.length > 0
+        throw error
+      }
       visited.add(stop.chestId)
       withdrawn.push(...result.withdrawn)
       for (const [job] of stop.serves) {
@@ -2000,7 +2006,18 @@ class Warehouse {
       }
 
       // 正常开桶先校正实物，再搬运；旧记录里本来就少的部分不能被本次取货掩盖。
-      this.refreshChestSnapshot(chest, container, { cause: 'withdraw_observe' })
+      const observed = this.refreshChestSnapshot(chest, container, { cause: 'withdraw_observe' })
+      const keyUpdates = (observed?.reidentified || []).filter(change => jobs.some(({ job }) => {
+        const allocation = job.allocation
+        if (allocation.ownerUuid !== change.ownerUuid || allocation.itemKey !== change.oldItemKey) return false
+        return !allocation.sourcePlan || this.allocationSource(allocation, chest.chestId)?.slots?.some(row => Number(row.slot) === change.slot)
+      }))
+      if (keyUpdates.length) {
+        const error = new Error('物品在原格更新了指纹，归属和数量已保留；本次旧货源计划停止，请重新规划取货。')
+        error.code = 'ITEM_IDENTITY_UPDATED'
+        error.keyUpdates = keyUpdates
+        throw error
+      }
       // 任务占用：收集窗口里各条分配可能拿的格子，等他 bot 的占用解除后登记给本 bot。
       {
         const collectTargetSlots = () => {
@@ -4600,6 +4617,7 @@ class Warehouse {
       return changes
     })
     const ledgerSummary = changes && [
+      changes.reidentified?.length ? `同格同名更新 ${changes.reidentified.length} 格（保留归属）` : '',
       changes.added.length ? `新入账 ${changes.added.length} 格` : '',
       changes.removed.length ? `出账 ${changes.removed.length} 格` : '',
       changes.increased.length ? `变多 ${changes.increased.length} 格` : '',

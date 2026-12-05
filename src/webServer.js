@@ -3085,6 +3085,7 @@ class CloudStoreWebServer {
       web_admin_set: '管理员设置库存',
       web_admin_transfer_out: '管理员转出',
       web_admin_transfer_in: '管理员转入',
+      item_identity_update: '同格物品更新',
       web_admin_mismatch_deduct: '异常扣除',
       web_admin_mismatch_transfer_out: '多余物品从 momo 转出',
       web_admin_mismatch_transfer: '多余物品转入库存',

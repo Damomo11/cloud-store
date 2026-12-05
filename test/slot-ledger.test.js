@@ -221,3 +221,50 @@ test('effective reservations avoid subtracting already-taken held stock twice ac
   assert.equal(db.getCraftAvailableItems('alice').length, 0)
   assertSummary(db)
 })
+
+test('same slot, name and quantity retain ownership across an unknown server update without globally merging variants', t => {
+  const db = fixture(t)
+  const updated = { ...item, itemKey: 'stone-new-components', metaJson: '{"components":[{"type":"item_model","data":"plugin:new"}]}' }
+  seed(db, 'alice', [5, 7])
+  const changes = db.replaceChestSlots('1,2,3', [{ ...updated, slot: 0, amount: 5 }, { ...item, slot: 1, amount: 7 }], { cause: 'sync' })
+  assert.equal(db.getBalance('alice', updated.itemKey), 5)
+  assert.equal(db.getBalance('alice', item.itemKey), 7)
+  assert.equal(db.getBalance(db.momoOwner, updated.itemKey), 0)
+  assert.equal(changes.reidentified.length, 1)
+  assert.deepEqual([changes.added.length, changes.removed.length], [0, 0])
+  assert.equal(db.db.prepare('SELECT COUNT(*) n FROM inventory_mismatches').get().n, 0)
+  assert.equal(db.db.prepare("SELECT COUNT(*) n FROM transactions WHERE type='item_identity_update'").get().n, 1)
+  db.replaceChestSlots('1,2,3', [{ ...updated, slot: 0, amount: 5 }, { ...item, slot: 1, amount: 7 }])
+  assert.equal(db.db.prepare("SELECT COUNT(*) n FROM transactions WHERE type='item_identity_update'").get().n, 1)
+  assertSummary(db)
+})
+
+test('continuity does not infer ownership across slots, quantities, explicit owners or manual labels', t => {
+  for (const mode of ['moved', 'count', 'owner', 'manual', 'container', 'name', 'type']) {
+    const db = fixture(t)
+    const old = mode === 'container' ? { ...item, itemKey: 'box-old', itemId: 'minecraft:shulker_box' } : item
+    db.upsertItem(old)
+    seed(db, 'alice', [5], old.itemKey)
+    const updated = { ...old, itemKey: `new-${mode}`,
+      ...(mode === 'name' ? { displayName: 'Different' } : {}),
+      ...(mode === 'type' ? { itemId: 'minecraft:dirt' } : {}) }
+    if (mode === 'manual') db.db.prepare('UPDATE items SET display_name_manual=1 WHERE item_key=?').run(old.itemKey)
+    const changes = db.replaceChestSlots('1,2,3', [{ ...updated, slot: mode === 'moved' ? 1 : 0, amount: mode === 'count' ? 4 : 5 }], mode === 'owner' ? { owner: 'bob' } : {})
+    assert.equal(changes.reidentified.length, 0, mode)
+    assert.equal(db.getBalance('alice', updated.itemKey), 0, mode)
+    assert.equal(db.getBalance(mode === 'owner' ? 'bob' : db.momoOwner, updated.itemKey), mode === 'count' ? 4 : 5, mode)
+    assertSummary(db)
+  }
+})
+
+test('failed identity-update audit rolls back slot, summary and physical cache together', t => {
+  const db = fixture(t)
+  seed(db, 'alice', [5])
+  db.db.exec("CREATE TRIGGER fail_identity_audit BEFORE INSERT ON transactions WHEN NEW.type='item_identity_update' BEGIN SELECT RAISE(ABORT,'audit failure'); END")
+  const updated = { ...item, itemKey: 'new-failing-identity' }
+  assert.throws(() => db.replaceChestSlots('1,2,3', [{ ...updated, slot: 0, amount: 5 }]), /audit failure/)
+  assert.equal(db.getBalance('alice', item.itemKey), 5)
+  assert.equal(db.getBalance('alice', updated.itemKey), 0)
+  assert.equal(db.getItemByKey(updated.itemKey), null)
+  assertSummary(db)
+})
