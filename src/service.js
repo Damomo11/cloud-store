@@ -1572,9 +1572,18 @@ class CloudStoreService {
     } catch (error) {
       this.msg(username, `${botName} 开最近容器同步失败（${error.message}），继续清背包；如有幻影物品以服务器实际为准。`)
     }
-    const result = await this.warehouse.depositInventoryForOwner(this.config.momoOwner, 'momo')
-    // 背包里可能带着已记过 momo 账的残留：这次入库的部分销账，没能入库的部分继续保留标记。
+    // 背包里可能带着已记过 momo 账、还没入库的残留：这部分只入库，不再记一遍。
+    const creditedResidual = new Map(
+      this.creditedResidualItems(this.catalog.aggregatePrismarineItems(this.bot.inventory.items()))
+        .map(item => [item.itemKey, item.amount])
+    )
+    const result = await this.warehouse.depositInventoryForOwner(this.config.momoOwner, 'momo', { alreadyCredited: creditedResidual })
+    // 这次入库的残留销账，没能入库的部分继续保留标记。
     this.markAccountedResidualStored(result.deposited)
+    if (result.storedWithoutCredit?.length) {
+      this.db.addTransaction('momo_residual_physical_store', 'ok', this.config.momoOwner, 'momo', result.storedWithoutCredit, 'clear backpack, already_accounted_as_momo')
+      console.warn(`[clear-backpack:${this.botId}] ${botName} stored without crediting again: ${this.formatItemList(result.storedWithoutCredit)}`)
+    }
     if (result.deposited.length) {
       console.warn(`[clear-backpack:${this.botId}] ${botName} cleared: ${this.formatItemList(result.deposited)}`)
       this.msg(username, `${botName} 背包已清空：${this.formatItemList(result.deposited)} 已存入仓库并记入 momo 兜底账。`)
@@ -5443,12 +5452,25 @@ class CloudStoreService {
     console.warn(`Residual inventory accounted as momo: ${this.formatItemList(normalized)} ${message}`)
   }
 
+  accountedResidualAmount (itemKey) {
+    return Number(this.db.getAccountedResidual?.(this.botId, itemKey) || 0)
+  }
+
+  // 背包里已经记过 momo 账、还没入库的残留：标记数量和背包实物取交集。
+  creditedResidualItems (held) {
+    const result = []
+    for (const item of held) {
+      const accounted = this.accountedResidualAmount(item.itemKey)
+      if (accounted > 0) result.push({ ...item, amount: Math.min(accounted, item.amount) })
+    }
+    return result
+  }
+
   unaccountedResidualItems (held) {
     const result = []
     this.db.trimAccountedResidual?.(this.botId, new Map(held.map(item => [item.itemKey, item.amount])))
     for (const item of held) {
-      const accounted = Number(this.db.getAccountedResidual?.(this.botId, item.itemKey) || 0)
-      const amount = item.amount - accounted
+      const amount = item.amount - this.accountedResidualAmount(item.itemKey)
       if (amount > 0) result.push({ ...item, amount })
     }
     return result

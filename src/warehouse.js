@@ -197,15 +197,21 @@ class Warehouse {
     return this.depositInventoryForOwner(this.config.momoOwner, 'momo')
   }
 
-  async depositInventoryForOwner (ownerUuid, username) {
+  async depositInventoryForOwner (ownerUuid, username, options = {}) {
     // 租约模式：不再整段持仓库大锁（那是三只 bot 存桶串行的根源），
     // 改为桶级租约并行；DB 写（better-sqlite3 同步原子）无需大锁。
-    return this.depositInventoryForOwnerLocked(ownerUuid, username, { barrelLease: true })
+    return this.depositInventoryForOwnerLocked(ownerUuid, username, {
+      barrelLease: true,
+      alreadyCredited: options.alreadyCredited
+    })
   }
 
+  // options.alreadyCredited（itemKey → 数量）：背包里这部分实物已经记过账，
+  // 这次只入库、不再记账。返回值里 deposited 是全部入库的实物，storedWithoutCredit
+  // 是其中没有再记账的部分。
   async depositInventoryForOwnerLocked (ownerUuid, username, options = {}) {
     const before = this.catalog.aggregatePrismarineItems(this.bot.inventory.items())
-    if (!before.length) return { deposited: [], leftover: [] }
+    if (!before.length) return { deposited: [], storedWithoutCredit: [], leftover: [] }
 
     this.trace('deposit', 'deposit_start', {
       ownerUuid,
@@ -227,26 +233,41 @@ class Warehouse {
       if (amount > 0) deposited.push({ ...item, amount })
     }
 
+    const alreadyCredited = new Map(options.alreadyCredited || [])
+    const credited = []
+    const storedWithoutCredit = []
+    for (const item of deposited) {
+      const marked = Number(alreadyCredited.get(item.itemKey)) || 0
+      const excluded = Number.isSafeInteger(marked) && marked > 0 ? Math.min(item.amount, marked) : 0
+      if (excluded > 0) storedWithoutCredit.push({ ...item, amount: excluded })
+      if (item.amount > excluded) credited.push({ ...item, amount: item.amount - excluded })
+    }
+    const count = items => items.reduce((sum, item) => sum + item.amount, 0)
+
     this.trace('deposit', 'deposit_result', {
       ownerUuid,
       deposited: deposited.map(item => ({ name: item.displayName || item.itemId, amount: item.amount })),
+      storedWithoutCredit: storedWithoutCredit.map(item => ({ name: item.displayName || item.itemId, amount: item.amount })),
       leftover: after.map(item => ({ name: item.displayName || item.itemId, amount: item.amount })),
       stopReason: depositResult.stopReason || '',
-      decision: deposited.length
-        ? `入库完成：${deposited.reduce((sum, item) => sum + item.amount, 0)} 个已记入账本`
-        : '没有物品成功入库'
+      decision: !deposited.length
+        ? '没有物品成功入库'
+        : `入库完成：${[
+            credited.length ? `${count(credited)} 个已记入账本` : '',
+            storedWithoutCredit.length ? `${count(storedWithoutCredit)} 个此前已记账，只入库` : ''
+          ].filter(Boolean).join('，')}`
     })
 
-    if (deposited.length) {
-      this.db.addBalanceItems(ownerUuid, deposited)
+    if (credited.length) {
+      this.db.addBalanceItems(ownerUuid, credited)
       const status = after.length ? 'partial' : 'ok'
       const message = after.length
         ? `leftover_items=${after.length}, leftover_amount=${after.reduce((sum, item) => sum + item.amount, 0)}`
         : ''
-      this.db.addTransaction('deposit', status, ownerUuid, username, deposited, message)
+      this.db.addTransaction('deposit', status, ownerUuid, username, credited, message)
     }
 
-    return { deposited, leftover: after, stopReason: depositResult.stopReason || '' }
+    return { deposited, storedWithoutCredit, leftover: after, stopReason: depositResult.stopReason || '' }
   }
 
   async depositInventoryWithoutBalance (type = 'recovery', message = '') {
