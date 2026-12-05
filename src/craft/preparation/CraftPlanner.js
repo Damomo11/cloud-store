@@ -42,15 +42,21 @@ var import_directCollectionCapabilities = require("./directCollectionCapabilitie
 var import_LeafResolver = require("./LeafResolver");
 var import_RecipeGraph = require("./RecipeGraph");
 const DEFAULT_BUDGET = 2e5;
+// Ported addition: mixing tries its branch at every node that is left with a
+// gap. Each try plans the remaining quantity again, so the calls it adds are
+// capped per plan; large orders that stay short keep their planning time.
+const DEFAULT_MIXED_BUDGET = 2e4;
 const MAX_DEPTH = 128;
 class CraftPlanner {
   graph;
   leafResolver;
   stackSizeOf;
+  mixedBudget;
   constructor(graph, options = {}) {
     this.graph = graph;
     this.leafResolver = options.leafResolver ?? (0, import_LeafResolver.createFourGateLeafResolver)();
     this.stackSizeOf = options.stackSizeOf ?? defaultStackSizeOf();
+    this.mixedBudget = options.mixedBudget ?? DEFAULT_MIXED_BUDGET;
   }
   /**
    * 规划「目标物品 × qty」。
@@ -89,6 +95,8 @@ class CraftPlanner {
       stockAvailable: new Map(initialAvailable),
       inventoryUses: /* @__PURE__ */ new Map(),
       path: /* @__PURE__ */ new Set(),
+      mixedPath: /* @__PURE__ */ new Set(),
+      mixedWork: { used: 0, abandoned: false },
       collect: /* @__PURE__ */ new Map(),
       unreachable: /* @__PURE__ */ new Map(),
       steps: [],
@@ -133,6 +141,16 @@ class CraftPlanner {
   // -------------------------------------------------------------------------
   /** 规划 item 的 qty；就地修改 state（available/collect/unreachable/steps/leafTotal）。 */
   planItem(item, qty, state, resolver, depth) {
+    // Ported addition: planning inside a mixing branch stops once that branch
+    // outlives the mixing budget. Such a branch is incomplete and is dropped by
+    // the check after it; it must not go on recording fewer gaps than a plan.
+    if (state.mixedPath.size > 0) {
+      if (state.mixedWork.used >= this.mixedBudget) {
+        state.mixedWork.abandoned = true;
+        return;
+      }
+      state.mixedWork.used += 1;
+    }
     let remaining = this.consumeAvailable(state, item, qty);
     if (remaining <= 0) return;
     if (state.budget <= 0 || depth >= MAX_DEPTH) {
@@ -187,6 +205,25 @@ class CraftPlanner {
         }
       }
     }
+    // Ported addition: binding every plank cell of a recipe to one material can
+    // leave a gap that other plank types in stock could fill (4 oak and 4
+    // spruce planks for a chest). Only when every branch above leaves a gap,
+    // and the planks in stock fill at least one trigger together, try the same
+    // recipe with its plank cells shared.
+    if ((bestCost === null || bestCost[0] > 0 || bestCost[1] > 0) && !state.mixedPath.has(item) && state.mixedWork.used < this.mixedBudget) {
+      for (const recipe of mixedPlankRecipes(this.graph, item)) {
+        if (state.mixedWork.used >= this.mixedBudget) break;
+        if (!recipe.inputs.some((input) => input.names.length > 1 && uniformPlankTriggers(input.names, input.count, 1, state) > 0)) continue;
+        const trial = cloneState(state);
+        if (!this.expandMixedRecipe(item, remaining, recipe, trial, resolver, depth)) continue;
+        if (state.mixedWork.abandoned) continue;
+        const cost = branchCostOf(state, trial);
+        if (bestCost === null || compareBranchCost(cost, bestCost) < 0) {
+          bestCost = cost;
+          best = trial;
+        }
+      }
+    }
     if (best) {
       adoptState(state, best);
     } else {
@@ -230,6 +267,94 @@ class CraftPlanner {
       // 保留「单次触发」的输入位（count 为单次量）；总量 = count * times。
       inputs: concreteInputs
     });
+  }
+  /**
+   * Ported addition: 沿混用配方展开 item 的 qty。
+   * 木板格由多种现成木板分担，其余输入位与 expandRecipe 相同。一次触发里每种木板只占整数格，
+   * 所以按「每种木板都能整份铺满的最多触发数」分块，每块记一步；现成木板铺不满的触发
+   * 交回 planItem 按原方式规划。一块都铺不出时返回 false，该分支不参与比较。
+   * 剩余数量在子树里不再对同一物品混用：常规规划补合成木板会产生余量，余量若再触发混用，
+   * 缺料的大单会沿这条链反复展开。
+   */
+  expandMixedRecipe(item, qty, recipe, state, resolver, depth) {
+    const count = Math.max(1, recipe.result.count);
+    const mixedCells = /* @__PURE__ */ new Set(
+      recipe.inputs.filter((input) => input.names.length > 1 && input.names.every(isPlankName))
+    );
+    let remaining = qty;
+    let planned = false;
+    state.path.add(item);
+    state.mixedPath.add(item);
+    while (remaining > 0) {
+      if (state.mixedWork.abandoned) break;
+      let times = Math.ceil(remaining / count);
+      for (const input of mixedCells) {
+        times = Math.min(times, uniformPlankTriggers(input.names, input.count, times, state));
+      }
+      if (times < 1) break;
+      planned = true;
+      const portion = Math.min(remaining, times * count);
+      const concreteInputs = [];
+      for (const input of recipe.inputs) {
+        if (!mixedCells.has(input)) {
+          const candidate = this.chooseCandidate(input.names, state);
+          this.planItem(candidate, input.count * times, state, resolver, depth + 1);
+          concreteInputs.push({ names: [candidate], count: input.count });
+        } else {
+          concreteInputs.push(...this.distributePlankCells(input, times, state, resolver, depth));
+        }
+      }
+      const surplus = times * count - portion;
+      if (surplus > 0) {
+        addAvailable(state, item, surplus);
+      }
+      for (const output of recipe.outputs ?? []) {
+        if (output.name !== recipe.result.name) addAvailable(state, output.name, output.count * times);
+      }
+      state.craftTriggers += times;
+      state.steps.push({
+        recipeId: recipe.id,
+        result: { name: recipe.result.name, count },
+        requiresTable: Boolean(recipe.requiresTable),
+        outputs: (recipe.outputs ?? [recipe.result]).map((output) => ({ ...output })),
+        times,
+        inputs: concreteInputs
+      });
+      remaining -= portion;
+    }
+    state.path.delete(item);
+    if (remaining > 0) this.planItem(item, remaining, state, resolver, depth + 1);
+    state.mixedPath.delete(item);
+    return planned;
+  }
+  /**
+   * Ported addition: 把接下来 times 次触发的木板格分给现成木板（库存多者优先，一格在
+   * 这几次触发里只放一种木板），按分配结果消费库存，返回这些输入位的具体声明。
+   */
+  distributePlankCells(input, times, state, resolver, depth) {
+    const stock = (name) => state.available.get(name) ?? 0;
+    const shares = [];
+    let shortage = input.count;
+    for (const name of [...input.names].sort((left, right) => stock(right) - stock(left))) {
+      const cells = Math.min(shortage, Math.floor(stock(name) / times));
+      if (cells <= 0) continue;
+      shares.push({ names: [name], count: cells });
+      shortage -= cells;
+    }
+    if (shortage > 0) {
+      // 排在木板之前的输入可能先占用了木板；缺的部分交给首选材料，按原方式取用或补齐。
+      const primary = this.chooseCandidate(input.names, state);
+      const share = shares.find((entry) => entry.names[0] === primary);
+      if (share) {
+        share.count += shortage;
+      } else {
+        shares.push({ names: [primary], count: shortage });
+      }
+    }
+    for (const share of shares) {
+      this.planItem(share.names[0], share.count * times, state, resolver, depth + 1);
+    }
+    return shares;
   }
   /**
    * 在一个输入位的候选集合中择一物品（Req 3.2/3.3 的库存优先 + 最小采集代价）。
@@ -458,6 +583,8 @@ function cloneState(s) {
     stockAvailable: new Map(s.stockAvailable),
     inventoryUses: new Map(s.inventoryUses),
     path: new Set(s.path),
+    mixedPath: new Set(s.mixedPath),
+    mixedWork: s.mixedWork,
     collect: cloneCollect(s.collect),
     unreachable: new Map(
       [...s.unreachable.entries()].map(([k, v]) => [k, { ...v }])
@@ -504,15 +631,78 @@ function addAvailable(state, item, amount) {
   if (amount <= 0) return;
   state.available.set(item, (state.available.get(item) ?? 0) + amount);
 }
+// Ported addition: the registry lists a tagged recipe once per plank type
+// (twelve chest recipes that differ only in the plank). Keep the variants of
+// one shape as a single recipe whose plank cells accept any of their planks.
+// Like the executor's ingredient family, this equivalence covers planks only.
+function isPlankName(name) {
+  return /^[a-z0-9_]+_planks$/.test((0, import_RecipeGraph.stripNamespace)(name));
+}
+const mixedPlankRecipesByGraph = /* @__PURE__ */ new WeakMap();
+function mixedPlankRecipes(graph, itemRaw) {
+  const item = (0, import_RecipeGraph.stripNamespace)(itemRaw);
+  let byItem = mixedPlankRecipesByGraph.get(graph);
+  if (!byItem) {
+    byItem = /* @__PURE__ */ new Map();
+    mixedPlankRecipesByGraph.set(graph, byItem);
+  }
+  if (!byItem.has(item)) {
+    const groups = /* @__PURE__ */ new Map();
+    for (const recipe of graph.getRecipesFor(item)) {
+      const plankCells = recipe.inputs.map((input) => input.names.length > 0 && input.names.every(isPlankName) && input.count > 1);
+      // Recipes that use their own result as an input (template copying) keep
+      // their seed handling in the normal expansion.
+      if (isPlankName(recipe.result.name) || recipe.inputs.some((input) => input.names.includes(item)) || !plankCells.some(Boolean)) continue;
+      const shape = JSON.stringify([
+        recipe.result.count,
+        Boolean(recipe.requiresTable),
+        recipe.inputs.map((input, index) => [plankCells[index] ? "#planks" : input.names, input.count])
+      ]);
+      const group = groups.get(shape) ?? { variants: [], plankCells };
+      group.variants.push(recipe);
+      groups.set(shape, group);
+    }
+    byItem.set(item, [...groups.values()].flatMap(({ variants, plankCells }) => {
+      const inputs = variants[0].inputs.map((input, index) => {
+        if (!plankCells[index]) return input;
+        const names = [];
+        for (const variant of variants) {
+          for (const name of variant.inputs[index].names) if (!names.includes(name)) names.push(name);
+        }
+        return { names, count: input.count };
+      });
+      // Nothing to mix unless the cells really accept more than one plank.
+      return inputs.some((input, index) => plankCells[index] && input.names.length > 1) ? [{ ...variants[0], inputs }] : [];
+    }));
+  }
+  return byItem.get(item);
+}
+// 接下来最多多少次触发能只用现成木板铺满：每种木板在每次触发里都占整数格。
+function uniformPlankTriggers(names, count, limit, state) {
+  const supply = (times) => names.reduce((total, name) => total + Math.floor((state.available.get(name) ?? 0) / times), 0);
+  if (supply(1) < count) return 0;
+  let low = 1;
+  let high = limit;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (supply(middle) >= count) low = middle;
+    else high = middle - 1;
+  }
+  return low;
+}
 function finalizeSteps(steps) {
   const merged = /* @__PURE__ */ new Map();
   const order = [];
   for (const s of steps) {
-    const cur = merged.get(s.recipeId);
+    // Ported addition: steps of one recipe may declare different materials
+    // (a chest from oak only, then from oak and spruce). Only identical
+    // declarations add up.
+    const key = `${s.recipeId} ${s.inputs.map((i) => `${i.names.join(",")}x${i.count}`).join("|")}`;
+    const cur = merged.get(key);
     if (cur) {
       cur.times += s.times;
     } else {
-      merged.set(s.recipeId, {
+      merged.set(key, {
         recipeId: s.recipeId,
         result: { ...s.result },
         requiresTable: Boolean(s.requiresTable),
@@ -520,7 +710,7 @@ function finalizeSteps(steps) {
         times: s.times,
         inputs: s.inputs.map((i) => ({ names: [...i.names], count: i.count }))
       });
-      order.push(s.recipeId);
+      order.push(key);
     }
   }
   return order.map((id) => merged.get(id));

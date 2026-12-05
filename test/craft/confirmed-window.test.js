@@ -523,6 +523,27 @@ for (const [target, materials, grid, expected] of [
   })
 }
 
+test('a chest planned from two plank materials executes as planned through the confirmed window', async t => {
+  const { planToCraftCommand } = require('../../src/craft/index')
+  const planned = planToCraftCommand({ item: 'chest', quantity: 1, available: { oak_planks: 4, spruce_planks: 4 },
+    config: { server: { version: '1.21.11' } }, forceCraft: true, allowMixedPlanks: true })
+  assert.equal(planned.ok, true, planned.reason)
+  assert.deepEqual(planned.plan.inventoryUses,
+    [{ name: 'oak_planks', quantity: 4 }, { name: 'spruce_planks', quantity: 4 }])
+  const step = planned.command.craftSteps[0]
+  // The independent server accepts any plank in a plank cell, as the vanilla tag does.
+  const f = serverFixture('chest', 1, { taggedPlanks: true,
+    materials: step.inputs.map(input => ({ name: input.names[0], count: input.count })) })
+  t.after(f.close)
+  const result = await f.executor.execute({ step, triggers: step.times })
+  assert.deepEqual(result.produced.map(value => [value.itemId, value.amount]), [['minecraft:chest', 1]])
+  assert.deepEqual(result.consumed.map(value => [value.itemId, value.amount]).sort(),
+    [['minecraft:oak_planks', 4], ['minecraft:spruce_planks', 4]])
+  assert.deepEqual(f.totals(), [['minecraft:chest', 1]])
+  assert.equal(f.shifts, 1)
+  assert.equal(f.bot.inventory.selectedItem, null)
+})
+
 test('crafting stops without another click when the server never confirms a window action', async t => {
   const f = serverFixture('piston', 100, { noConfirmation: true })
   t.after(f.close)

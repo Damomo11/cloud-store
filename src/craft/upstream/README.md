@@ -35,7 +35,17 @@ Local adaptations include:
   same materials rather than reselecting from an abstract tag candidate list.
   Returned containers become available for subsequent steps in the same plan.
   An existing template can seed its own duplication recipe; later triggers reuse
-  one of the preceding outputs and are counted by net gain.
+  one of the preceding outputs and are counted by net gain. When every
+  single-material expansion of an item leaves a shortage, the planner also
+  expands the same recipe with its plank cells shared by the plank types in
+  stock (the registry lists a tagged recipe once per plank type). Each
+  material still owns a whole number of cells per trigger and is recorded as
+  its own concrete input, so a batch whose split is not whole becomes
+  separate steps, complete plans stay as they were, and the extra planning
+  work is capped per plan. The Cloud Store `planToCraftCommand` adapter enables
+  mixing only when `allowMixedPlanks` is explicit; craft command validation and
+  execution opt in, while ordinary withdrawal shortage previews keep the
+  original planning behavior.
 - `versionGuard`: the default preparation registry is 1.21.11, matching the supplied
   Cloud Store configuration. Production recipe planning accepts `server.version`.
 - `LeafResolver`, `ReconciliationCheck`, and the planner's fallback resource map:
