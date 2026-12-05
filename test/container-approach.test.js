@@ -112,11 +112,8 @@ test('already openable noncentered feet is zero move, including an explicit simu
   assert.equal(f.pathGoals.length, 0)
 })
 
-test('unknown raycast/support/body/ray cells never become ready through unloaded-is-air', () => {
-  const noRaycast = fixture()
-  delete noRaycast.bot.world.raycast
-  assert.equal(noRaycast.warehouse.resolveContainerApproach(noRaycast.chest).reason, 'raycast_unavailable')
-  for (const unloaded of [new Vec3(2, 63, 0), new Vec3(2, 65, 0), new Vec3(1, 65, 0)]) {
+test('unloaded support, body and target remain unknown without needing intermediate ray cells', () => {
+  for (const unloaded of [new Vec3(2, 63, 0), new Vec3(2, 65, 0), new Vec3(0, 64, 0)]) {
     const f = fixture({ origin: new Vec3(2.5, 64, 0.5) })
     f.unknown.add(unloaded.toString())
     const approach = f.warehouse.resolveContainerApproach(f.chest, { currentOnly: true })
@@ -129,16 +126,47 @@ test('unknown raycast/support/body/ray cells never become ready through unloaded
   assert.equal(f.warehouse.isStandable(new Vec3(3, 64, 0)), false)
 })
 
-test('solid occlusion and insufficient reach fail current-only validation', () => {
+test('a wall does not prevent in-range opening, but distance and body clearance still apply', async () => {
   const f = fixture({ origin: new Vec3(3.5, 64, 0.5) })
   f.put('stone', 1, 64, 0)
   f.put('stone', 1, 65, 0)
-  assert.equal(f.warehouse.resolveContainerApproach(f.chest, { currentOnly: true }).status, 'unreachable')
+  f.bot.world.raycast = () => assert.fail('container interaction must not require line of sight')
+  const approach = f.warehouse.resolveContainerApproach(f.chest, { currentOnly: true })
+  assert.equal(approach.status, 'ready')
+  assert.equal(approach.distance, 0)
+  assert.deepEqual(approach.click.blockPosition, f.block.position)
+  assert.deepEqual(approach.click.face, new Vec3(1, 0, 0))
+  await f.warehouse.openContainerAt({ ...f.chest, approach })
+  assert.equal(f.pathGoals.length, 0)
+  assert.equal(f.opens.length, 1)
+  assert.deepEqual(f.opens[0].point, approach.click.point)
   const distant = fixture()
   assert.equal(distant.warehouse.resolveContainerApproach(distant.chest, { currentOnly: true }).status, 'unreachable')
   const shortReach = fixture({ origin: new Vec3(3.5, 64, 0.5) })
   shortReach.bot.entity.attributes = { 'minecraft:player.block_interaction_range': { value: 2 } }
   assert.equal(shortReach.warehouse.resolveContainerApproach(shortReach.chest, { currentOnly: true }).status, 'unreachable')
+  f.put('stone', 3, 65, 0)
+  assert.equal(f.warehouse.resolveContainerApproach(f.chest, { currentOnly: true }).status, 'unreachable')
+})
+
+test('a barrel enclosed behind walls still selects nearest free feet instead of requiring a visible face', () => {
+  const f = fixture()
+  for (let x = -1; x <= 1; x++) for (let y = 63; y <= 65; y++) for (let z = -1; z <= 1; z++) {
+    if (x !== 0 || y !== 64 || z !== 0) f.put('stone', x, y, z)
+  }
+  delete f.bot.world.raycast
+  const approach = f.warehouse.resolveContainerApproach(f.chest)
+  assert.equal(approach.status, 'ready')
+  assert.deepEqual(approach.position, new Vec3(4.5, 64, 0.5))
+  assert.equal(approach.distance, 8)
+})
+
+test('unloaded intermediate cells do not prevent interaction with a loaded target and loaded standing space', () => {
+  const f = fixture({ origin: new Vec3(3.5, 64, 0.5) })
+  f.unknown.add(new Vec3(1, 65, 0).toString())
+  const approach = f.warehouse.resolveContainerApproach(f.chest, { currentOnly: true })
+  assert.equal(approach.status, 'ready')
+  assert.equal(approach.distance, 0)
 })
 
 test('fractional snow feet and raised head clearance reuse snow geometry', async () => {
@@ -173,7 +201,7 @@ test('fractional snow feet and raised head clearance reuse snow geometry', async
   assert.equal(validateContainerApproach(f.warehouse, f.chest, approach).status, 'unreachable')
 })
 
-test('unsupported, hazardous and enclosed fully loaded worlds are not ready', () => {
+test('unsupported, hazardous and obstructed standing spaces are not ready', () => {
   const noSupport = fixture({ floor: false })
   assert.equal(noSupport.warehouse.resolveContainerApproach(noSupport.chest, { currentOnly: true }).status, 'unreachable')
   const f = fixture({ origin: new Vec3(2.5, 64, 0.5) })
@@ -188,14 +216,12 @@ test('unsupported, hazardous and enclosed fully loaded worlds are not ready', ()
   const edge = fixture({ origin: new Vec3(2.05, 64, 0.05) })
   edge.put('shulker_box', 1, 63, -1)
   assert.equal(edge.warehouse.resolveContainerApproach(edge.chest, { currentOnly: true }).status, 'unreachable')
-  const enclosed = fixture()
-  for (let x = -1; x <= 1; x++) for (let y = 63; y <= 65; y++) for (let z = -1; z <= 1; z++) {
-    if (x !== 0 || y !== 64 || z !== 0) enclosed.put('stone', x, y, z)
-  }
-  assert.equal(enclosed.warehouse.resolveContainerApproach(enclosed.chest).status, 'unreachable')
+  const enclosed = fixture({ origin: new Vec3(3.5, 64, 0.5) })
+  enclosed.put('stone', 3, 65, 0)
+  assert.equal(enclosed.warehouse.resolveContainerApproach(enclosed.chest, { currentOnly: true }).status, 'unreachable')
 })
 
-test('cylinder candidates obey configured tunnel, explicit origin and visible reach', () => {
+test('cylinder candidates obey configured tunnel, explicit origin and interaction reach', () => {
   const f = fixture({ cylinder: { axis: 'x', tunnelCenter: { x: 0, y: 64, z: 2 }, yOffsets: [0] } })
   const approach = f.warehouse.resolveContainerApproach(f.chest)
   assert.equal(approach.status, 'ready')
@@ -230,7 +256,7 @@ test('shared geometry budget is decremented and exhaustion never produces a cent
   assert.equal(generationBudget.remaining, 0)
 })
 
-test('planned descriptor controls movement and exactly the raycast face/cursor passed to opening', async () => {
+test('planned descriptor controls movement and exactly the target face/cursor passed to opening', async () => {
   const f = fixture()
   const approach = f.warehouse.resolveContainerApproach(f.chest)
   await f.warehouse.openContainerAt({ ...f.chest, approach })
@@ -251,7 +277,7 @@ test('a still-valid nonnearest planned descriptor is honored rather than silentl
   assert.deepEqual(f.bot.entity.position, approach.position)
 })
 
-test('stale planned support re-resolves before moving; occlusion during look prevents any click', async () => {
+test('stale planned support re-resolves before moving; changed standing clearance prevents any click', async () => {
   const f = fixture()
   const approach = f.warehouse.resolveContainerApproach(f.chest)
   f.put('air', 4, 63, 0, [])
@@ -259,8 +285,7 @@ test('stale planned support re-resolves before moving; occlusion during look pre
   assert.notDeepEqual(f.bot.entity.position, approach.position)
   const g = fixture({ origin: new Vec3(3.5, 64, 0.5) })
   g.warehouse.lookAtBlock = async () => {
-    g.put('stone', 1, 64, 0)
-    g.put('stone', 1, 65, 0)
+    g.put('stone', 3, 65, 0)
   }
   await assert.rejects(g.warehouse.openContainerAt(g.chest))
   assert.equal(g.opens.length, 0)

@@ -157,33 +157,23 @@ function blockReach (bot) {
 function clickFrom (ctx, block, position) {
   if (!ctx.consume()) return result('unknown', 'budget_exhausted')
   const bot = ctx.warehouse.bot
-  if (typeof bot.world?.raycast !== 'function') return result('unknown', 'raycast_unavailable')
   const eyeHeight = Number(bot.entity?.eyeHeight)
   const eye = position.offset(0, Number.isFinite(eyeHeight) && eyeHeight > 0 ? eyeHeight : 1.62, 0)
-  // Mineflayer activateBlock itself looks at the block CENTER. Derive the packet
-  // face/cursor from that exact gaze, not an unrelated visible-face ray.
+  // This server permits opening containers through walls. Intersect only the
+  // target to derive the packet face/cursor; walls still block standing/moving.
   const center = block.position.offset(0.5, 0.5, 0.5)
   const distance = eye.distanceTo(center)
   if (distance < EPSILON) return result('unreachable', 'eye_inside_target')
-  // Reject far-away previews before walking/raycasting an arbitrarily long ray.
   if (distance > blockReach(bot) + Math.sqrt(3) / 2) return result('unreachable', 'out_of_reach')
   const direction = center.minus(eye).scaled(1 / distance)
   const iterator = new RaycastIterator(eye, direction, distance + EPSILON)
-  let cell = iterator.block
-  while (cell) {
-    if (!ctx.blockAt(cell.x, cell.y, cell.z)) return result('unknown', 'ray_unloaded')
-    cell = iterator.next()
-  }
-  let hit
-  try { hit = bot.world.raycast(eye, direction, distance + EPSILON) } catch { return result('unknown', 'raycast_failed') }
-  if (hit && typeof hit.then === 'function') return result('unknown', 'raycast_not_synchronous')
-  if (!samePosition(hit?.position, block.position)) return result('unreachable', 'line_of_sight_blocked')
-  const point = vector(hit.intersect)
-  const face = FACE_VECTORS[hit.face]
-  if (!point || !face) return result('unknown', 'raycast_hit_incomplete')
+  const hit = iterator.intersect(shapes(block), block.position)
+  const point = vector(hit?.pos)
+  const face = FACE_VECTORS[hit?.face]
+  if (!point || !face) return result('unknown', 'target_hit_incomplete')
   if (eye.distanceTo(point) > blockReach(bot) - 0.02) return result('unreachable', 'out_of_reach')
   const cursor = point.minus(block.position)
-  if (['x', 'y', 'z'].some(axis => cursor[axis] < -EPSILON || cursor[axis] > 1 + EPSILON)) return result('unknown', 'raycast_hit_invalid')
+  if (['x', 'y', 'z'].some(axis => cursor[axis] < -EPSILON || cursor[axis] > 1 + EPSILON)) return result('unknown', 'target_hit_invalid')
   for (const axis of ['x', 'y', 'z']) cursor[axis] = Math.max(0, Math.min(1, cursor[axis]))
   return {
     status: 'ready',
@@ -218,7 +208,7 @@ function atPosition (ctx, blocks, position, origin) {
     if (click.status === 'ready') return descriptor(position, origin, click.click)
     if (click.status === 'unknown') unknown = click.reason
   }
-  return result(unknown ? 'unknown' : 'unreachable', unknown || 'no_visible_container_face')
+  return result(unknown ? 'unknown' : 'unreachable', unknown || 'no_container_face_in_reach')
 }
 
 function generationAllowed (ctx, index) {
@@ -286,7 +276,6 @@ function resolveContainerApproach (warehouse, chest, options = {}) {
   if (options.budget && Number.isFinite(options.budget.remaining) && options.budget.remaining <= 0) return result('unknown', 'budget_exhausted')
   const origin = vector(options.fromPosition ?? warehouse.bot.entity?.position)
   if (!origin) return result('unknown', 'origin_unavailable')
-  if (typeof warehouse.bot.world?.raycast !== 'function') return result('unknown', 'raycast_unavailable')
   const ctx = context(warehouse, options.budget)
   const targets = targetsFor(ctx, chest)
   if (targets.status !== 'ready') return targets
