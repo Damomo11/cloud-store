@@ -4,6 +4,7 @@ const { runHotReload } = require('./hotReload')
 const { planShortages, normalizeItemId } = require('./shortagePlanner')
 const { findWithdrawPinyinItems } = require('./withdrawPinyin')
 const { ServuxClient, getEarlyPayloadLog, buildRegisterPacket } = require('./servux')
+const { nearestEntitySnapshot } = require('./entityDiagnostics')
 
 const REPAIR_BOTTLE_ITEM_ID = 'minecraft:experience_bottle'
 const REPAIR_BOTTLE_AMOUNT = 64
@@ -16,6 +17,7 @@ const TASK_FUSE_COMMAND = /^!调试\s+任务熔断$/
 const TASK_CLEAR_COMMAND = /^!任务清空$/
 const CUSHION_DEBUG_COMMAND = /^!调试\s+检测坐垫$/
 const DEBUG_GO_COMMAND = /^!调试\s+前往$/
+const NEAREST_ENTITY_DEBUG_COMMAND = /^!调试\s+最近实体$/
 const CUSHION_DEBUG_RADIUS = 6
 
 // 扣账幂等键的进程级盐。任务序号（taskPool.sequence）是内存自增、进程重启后归零，
@@ -724,6 +726,10 @@ class CloudStoreService {
 
   handlePublicCraftDebugCommand (username, text) {
     if (!this.isAdmin(username) || !this.taskPool.acceptIncoming(username, text, 'craft-debug:public')) return
+    if (NEAREST_ENTITY_DEBUG_COMMAND.test(text)) {
+      this.handleCraftDebugCommand(username, text)
+      return
+    }
     if (DEBUG_GO_COMMAND.test(text)) {
       this.handleCraftDebugCommand(username, text)
       return
@@ -852,6 +858,36 @@ class CloudStoreService {
     if (!this.isAdmin(username)) return false
     const command = String(text || '').trim()
 
+    if (NEAREST_ENTITY_DEBUG_COMMAND.test(command)) {
+      try {
+        const snapshot = nearestEntitySnapshot(this.bot, username)
+        // Logging must not prevent the private diagnostic reply.
+        try {
+          const line = `[entity-debug] ${JSON.stringify({ ts: new Date().toISOString(), actor: username, ...snapshot })}`
+          if (this.entityDebugWriter) this.entityDebugWriter(line)
+          else console.log(line)
+        } catch {}
+        if (reply) {
+          const entity = snapshot.nearest
+          if (!entity) {
+            this.msg(username, `${snapshot.bot} 周围 ${snapshot.radius} 格内未找到已同步的生物或玩家。`)
+          } else {
+            const position = entity.position
+            const match = value => value === null ? '未知' : (value ? '是' : '否')
+            this.msg(username, `${snapshot.bot} 最近实体：${entity.name || '未知'}，距离 ${entity.distance} 格；类型=${entity.type || '未知'}，玩家名=${entity.username || '无'}。`)
+            this.msg(username, `实体ID=${entity.id ?? '未知'}，UUID=${entity.uuid || '未知'}。`)
+            this.msg(username, `坐标=(${position.x.toFixed(2)},${position.y.toFixed(2)},${position.z.toFixed(2)})，宽高=${entity.width ?? '?'}x${entity.height ?? '?'}。`)
+            this.msg(username, `你的Tab UUID=${snapshot.actorTab.uuid || '未知'}，实体ID=${snapshot.actorTab.entityId ?? '未知'}。`)
+            this.msg(username, `与最近实体匹配：UUID=${match(entity.matchesActorUuid)}，实体ID=${match(entity.matchesActorEntityId)}。此结果不作为身份认证。`)
+          }
+        }
+        return true
+      } catch (error) {
+        if (reply) this.msg(username, `最近实体诊断失败：${error.message}`)
+        return false
+      }
+    }
+
     if (DEBUG_GO_COMMAND.test(command)) {
       try {
         const target = this.resolvePlayerPositionSnapshot(username)
@@ -934,7 +970,7 @@ class CloudStoreService {
 
     const match = command.match(CRAFT_DEBUG_COMMAND)
     if (!match) {
-      if (reply) this.msg(username, '格式：!调试 合成日志 开/关、!调试 坐垫移动 开/关、!调试 坐垫日志 开/关、!调试 任务熔断、!任务清空、!调试 检测坐垫 或 !调试 前往')
+      if (reply) this.msg(username, '格式：!调试 合成日志 开/关、坐垫移动 开/关、坐垫日志 开/关、任务熔断、检测坐垫、最近实体、前往，或 !任务清空')
       return false
     }
 
