@@ -43,11 +43,18 @@ function fixture (options = {}) {
     catalog,
     config: { timing: {} },
     warehouse: {},
-    executor: null,
+    executor: options.executor ?? null,
     botId: 'testbot',
     ledger: { pending: () => [] }
   })
   return { controller, bot }
+}
+
+// 没有窗口可关、光标也空着，只有本地缓存里的合成格留着一个物品。
+function staleCraftingSlotFixture (executor) {
+  const slots = new Array(46).fill(null)
+  slots[0] = { name: 'shulker_box', displayName: '潜影盒', count: 1 }
+  return fixture({ slots, executor })
 }
 
 test('幻影窗口残留：settle 自愈后清洁检查通过，不再拒绝开工', async () => {
@@ -105,4 +112,74 @@ test('光标残留的描述包含物品名：报错可直接定位卡的是什�
   })
 
   assert.match(controller.residueDescription(), /光标 潜影盒/)
+})
+
+test('本地合成格幻影：开工前先向服务器重读菜单，服务器确认干净就放行', async () => {
+  const { controller } = staleCraftingSlotFixture()
+  const messages = []
+  controller.executor = {
+    async prepareInputs (check, unconfirmedMessage) {
+      check()
+      messages.push(unconfirmedMessage)
+      // 服务器重发的完整菜单里合成格是空的，本地视图被它覆盖。
+      controller.bot.inventory.slots[0] = null
+    }
+  }
+
+  await controller.settleStaleMenu()
+
+  assert.doesNotThrow(() => controller.assertCleanInventory())
+  assert.match(messages[0], /开工前向服务器重读背包菜单/)
+  assert.match(messages[0], /合成格0 潜影盒×1/)
+})
+
+test('服务器菜单里合成格确实有物品：开工前照样拦截，并说明是哪一格', async () => {
+  const { controller } = staleCraftingSlotFixture()
+  controller.executor = {
+    async prepareInputs () {
+      throw new Error('开工前向服务器重读背包菜单，仍未确认窗口、光标及合成格已清空。')
+    }
+  }
+
+  await assert.rejects(controller.settleStaleMenu(), /开工前向服务器重读背包菜单/)
+  assert.throws(() => controller.assertCleanInventory(), /需先处理/)
+})
+
+test('合成格和光标都干净：开工前不向服务器重读菜单', async () => {
+  const { controller } = staleCraftingSlotFixture()
+  controller.bot.inventory.slots[0] = null
+  let rereads = 0
+  controller.executor = { async prepareInputs () { rereads++ } }
+
+  await controller.settleStaleMenu()
+
+  assert.equal(rereads, 0)
+})
+
+test('新订单开工：本地合成格幻影经服务器确认后不再挡住合成', async () => {
+  const { controller } = staleCraftingSlotFixture()
+  controller.executor = {
+    async prepareInputs () { controller.bot.inventory.slots[0] = null }
+  }
+  controller.availableItems = () => { throw new Error('preflight passed') }
+
+  await assert.rejects(
+    controller.run({ actor: 'Alice', owner: { uuid: 'alice' }, item: 'ladder', quantity: 64 }),
+    /preflight passed/
+  )
+  assert.equal(controller.isBusy(), false)
+})
+
+test('新订单开工：服务器确认合成格有物品时仍然拒绝', async () => {
+  const { controller } = staleCraftingSlotFixture()
+  controller.executor = {
+    async prepareInputs () { throw new Error('开工前向服务器重读背包菜单，仍未确认窗口、光标及合成格已清空。') }
+  }
+  controller.availableItems = () => { throw new Error('preflight passed') }
+
+  await assert.rejects(
+    controller.run({ actor: 'Alice', owner: { uuid: 'alice' }, item: 'ladder', quantity: 64 }),
+    /开工前向服务器重读背包菜单/
+  )
+  assert.equal(controller.isBusy(), false)
 })

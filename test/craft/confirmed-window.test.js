@@ -622,12 +622,13 @@ test('the close snapshot probe never drops or clears a server cursor when close 
 function inputResidueFixture (options = {}) {
   const player = windows.createWindow(0, 'minecraft:inventory', 'Inventory')
   const ink = new Item(registry.itemsByName.ink_sac.id, 4)
-  const phantom = new Item(registry.itemsByName.black_dye.id, 1)
+  const phantom = new Item(registry.itemsByName[options.phantomItem || 'black_dye'].id, 1)
+  const phantomSlot = options.phantomSlot ?? 1
   player.updateSlot(9, ink)
   const serverSlots = player.slots.map(value => Item.toNotch(value))
-  if (options.serverGrid) serverSlots[1] = Item.toNotch(phantom)
-  player.updateSlot(1, phantom)
-  player.selectedItem = copy(phantom)
+  if (options.serverGrid) serverSlots[phantomSlot] = Item.toNotch(phantom)
+  player.updateSlot(phantomSlot, phantom)
+  if (options.cursor !== false) player.selectedItem = copy(phantom)
   const client = new EventEmitter()
   const clicks = []
   client.write = (name, packet) => {
@@ -642,7 +643,7 @@ function inputResidueFixture (options = {}) {
     closeWindow: () => { bot.currentWindow = null } }
   const catalog = new ItemCatalog('1.21.11', {}, { serverEnchantmentsFile: '/missing-test-mappings.json' })
   const executor = createInventoryExecutor(bot, catalog, { craft: { confirmTimeoutMs: 20 } }, {})
-  return { bot, executor, clicks }
+  return { bot, executor, clicks, catalog }
 }
 
 test('input preparation rereads stale quick-box grid/cursor state without moving the real inputs', async () => {
@@ -663,5 +664,36 @@ for (const mode of ['serverGrid', 'serverCursor', 'noResponse']) {
     if (mode === 'serverGrid' || mode === 'noResponse') assert.ok(f.bot.inventory.slots[1])
     if (mode === 'serverCursor' || mode === 'noResponse') assert.ok(f.bot.inventory.selectedItem)
     assert.ok(f.clicks.every(packet => packet.slot === -1), 'no item may be dropped or moved by the snapshot probe')
+  })
+}
+
+// 开工前的本地缓存里，2×2 合成的输出格（第 0 格）留着一个幻影物品：没有窗口可关、光标也空。
+for (const mode of ['stale local slot', 'serverGrid']) {
+  test(`craft preflight judges a stale crafting result slot by the server menu: ${mode}`, async () => {
+    const { CraftController } = require('../../src/craft/controller')
+    const f = inputResidueFixture({
+      phantomSlot: 0, phantomItem: 'shulker_box', cursor: false, ...(mode === 'serverGrid' ? { serverGrid: true } : {})
+    })
+    const controller = new CraftController({
+      bot: f.bot, db: {}, catalog: f.catalog, config: {}, warehouse: {}, executor: f.executor,
+      botId: 'bot-a', ledger: { pending: () => [] }
+    })
+    assert.match(controller.residueDescription(), /合成格0 .*×1/)
+
+    if (mode === 'stale local slot') {
+      await controller.settleStaleMenu()
+      assert.ok(f.bot.inventory.slots.slice(0, 5).every(value => !value))
+      assert.doesNotMatch(controller.residueDescription(), /合成格/)
+    } else {
+      await assert.rejects(controller.settleStaleMenu(), error => {
+        assert.match(error.message, /开工前向服务器重读背包菜单/)
+        assert.match(error.message, /合成格0/)
+        return true
+      })
+      assert.ok(f.bot.inventory.slots[0], 'a slot the server still reports is left untouched')
+    }
+
+    assert.equal(f.bot.inventory.slots[9].count, 4, 'the real inputs are untouched')
+    assert.deepEqual(f.clicks.map(packet => [packet.windowId, packet.slot]), [[0, -1]])
   })
 }
