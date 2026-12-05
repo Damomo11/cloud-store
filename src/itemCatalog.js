@@ -2,6 +2,7 @@ const mcDataLoader = require('minecraft-data')
 const fs = require('node:fs')
 const path = require('node:path')
 const { sha1, stableStringify } = require('./utils')
+const { normalizeUpdateComponents } = require('./itemUpdateIdentity')
 
 class ItemCatalog {
   constructor (version, aliases = {}, languageConfig = {}) {
@@ -557,7 +558,7 @@ class ItemCatalog {
   normalizeMetaForFingerprint (itemId, meta) {
     if (this.isBeeContainer(itemId)) return this.fixedBeeContainerMeta()
     const canonicalMeta = meta && typeof meta === 'object'
-      ? { ...meta, metadata: this.normalizeItemMetadata(meta.metadata) }
+      ? { ...meta, metadata: this.normalizeItemMetadata(meta.metadata), components: normalizeUpdateComponents(meta.components) }
       : meta
     const base = this.isShulkerBox(itemId) ? this.normalizeShulkerMetaForFingerprint(canonicalMeta) : canonicalMeta
     // 耐久物品先剥 damage：耐久随使用漂移，同种物品一堆耐久 key
@@ -1100,7 +1101,7 @@ class ItemCatalog {
     // 账上 22 个盒、桶里读出的是新 key，取货全部回退失败）。
     const entryIsDurable = !fixedBeeContainer && this.isDurableItem(fingerprintItemId)
     let components = !fixedBeeContainer && Array.isArray(entry.components)
-      ? entry.components
+      ? normalizeUpdateComponents(entry.components)
         .filter(component => this.shouldKeepComponentForFingerprint(component))
         .filter(component => !(entryIsDurable && component?.type === 'damage'))
         .map(component => this.normalizeContainerComponentForFingerprint(component, isBreweryX))

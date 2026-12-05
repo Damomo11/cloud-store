@@ -332,3 +332,86 @@ test('runWithdrawFlow refines after home and flush, and validates before invento
   assert.deepEqual(data.calls.events.slice(0, 5), ['home', 'flush', 'refine', 'validate', 'reserve'])
   assert.equal(data.calls.reserved[0].sourceShulkerItemKey, 'box')
 })
+
+test('identity-only replan releases old reservation and rebuilds exact requests before retry', async () => {
+  const data = fixture()
+  const service = data.service
+  service.active = { taskId: 77 }
+  service.bot.inventory = { items: () => [] }
+  service.flushResidual = async () => {}
+  service.msg = () => {}
+  service.buildShortageCraftPlan = () => ({ shortages: [], craft: [] })
+  service.assertWithdrawSourceAvailability = () => {}
+  const requested = []
+  service.refineWithdrawPlanForRequest = async (player, owner, requests) => {
+    requested.push(requests[0].itemKey)
+    return { notices: [], allocations: [{ ...requests[0], ownerUuid: 'owner' }] }
+  }
+  const released = []
+  service.db.releaseInventoryReservation = id => released.push(id)
+  let cleared = 0
+  service.db.clearRecoveryTask = () => { cleared++ }
+  let attempts = 0
+  service.runWithdrawBatches = async () => {
+    if (++attempts === 1) throw Object.assign(new Error('updated'), {
+      code: 'ITEM_IDENTITY_UPDATED', identityReplanSafe: true,
+      keyUpdates: [{ oldItemKey: 'stone', itemKey: 'stone-new', ownerUuid: 'owner' }]
+    })
+    return { cancelled: true }
+  }
+  await service.runWithdrawFlow({ username: 'Owner', player: data.player, storageOwner: data.owner,
+    requests: [{ ...data.item, amount: 5 }], deliveryTarget: 'Owner' })
+  assert.deepEqual(requested, ['stone', 'stone-new'])
+  assert.deepEqual(released, [`${service.botId}:77`])
+  assert.equal(cleared, 1)
+  assert.deepEqual(data.calls.reserved.map(r => r.itemKey), ['stone', 'stone-new'])
+})
+
+test('identity replanning is bounded and rejects unsafe or foreign-owner changes', async () => {
+  for (const mode of ['limit', 'unsafe', 'foreign', 'ambiguous']) {
+    const data = fixture()
+    const service = data.service
+    service.active = { taskId: 77 }
+    service.bot.inventory = { items: () => [] }
+    service.flushResidual = async () => {}
+    service.msg = () => {}
+    service.buildShortageCraftPlan = () => ({ shortages: [], craft: [] })
+    service.assertWithdrawSourceAvailability = () => {}
+    service.refineWithdrawPlanForRequest = async () => ({ notices: [], allocations: [{ ...data.item, ownerUuid: 'owner', amount: 1 }] })
+    let released = 0
+    service.db.releaseInventoryReservation = () => { released++ }
+    service.db.clearRecoveryTask = () => {}
+    let attempts = 0
+    service.runWithdrawBatches = async () => {
+      attempts++
+      throw Object.assign(new Error('updated'), { code: 'ITEM_IDENTITY_UPDATED', identityReplanSafe: mode !== 'unsafe',
+        keyUpdates: [{ oldItemKey: 'stone', itemKey: 'new', ownerUuid: mode === 'foreign' ? 'other' : 'owner' },
+          ...(mode === 'ambiguous' ? [{ oldItemKey: 'stone', itemKey: 'different-new', ownerUuid: 'owner' }] : [])] })
+    }
+    await assert.rejects(service.runWithdrawFlow({ username: 'Owner', player: data.player, storageOwner: data.owner,
+      requests: [{ ...data.item, amount: 1 }], deliveryTarget: 'Owner' }), error => error.code === 'ITEM_IDENTITY_UPDATED')
+    assert.equal(attempts, mode === 'limit' ? 3 : 1, mode)
+    assert.equal(released, mode === 'limit' ? 2 : 0, mode)
+  }
+})
+
+test('only an empty first batch without prior transfer is eligible for identity replay', async () => {
+  for (const mode of ['safe', 'held', 'transferred', 'later']) {
+    const data = fixture()
+    const service = data.service
+    service.bot.inventory = { items: () => mode === 'held' ? [{}] : [] }
+    service.setWithdrawBatchProgress = () => {}
+    service.saveRecoveryTask = () => {}
+    let calls = 0
+    service.withdrawBatchWithQuantityGuard = async () => {
+      if (mode === 'later' && calls++ === 0) return { withdrawn: [], missing: [] }
+      throw Object.assign(new Error('updated'), { code: 'ITEM_IDENTITY_UPDATED', identityTransferStarted: mode === 'transferred' })
+    }
+    await assert.rejects(service.runWithdrawBatches({ username: 'Owner', storageOwner: data.owner,
+      deliveryTarget: 'Owner', batches: [[{ ...data.item, amount: 1 }], [{ ...data.item, amount: 1 }]],
+      msgActor: () => {}, msgTarget: () => {} }), error => {
+      assert.equal(error.identityReplanSafe, mode === 'safe', mode)
+      return true
+    })
+  }
+})

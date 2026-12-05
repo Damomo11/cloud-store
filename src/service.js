@@ -2369,7 +2369,8 @@ class CloudStoreService {
     }
   }
 
-  async runWithdrawFlow ({ username, player, storageOwner, requests, deliveryTarget, deliveryToOther, deliveryMode, continueWithDeposit, trace }) {
+  async runWithdrawFlow (flow) {
+    const { username, player, storageOwner, requests, deliveryTarget, deliveryToOther, deliveryMode, continueWithDeposit, trace, identityRetries = 0 } = flow
     const msgActor = message => {
       this.msg(username, message)
     }
@@ -2486,7 +2487,31 @@ class CloudStoreService {
       trace
     })
 
-    let attempt = await runBatches()
+    let attempt
+    try {
+      attempt = await runBatches()
+    } catch (error) {
+      if (error.code !== 'ITEM_IDENTITY_UPDATED' || !error.identityReplanSafe || identityRetries >= 2 ||
+          this.isActiveCancelled() || this.connectionInvalidated) throw error
+      const replacements = new Map()
+      for (const change of error.keyUpdates || []) {
+        if (!eligibleOwnerUuids.includes(change.ownerUuid)) throw error
+        if (replacements.has(change.oldItemKey) && replacements.get(change.oldItemKey) !== change.itemKey) throw error
+        replacements.set(change.oldItemKey, change.itemKey)
+      }
+      if (!replacements.size) throw error
+      const updatedRequests = requests.map(request => replacements.has(request.itemKey)
+        ? { ...request, itemKey: replacements.get(request.itemKey) } : request)
+      this.db.releaseInventoryReservation(reservationId)
+      if (this.active) this.active.reservationId = ''
+      this.db.clearRecoveryTask(this.botId)
+      traceEvent(trace, 'plan', 'item_identity_replan', {
+        changes: error.keyUpdates,
+        attempt: identityRetries + 1,
+        decision: '同格同名物品更新，数量和归属已保留；未搬运或交付，释放旧预留并重新规划'
+      })
+      return this.runWithdrawFlow({ ...flow, requests: updatedRequests, identityRetries: identityRetries + 1 })
+    }
     if (attempt.cancelled || attempt.aborted) return withShortagePlan({ status: attempt.aborted ? 'aborted' : 'cancelled', delivered: [], missing: [] })
 
     let deliveredTotal = this.mergeItems(attempt.allDeducted)
@@ -2642,14 +2667,23 @@ class CloudStoreService {
           keyTail: shortKey(item.itemKey)
         }))
       })
-      const physical = await this.withdrawBatchWithQuantityGuard(batch, {
-        username,
-        storageOwner,
-        deliveryTarget,
-        batchIndex: index + 1,
-        totalBatches: batches.length,
-        trace
-      })
+      let physical
+      try {
+        physical = await this.withdrawBatchWithQuantityGuard(batch, {
+          username,
+          storageOwner,
+          deliveryTarget,
+          batchIndex: index + 1,
+          totalBatches: batches.length,
+          trace
+        })
+      } catch (error) {
+        if (error.code === 'ITEM_IDENTITY_UPDATED') {
+          error.identityReplanSafe = index === 0 && !error.identityTransferStarted &&
+            !allWithdrawn.length && !allDeducted.length && !allMissing.length && !this.bot.inventory.items().length
+        }
+        throw error
+      }
       traceEvent(trace, 'batch', 'batch_physical_result', {
         batchId,
         withdrawn: (physical.withdrawn || []).map(item => ({ name: item.displayName || item.itemId, amount: item.amount })),
