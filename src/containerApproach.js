@@ -160,6 +160,22 @@ function blockReach (bot) {
 
 function clickFrom (ctx, block, position) {
   if (!ctx.consume()) return result('unknown', 'budget_exhausted')
+  if (ctx.warehouse.isCylinderMode()) {
+    // Cylinder warehouses are built to open every barrel from the matching
+    // tunnel station. Preserve the legacy packet and let the server window
+    // confirm reach; vanilla attributes do not describe this server's rules.
+    const center = block.position.offset(0.5, 0.5, 0.5)
+    const dx = position.x - center.x
+    const dz = position.z - center.z
+    return {
+      status: 'ready',
+      click: {
+        blockPosition: block.position.clone(),
+        face: Math.abs(dx) >= Math.abs(dz) ? new Vec3(dx >= 0 ? 1 : -1, 0, 0) : new Vec3(0, 0, dz >= 0 ? 1 : -1),
+        point: new Vec3(0.5, 0.5, 0.5)
+      }
+    }
+  }
   const bot = ctx.warehouse.bot
   const eyeHeight = Number(bot.entity?.eyeHeight)
   const eye = position.offset(0, Number.isFinite(eyeHeight) && eyeHeight > 0 ? eyeHeight : 1.62, 0)
@@ -206,6 +222,15 @@ function descriptor (position, origin, click, reason = 'openable_stand') {
 function atPosition (ctx, blocks, position, origin) {
   const standing = standingAt(ctx, position)
   if (standing.status !== 'ready') return standing
+  if (ctx.warehouse.isCylinderMode()) {
+    const axis = ctx.warehouse.cylinderAxis()
+    const cross = axis === 'x' ? 'z' : 'x'
+    const tunnel = ctx.warehouse.cylinderTunnelCenter(origin)
+    // Do not turn server-confirmed interaction into permission to open from
+    // anywhere: first reach the same tunnel station as the old cylinder flow.
+    if (Math.abs(position[axis] - (blocks[0].position[axis] + 0.5)) > 0.75 ||
+      Math.abs(position[cross] - (tunnel[cross] + 0.5)) > 0.75) return result('unreachable', 'cylinder_stand_not_reached')
+  }
   let unknown = null
   for (const block of blocks) {
     const click = clickFrom(ctx, block, position)
@@ -253,13 +278,10 @@ function cylinderCandidates (warehouse, chest, origin, ctx = null) {
   const grids = []
   let index = 0
   for (const dy of [...new Set(ys)]) {
-    for (let along = -5; along <= 5; along++) {
-      if (!generationAllowed(ctx, index++)) return []
-      const grid = axis === 'x'
-        ? { x: chest.x + along, y: tunnel.y + dy, z: tunnel.z }
-        : { x: tunnel.x, y: tunnel.y + dy, z: chest.z + along }
-      if (potentiallyInReach(ctx, grid)) grids.push(grid)
-    }
+    if (!generationAllowed(ctx, index++)) return []
+    grids.push(axis === 'x'
+      ? { x: chest.x, y: tunnel.y + dy, z: tunnel.z }
+      : { x: tunnel.x, y: tunnel.y + dy, z: chest.z })
   }
   return sortCandidates(grids, origin)
 }
