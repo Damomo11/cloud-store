@@ -453,6 +453,40 @@ class StoreDb {
         created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
       );
 
+      -- 格子级账本（新格式）。一行 = 某个木桶格里归一个主人所有的物品，x/y/z 是木桶方块在世界里的坐标。
+      -- 一格只有一个主人，空格不记行；chest_id 由坐标算出，和 chests / chest_slots 同格式。
+      CREATE TABLE IF NOT EXISTS slot_ledger (
+        x INTEGER NOT NULL,
+        y INTEGER NOT NULL,
+        z INTEGER NOT NULL,
+        slot INTEGER NOT NULL,
+        owner_uuid TEXT NOT NULL,
+        item_key TEXT NOT NULL,
+        amount INTEGER NOT NULL CHECK (amount > 0),
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        chest_id TEXT GENERATED ALWAYS AS (x || ',' || y || ',' || z) VIRTUAL,
+        PRIMARY KEY (x, y, z, slot),
+        FOREIGN KEY (item_key) REFERENCES items(item_key)
+      );
+
+      -- 格子级账本的「临时账」：还定不了主人的格子先放这里，确认后再转入 slot_ledger。
+      -- reason：empty = 空槽位；disputed = 这种物品账本上有多个主人，分不清是谁的；
+      --        unowned = 实物有、账本上没人记。candidate_json = 候选主人及其账面数量。
+      CREATE TABLE IF NOT EXISTS slot_ledger_temp (
+        x INTEGER NOT NULL,
+        y INTEGER NOT NULL,
+        z INTEGER NOT NULL,
+        slot INTEGER NOT NULL,
+        item_key TEXT NOT NULL DEFAULT '',
+        amount INTEGER NOT NULL DEFAULT 0 CHECK (amount >= 0),
+        reason TEXT NOT NULL CHECK (reason IN ('empty', 'disputed', 'unowned')),
+        candidate_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        chest_id TEXT GENERATED ALWAYS AS (x || ',' || y || ',' || z) VIRTUAL,
+        PRIMARY KEY (x, y, z, slot)
+      );
+
       CREATE INDEX IF NOT EXISTS idx_items_item_id ON items(item_id);
       CREATE INDEX IF NOT EXISTS idx_balances_item_key ON balances(item_key);
       CREATE INDEX IF NOT EXISTS idx_chest_slots_item_key ON chest_slots(item_key);
@@ -475,6 +509,7 @@ class StoreDb {
       CREATE INDEX IF NOT EXISTS idx_subscription_orders_payer ON subscription_orders(payer_uuid, created_at_ms DESC);
       CREATE INDEX IF NOT EXISTS idx_subscription_orders_owner ON subscription_orders(owner_uuid, created_at_ms DESC);
       CREATE INDEX IF NOT EXISTS idx_unrecognized_payment_created ON unrecognized_payment_logs(created_at_ms DESC);
+      CREATE INDEX IF NOT EXISTS idx_slot_ledger_owner_item ON slot_ledger(owner_uuid, item_key);
     `)
 
     this.ensureColumn('items', 'display_name_manual', 'INTEGER NOT NULL DEFAULT 0')
