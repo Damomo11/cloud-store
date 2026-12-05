@@ -63,6 +63,7 @@ copy config.example.json config.json
 - `warehouse.layoutMode`: 仓库开箱站位模式，默认 `normal`；圆柱形仓库可设为 `cylinder`
 - `warehouse.cylinder.axis`: 圆柱通道延伸方向，`x` 表示按木桶所在 X 面移动，`z` 表示按木桶所在 Z 面移动
 - `warehouse.cylinder.tunnelCenter`: 圆柱通道中心坐标；留空时使用 bot `/home` 后所在位置，`axis=x` 时每次会自动替换为目标木桶的 X，`axis=z` 时自动替换为目标木桶的 Z
+- 圆柱仓库按目标木桶对应的通道站位走位；交互距离和隔墙开桶是否允许，以服务器返回容器窗口为准，避免客户端原版距离假设拦住已设计为可开桶的仓库。通道支撑、身体碰撞和寻路仍会检查。
 - `debugChat`: 打印命令、回复、去重等命令相关日志
 - `debugRawChat`: 打印原始公屏、私聊、系统聊天包；默认关闭，只有排查聊天格式时再打开
 - `aliases`: 中文物品名到 `minecraft:item_id` 的映射

@@ -18,7 +18,7 @@ function fixture ({ origin = new Vec3(12.5, 64, 0.5), cylinder = null, floor = t
     config.warehouse.cylinder = cylinder
   }
   const bot = {
-    entity: { position: origin, eyeHeight: 1.62, onGround: true },
+    entity: { position: origin, eyeHeight: 1.62, onGround: true, attributes: { 'minecraft:block_interaction_range': { value: 4.5 } } },
     heldItem: null,
     currentWindow: null,
     vehicle: null,
@@ -128,6 +128,7 @@ test('unloaded support, body and target remain unknown without needing intermedi
 
 test('fallback interaction range keeps legacy lower-floor barrels reachable', () => {
   const f = fixture({ origin: new Vec3(2.5, 64, 0.5) })
+  delete f.bot.entity.attributes
   const block = f.put('barrel', 0, 60, 0)
   const chest = { x: 0, y: 60, z: 0, blockName: 'barrel', chestId: '0,60,0' }
   const approach = f.warehouse.resolveContainerApproach(chest, { currentOnly: true })
@@ -238,18 +239,130 @@ test('unsupported, hazardous and obstructed standing spaces are not ready', () =
   assert.equal(enclosed.warehouse.resolveContainerApproach(enclosed.chest, { currentOnly: true }).status, 'unreachable')
 })
 
-test('cylinder candidates obey configured tunnel, explicit origin and interaction reach', () => {
+test('cylinder candidates use the legacy tunnel station independently of interaction reach', () => {
   const f = fixture({ cylinder: { axis: 'x', tunnelCenter: { x: 0, y: 64, z: 2 }, yOffsets: [0] } })
   const approach = f.warehouse.resolveContainerApproach(f.chest)
   assert.equal(approach.status, 'ready')
   assert.equal(approach.position.z, 2.5)
-  assert.equal(approach.position.x, 4.5)
+  assert.equal(approach.position.x, 0.5)
   const other = f.warehouse.resolveContainerApproach(f.chest, { fromPosition: new Vec3(-12.5, 64, 2.5) })
-  assert.equal(other.position.x, -3.5)
+  assert.equal(other.position.x, 0.5)
   assert.equal(other.position.z, 2.5)
   const origin = new Vec3(-20.5, 64, 0.5)
   assert.equal(normalCandidates(f.chest, origin)[0].x, -5)
-  assert.equal(cylinderCandidates(f.warehouse, f.chest, origin)[0].x, -5)
+  assert.equal(cylinderCandidates(f.warehouse, f.chest, origin)[0].x, 0)
+})
+
+test('production lower barrel coordinates reach the tunnel before a server-confirmed open', async () => {
+  const f = fixture({
+    origin: new Vec3(-23047.272866075527, -53, -24777.501682079343),
+    cylinder: { axis: 'x', tunnelCenter: { y: -53, z: -24778 }, yOffsets: [0, -1, 1] }
+  })
+  f.bot.blockAt = position => {
+    const p = position.floored()
+    return f.blocks.get(p.toString()) || {
+      name: p.y === -54 ? 'stone' : 'air', position: p,
+      boundingBox: p.y === -54 ? 'block' : 'empty',
+      shapes: p.y === -54 ? [[0, 0, 0, 1, 1, 1]] : []
+    }
+  }
+  f.put('barrel', -23046, -55, -24784)
+  const chest = { x: -23046, y: -55, z: -24784, chestId: '-23046,-55,-24784', blockName: 'barrel' }
+  const approach = f.warehouse.resolveContainerApproach(chest)
+  assert.equal(approach.status, 'ready')
+  assert.deepEqual(approach.position, new Vec3(-23045.5, -53, -24777.5))
+  assert.equal(f.opens.length, 0)
+  const container = await f.warehouse.openContainerAt({ ...chest, approach })
+  assert.equal(container.inventoryStart, 27)
+  assert.equal(f.pathGoals.length, 1)
+  assert.deepEqual(f.bot.entity.position, approach.position)
+  assert.equal(f.opens.length, 1)
+  assert.deepEqual(f.opens[0].face, new Vec3(0, 0, 1))
+  assert.deepEqual(f.opens[0].point, new Vec3(0.5, 0.5, 0.5))
+})
+
+test('cylinder source planning verifies the tunnel path without rejecting vanilla reach or intervening walls', async () => {
+  const f = fixture({ cylinder: { axis: 'z', tunnelCenter: { x: 8, y: 64 }, yOffsets: [0] } })
+  f.put('stone', 3, 64, 0)
+  f.put('stone', 3, 65, 0)
+  const modulePath = require.resolve('../src/warehouseMovements')
+  const original = require.cache[modulePath].exports
+  require.cache[modulePath].exports = () => ({})
+  let verified = 0
+  try {
+    f.bot.pathfinder.getPathFromTo = function * (movements, from, goal) {
+      verified++
+      assert.deepEqual(from, f.bot.entity.position)
+      assert.deepEqual([goal.x, goal.y, goal.z], [8, 64, 0])
+      yield { result: { status: 'success' } }
+    }
+    const prepared = await f.warehouse.prepareContainerApproach(f.chest)
+    assert.equal(prepared.status, 'ready')
+    assert.equal(prepared.pathVerified, true)
+    assert.equal(verified, 1)
+    assert.equal(f.pathGoals.length, 0)
+    assert.equal(f.opens.length, 0)
+    await f.warehouse.openContainerAt({ ...f.chest, approach: prepared })
+    assert.equal(f.opens.length, 1)
+  } finally {
+    require.cache[modulePath].exports = original
+  }
+})
+
+test('cylinder compatibility still refuses unloaded support, blocked feet and missing barrels', async () => {
+  for (const kind of ['unloaded', 'blocked', 'missing']) {
+    const f = fixture({ cylinder: { axis: 'x', tunnelCenter: { y: 64, z: 8 }, yOffsets: [0] } })
+    if (kind === 'unloaded') f.unknown.add(new Vec3(0, 63, 8).toString())
+    if (kind === 'blocked') f.put('stone', 0, 65, 8)
+    if (kind === 'missing') f.put('air', 0, 64, 0, [])
+    await assert.rejects(f.warehouse.openContainerAt(f.chest), error => error.code.startsWith('CONTAINER_APPROACH_'), kind)
+    assert.equal(f.opens.length, 0, kind)
+  }
+})
+
+test('cylinder approach does not click when movement stops before its tunnel station', async () => {
+  const f = fixture({ cylinder: { axis: 'x', tunnelCenter: { y: 64, z: 8 }, yOffsets: [0] } })
+  f.warehouse.gotoWithMovements = async () => {}
+  await assert.rejects(f.warehouse.openContainerAt(f.chest), error => error.code === 'CONTAINER_APPROACH_UNREACHABLE')
+  assert.equal(f.opens.length, 0)
+})
+
+test('cylinder opening still fails if the server refuses to return a container window', async () => {
+  const f = fixture({ cylinder: { axis: 'x', tunnelCenter: { y: 64, z: 8 }, yOffsets: [0] } })
+  f.config.timing.openContainerAttempts = 1
+  f.bot.openContainer = async () => null
+  await assert.rejects(f.warehouse.openContainerAt(f.chest), /没有收到窗口/)
+})
+
+test('cylinder cushion travel still finishes at the selected tunnel station before opening', async () => {
+  const f = fixture({ cylinder: { axis: 'x', tunnelCenter: { y: 64, z: 8 }, yOffsets: [0] } })
+  f.warehouse.cushionMovementEnabled = true
+  const target = new Vec3(0.5, 64, 8.5)
+  f.warehouse.cushionTravel = { approach: async options => {
+    assert.deepEqual(options.target, target)
+    f.bot.entity.position = target.offset(2, 0, 0)
+    return { outcome: 'arrived' }
+  } }
+  await f.warehouse.openContainerAt(f.chest)
+  assert.equal(f.pathGoals.length, 1)
+  assert.deepEqual(f.bot.entity.position, target)
+  assert.equal(f.opens.length, 1)
+})
+
+test('cylinder path preflight still rejects a tunnel station with no route', async () => {
+  const f = fixture({ cylinder: { axis: 'x', tunnelCenter: { y: 64, z: 8 }, yOffsets: [0] } })
+  const modulePath = require.resolve('../src/warehouseMovements')
+  const original = require.cache[modulePath].exports
+  require.cache[modulePath].exports = () => ({})
+  try {
+    f.bot.pathfinder.getPathFromTo = function * () { yield { result: { status: 'noPath' } } }
+    const prepared = await f.warehouse.prepareContainerApproach(f.chest)
+    assert.equal(prepared.status, 'unreachable')
+    assert.equal(f.pathGoals.length, 0)
+    assert.equal(f.opens.length, 0)
+  } finally {
+    require.cache[modulePath].exports = original
+  }
 })
 
 test('shared geometry budget is decremented and exhaustion never produces a center fallback', () => {
