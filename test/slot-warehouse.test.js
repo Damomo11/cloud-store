@@ -1,0 +1,174 @@
+'use strict'
+
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const StoreDb = require('../src/db')
+const Warehouse = require('../src/warehouse')
+const { DEFAULT_CONFIG } = require('../src/config')
+
+const stone = { itemKey: 'minecraft:stone|slot-test', itemId: 'minecraft:stone', displayName: '石头', nbtJson: '', metaJson: '' }
+const dirt = { itemKey: 'minecraft:dirt|slot-test', itemId: 'minecraft:dirt', displayName: '泥土', nbtJson: '', metaJson: '' }
+const raw = (item, count) => ({ ...item, count, stackSize: 64 })
+
+function fixture (t) {
+  const db = new StoreDb(':memory:', { admins: [] })
+  t.after(() => db.close())
+  const config = structuredClone(DEFAULT_CONFIG)
+  config.timing.containerSettleMs = 0
+  config.debug = false
+  config.server.botName = 'slot-test'
+  const catalog = {
+    fromPrismarineItem: item => ({ ...item, amount: item.count }),
+    aggregatePrismarineItems: () => [],
+    getStackSize: () => 64
+  }
+  const bot = { username: 'slot-test', entity: { position: { x: 0, y: 64, z: 0 } }, inventory: { items: () => [] } }
+  const warehouse = new Warehouse(bot, db, catalog, config)
+  warehouse.inventoryFreeCapacityForItem = () => 2304
+  const chest = (x, slots) => {
+    const record = { chestId: `${x},64,0`, x, y: 64, z: 0, blockName: 'barrel' }
+    db.upsertChest(record)
+    if (slots.length) {
+      db.replaceChestSlots(record.chestId, slots.map(({ ownerUuid, ...row }) => row), {
+        ownerBySlot: Object.fromEntries(slots.map(row => [row.slot, row.ownerUuid]))
+      })
+    }
+    return record
+  }
+  const window = slots => ({ slots: [...slots, ...Array(63 - slots.length).fill(null)], inventoryStart: 27, close () {} })
+  warehouse.tryWithdrawExactFrom = async (container, key, amount, preferred, options) => {
+    let moved = 0
+    for (const slot of options.allowedSlots) {
+      const stack = container.slots[slot]
+      if (!stack || stack.itemKey !== key) continue
+      const n = Math.min(stack.count, amount - moved)
+      stack.count -= n
+      moved += n
+      if (!stack.count) container.slots[slot] = null
+      if (moved === amount) break
+    }
+    return moved
+  }
+  return { db, warehouse, chest, window }
+}
+
+test('slot-ledger withdrawal visits one barrel for multiple item kinds', async t => {
+  const { db, warehouse, chest, window } = fixture(t)
+  const source = chest(1, [{ ...stone, slot: 0, amount: 7, ownerUuid: 'owner' }, { ...dirt, slot: 1, amount: 4, ownerUuid: 'owner' }])
+  const container = window([raw(stone, 7), raw(dirt, 4)])
+  let opens = 0
+  warehouse.openContainerAt = async () => { opens++; return container }
+  const result = await warehouse.withdrawAllocationsLocked([{ ...stone, ownerUuid: 'owner', amount: 7 }, { ...dirt, ownerUuid: 'owner', amount: 4 }])
+  assert.equal(opens, 1)
+  assert.equal(result.withdrawn.reduce((sum, row) => sum + row.amount, 0), 11)
+  assert.equal(db.getBalance('owner', stone.itemKey), 0)
+  assert.equal(db.getBalance('owner', dirt.itemKey), 0)
+  assert.equal(db.listSlotsForItemKey(stone.itemKey, 'owner').length, 0)
+  assert.equal(db.db.prepare('SELECT reason FROM slot_ledger_temp WHERE chest_id=? AND slot=0').get(source.chestId).reason, 'empty')
+  assert.deepEqual(db.listSlotLedgerPending(), [])
+})
+
+test('slot-ledger withdrawal never takes another owner same-key stack', async t => {
+  const { db, warehouse, chest, window } = fixture(t)
+  chest(1, [{ ...stone, slot: 0, amount: 3, ownerUuid: 'other' }, { ...stone, slot: 1, amount: 5, ownerUuid: 'owner' }])
+  const container = window([raw(stone, 3), raw(stone, 5)])
+  warehouse.openContainerAt = async () => container
+  const result = await warehouse.withdrawAllocationsLocked([{ ...stone, ownerUuid: 'owner', amount: 5 }])
+  assert.equal(result.withdrawn[0].amount, 5)
+  assert.equal(container.slots[0].count, 3)
+  assert.equal(db.getBalance('other', stone.itemKey), 3)
+  assert.equal(db.getBalance('owner', stone.itemKey), 0)
+})
+
+test('slot-ledger claim withdrawals cap momo stock to the unlocated claim', async t => {
+  const { db, warehouse, chest, window } = fixture(t)
+  const source = chest(1, [{ ...stone, slot: 0, amount: 2, ownerUuid: 'owner' }, { ...stone, slot: 1, amount: 10, ownerUuid: db.momoOwner }])
+  db.addBalanceItems('owner', [{ ...stone, amount: 3 }])
+  const container = window([raw(stone, 2), raw(stone, 10)])
+  warehouse.openContainerAt = async () => container
+  const job = { allocation: { itemKey: stone.itemKey, ownerUuid: 'owner' }, itemInfo: stone, remaining: 20, claimAmount: 3, hops: 0 }
+  const result = await warehouse.withdrawFromOneBarrel({ ...source, serves: new Map([[job, { own: 2, claim: 10 }]]) })
+  assert.equal(result.moved, 5)
+  assert.equal(job.remaining, 15)
+  assert.equal(container.slots[1].count, 7)
+  assert.equal(db.getUnlocatedAmount('owner', stone.itemKey), 0)
+  assert.equal(db.getBalance(db.momoOwner, stone.itemKey), 7)
+})
+
+test('interrupted slot-ledger withdrawal keeps its durable source journal', async t => {
+  const { db, warehouse, chest, window } = fixture(t)
+  const source = chest(1, [{ ...stone, slot: 0, amount: 5, ownerUuid: 'owner' }])
+  const container = window([raw(stone, 5)])
+  warehouse.openContainerAt = async () => container
+  warehouse.tryWithdrawExactFrom = async () => { container.slots[0] = null; throw Object.assign(new Error('late receipt'), { uncertainTransfer: true }) }
+  await assert.rejects(warehouse.withdrawAllocationsLocked([{ ...stone, ownerUuid: 'owner', amount: 5 }]), /late receipt/)
+  const pending = db.listSlotLedgerPending()
+  assert.equal(pending.length, 1)
+  assert.equal(pending[0].chestId, source.chestId)
+  assert.deepEqual(pending[0].context.takeKeys, [stone.itemKey])
+})
+
+test('owned return leases only safe destinations and restores its prior lease', async t => {
+  const { warehouse, chest, window } = fixture(t)
+  const source = chest(1, [{ ...stone, slot: 0, amount: 3, ownerUuid: 'other' }])
+  const container = window([raw(stone, 3), null])
+  warehouse.leaseBarrelSlots(source.chestId, [2])
+  warehouse.warehouseState.barrelSlotLeases.get(source.chestId).set('other-bot', new Set([3]))
+  warehouse.tryDepositPlannedInto = async () => {
+    const leased = warehouse.warehouseState.barrelSlotLeases.get(source.chestId).get(warehouse.botId)
+    assert.equal(leased.has(0), false)
+    assert.equal(leased.has(1), true)
+    assert.equal(leased.has(3), false)
+    return { moved: 1 }
+  }
+  assert.equal(await warehouse.tryDepositOwnedInto(container, raw(stone, 1), source.chestId, 'owner'), 1)
+  assert.deepEqual([...warehouse.warehouseState.barrelSlotLeases.get(source.chestId).get(warehouse.botId)], [2])
+})
+
+test('snapshot refresh preserves another bot occupied and newly empty slots', t => {
+  const { db, warehouse, chest, window } = fixture(t)
+  const source = chest(1, [{ ...stone, slot: 0, amount: 5, ownerUuid: 'other' }])
+  warehouse.warehouseState.barrelSlotLeases.set(source.chestId, new Map([['other-bot', new Set([0, 1])]]))
+  warehouse.refreshChestSnapshot(source, window([null, raw(dirt, 4)]), { owner: 'owner', cause: 'deposit' })
+  assert.equal(db.getBalance('other', stone.itemKey), 5)
+  assert.equal(db.getBalance('owner', dirt.itemKey), 0)
+  assert.equal(db.listChestSlots().filter(row => row.itemKey).length, 1)
+})
+
+test('slot-ledger sync replays interrupted deposits with the original owner', t => {
+  const { db, warehouse, chest } = fixture(t)
+  const source = chest(1, [])
+  db.markSlotLedgerPending(source.chestId, { cause: 'deposit', owner: 'owner' }, warehouse.botId)
+  warehouse.replaceSyncedChestSlots(source.chestId, [{ ...stone, slot: 0, amount: 5 }])
+  assert.equal(db.getBalance('owner', stone.itemKey), 5)
+  assert.equal(db.getBalance(db.momoOwner, stone.itemKey), 0)
+  assert.deepEqual(db.listSlotLedgerPending(), [])
+})
+
+test('slot-ledger sync refuses conflicting interrupted deposit owners atomically', t => {
+  const { db, warehouse, chest } = fixture(t)
+  const source = chest(1, [])
+  db.markSlotLedgerPending(source.chestId, { ownerByKey: { [stone.itemKey]: 'owner' } }, 'bot-a')
+  db.markSlotLedgerPending(source.chestId, { ownerByKey: { [stone.itemKey]: 'other' } }, 'bot-b')
+  assert.throws(() => warehouse.replaceSyncedChestSlots(source.chestId, [{ ...stone, slot: 0, amount: 5 }]))
+  assert.equal(db.getBalance('owner', stone.itemKey), 0)
+  assert.equal(db.getBalance('other', stone.itemKey), 0)
+  assert.equal(db.listSlotLedgerPending().length, 2)
+})
+
+test('fixed-destination deposit can use an empty slot beside another owner same-key stack', t => {
+  const { warehouse, chest } = fixture(t)
+  const source = chest(1, [{ ...stone, slot: 0, amount: 3, ownerUuid: 'other' }])
+  warehouse.currentDepositSpaceByItemKey = () => new Map([[stone.itemKey, { stackSize: 64 }]])
+  assert.equal(warehouse.nextDepositChest(new Set(), { ownerFor: () => 'owner' }), null)
+  const chosen = warehouse.nextDepositChest(new Set(), { ownerFor: () => 'owner', fixedDestinations: true })
+  assert.equal(chosen.chestId, source.chestId)
+  assert.equal(chosen.sameItemFree, 0)
+  assert.equal(chosen.emptySlots, 26)
+})
+
+test('slot-ledger withdrawals refuse missing owner before opening a barrel', async t => {
+  const { warehouse } = fixture(t)
+  warehouse.openContainerAt = async () => assert.fail('must not open')
+  await assert.rejects(warehouse.withdrawAllocationsLocked([{ ...stone, amount: 1 }]), /缺少物品主人/)
+})

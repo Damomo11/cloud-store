@@ -452,6 +452,7 @@ class CraftController {
       withdrawn.push(...(result.withdrawn || []))
       missing.push(...(result.missing || []))
       current = this.ledger.get(current.id) || current
+      current = this.ledger.checkpoint(current.id, current.phase, { ...current.data, held: this.inventory() })
       return result
     }
 
@@ -1168,6 +1169,8 @@ class CraftController {
 
   async depositReturn (operation, check, { warehouseLockHeld = false } = {}) {
     const deposited = await this.warehouse.depositAllPossible({
+      // 格子账下东西落进谁名下的格子就记谁的账：合成成品和剩下的原料都是这位主人的。
+      ownerUuid: operation.owner.uuid,
       // Ordinary returns acquire short barrel-selection locks. Recovery already
       // holds the global lock across reconciliation: do not acquire it twice.
       barrelLease: true,
@@ -1411,7 +1414,8 @@ class CraftController {
     const chest = chests.find(value => value.chestId === chestId)
     if (!chest) throw new Error('合成回库待复核的木桶未登记，无法核对本次转移。')
     check()
-    await this.warehouse.refreshUnconfirmedCraftReturn(chest)
+    // 回库时东西是记在合成主人名下的，复核重读这个桶时也要带上主人，新出现的成品才会记到它名下。
+    await this.warehouse.refreshUnconfirmedCraftReturn(chest, { cause: 'return', owner: operation.owner.uuid })
     check()
     if (expectedTotals !== null && (this.hasInventoryResidue() || !same(this.physicalTotals(), expectedTotals))) {
       throw Object.assign(new Error('合成回库复核未能确认背包已清空且实物总量一致。'), { uncertainTransfer: true })
@@ -1443,6 +1447,9 @@ class CraftController {
     await this.assertSettledResidue(check)
     check()
     await this.warehouse.goHomeIfAway()
+    check()
+    const pendingChestIds = operation.data.pendingReturnChestId == null ? [] : [operation.data.pendingReturnChestId]
+    await this.warehouse.reconcilePendingSlotLedger?.({ excludeChestIds: pendingChestIds })
     check()
     const chests = this.db.listChests()
     if (!chests.length) throw new Error('恢复没有可用的入库木桶；请先登记可用容器。')
@@ -1590,7 +1597,8 @@ class CraftController {
                 pending: null, progress: nextProgress, physicalTotals: actual
               })
           } else {
-            operation = this.ledger.confirm(operation.id, pending.stepId, pending.expectedConsumed, intent.observed, {
+            operation = this.ledger.confirm(operation.id, pending.stepId, pending.expectedConsumed,
+              pending.recoveryProduced || difference(intent.observed, difference(pending.before, pending.expectedConsumed)), {
               ...operation.data, before: pending.before, after: intent.observed, held: [], pending: null,
               progress: nextProgress, physicalTotals: actual, recovery: true
             })
@@ -1613,7 +1621,8 @@ class CraftController {
     this.ledger.transaction(() => {
       if (conversion) {
         operation = this.ledger.checkpoint(operation.id, 'crafting', { ...operation.data, held: pending.before, pending })
-        operation = this.ledger.confirm(operation.id, pending.stepId, pending.expectedConsumed, intent.observed, {
+        operation = this.ledger.confirm(operation.id, pending.stepId, pending.expectedConsumed,
+          pending.recoveryProduced || difference(intent.observed, difference(pending.before, pending.expectedConsumed)), {
           ...operation.data, before: pending.before, after: intent.observed, held: [], pending: null,
           physicalTotals: actual, recovery: true
         })

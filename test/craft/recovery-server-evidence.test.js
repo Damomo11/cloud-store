@@ -98,6 +98,27 @@ function fixture (options = {}) {
   }
 }
 
+test('slot-ledger recovery keeps unconsumed inputs out of produced deltas', async () => {
+  const f = fixture({ inputItems: [{ name: 'oak_planks', count: 4 }],
+    observedItems: [{ name: 'oak_planks', count: 2 }, { name: 'stick', count: 4 }] })
+  try {
+    const operation = f.ledger.get('craft:server-evidence')
+    const consumed = [{ ...f.before[0], amount: 2 }]
+    f.ledger.checkpoint(operation.id, 'crafting', { ...operation.data, pending: {
+      ...operation.data.pending, expectedConsumed: consumed, triggers: 1, progressBefore: { stepIndex: 0, nextTrigger: 0 }
+    } })
+    f.db.adjustBalance('alice', f.before[0].itemKey, -4)
+    const replace = f.db.replaceChestSlots.bind(f.db)
+    f.db.replaceChestSlots = (chestId, slots) => replace(chestId, slots, { owner: 'alice', cause: 'return' })
+    assert.equal((await f.controller.recover()).status, 'recovered')
+    assert.equal(f.confirmed(), 1)
+    assert.equal(f.db.getBalance('alice', f.before[0].itemKey), 2)
+    assert.equal(f.db.getBalance('alice', f.products[0].itemKey), 4)
+    const batch = f.db.db.prepare('SELECT produced_json AS produced FROM craft_batches').get()
+    assert.deepEqual(JSON.parse(batch.produced).map(item => [item.itemKey, item.amount]), f.products.map(item => [item.itemKey, item.amount]))
+  } finally { f.close() }
+})
+
 test('recovery parks the backpack first, then confirms the interrupted conversion exactly once', async () => {
   const f = fixture({})
   try {

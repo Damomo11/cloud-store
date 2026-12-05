@@ -2292,12 +2292,14 @@ class CloudStoreWebServer {
     const delta = action === 'add' ? amount : action === 'subtract' ? -Math.min(amount, current) : amount - current
     if (delta === 0) return { ok: true, message: '数量没有变化。' }
 
-    const changed = [{ ...item, amount: Math.abs(delta) }]
+    let after = current
     this.db.transaction(() => {
       this.db.adjustBalance(ownerUuid, itemKey, delta)
-      this.db.addTransaction(`web_admin_${action}`, 'ok', ownerUuid, this.db.ownerLabel(ownerUuid), changed, `admin=${user.username}; action=${action}; item=${itemKey}; amount=${amount}`)
+      after = this.db.getBalance(ownerUuid, itemKey)
+      const changed = [{ ...item, amount: Math.abs(after - current) }]
+      if (changed[0].amount) this.db.addTransaction(`web_admin_${action}`, 'ok', ownerUuid, this.db.ownerLabel(ownerUuid), changed, `admin=${user.username}; action=${action}; item=${itemKey}; amount=${amount}; actual=${changed[0].amount}`)
     })
-    return { ok: true, message: `已更新 ${this.db.ownerLabel(ownerUuid)} 的 ${item.displayName}：${current} -> ${current + delta}。` }
+    return { ok: true, message: `已更新 ${this.db.ownerLabel(ownerUuid)} 的 ${item.displayName}：${current} -> ${after}。` }
   }
 
   apiAdminTransfer (session, body) {
@@ -2315,14 +2317,14 @@ class CloudStoreWebServer {
     const current = this.db.getBalance(fromOwnerUuid, itemKey)
     const movedAmount = Math.min(current, amount)
     if (movedAmount <= 0) throw new Error('原归属没有这个物品。')
-    const moved = [{ ...item, amount: movedAmount }]
+    let total = 0
     this.db.transaction(() => {
-      this.db.adjustBalance(fromOwnerUuid, itemKey, -movedAmount)
-      this.db.adjustBalance(toOwnerUuid, itemKey, movedAmount)
+      total = this.db.transferBalance(fromOwnerUuid, toOwnerUuid, itemKey, movedAmount).total
+      const moved = [{ ...item, amount: total }]
       this.db.addTransaction('web_admin_transfer_out', 'ok', fromOwnerUuid, this.db.ownerLabel(fromOwnerUuid), moved, `admin=${user.username}; to=${toOwnerUuid}`)
       this.db.addTransaction('web_admin_transfer_in', 'ok', toOwnerUuid, this.db.ownerLabel(toOwnerUuid), moved, `admin=${user.username}; from=${fromOwnerUuid}`)
     })
-    return { ok: true, message: `已转移 ${item.displayName} x${movedAmount}：${this.db.ownerLabel(fromOwnerUuid)} -> ${this.db.ownerLabel(toOwnerUuid)}。` }
+    return { ok: true, message: `已转移 ${item.displayName} x${total}：${this.db.ownerLabel(fromOwnerUuid)} -> ${this.db.ownerLabel(toOwnerUuid)}。` }
   }
 
   apiAdminTransferMany (body, user) {
@@ -2341,16 +2343,16 @@ class CloudStoreWebServer {
       return { fromOwnerUuid, itemKey, amount, item }
     })
     if (!requested.length) throw new Error('没有待转账物品。')
+    let total = 0
     this.db.transaction(() => {
       for (const row of requested) {
-        const moved = [{ ...row.item, amount: row.amount }]
-        this.db.adjustBalance(row.fromOwnerUuid, row.itemKey, -row.amount)
-        this.db.adjustBalance(toOwnerUuid, row.itemKey, row.amount)
+        const movedAmount = this.db.transferBalance(row.fromOwnerUuid, toOwnerUuid, row.itemKey, row.amount).total
+        total += movedAmount
+        const moved = [{ ...row.item, amount: movedAmount }]
         this.db.addTransaction('web_admin_transfer_out', 'ok', row.fromOwnerUuid, this.db.ownerLabel(row.fromOwnerUuid), moved, `admin=${user.username}; to=${toOwnerUuid}`)
         this.db.addTransaction('web_admin_transfer_in', 'ok', toOwnerUuid, this.db.ownerLabel(toOwnerUuid), moved, `admin=${user.username}; from=${row.fromOwnerUuid}`)
       }
     })
-    const total = requested.reduce((sum, row) => sum + row.amount, 0)
     return { ok: true, message: `已向 ${this.db.ownerLabel(toOwnerUuid)} 转账 ${requested.length} 种、共 ${total} 个物品。` }
   }
 
@@ -2450,9 +2452,14 @@ class CloudStoreWebServer {
     }
 
     const changed = [{ ...item, amount }]
+    let deducted = 0
     this.db.transaction(() => {
+      // 格子账下实物不动；无法按整格精确划转时由账本拒绝。
       this.db.adjustBalance(row.ownerUuid, row.itemKey, -amount)
-      this.db.addTransaction('web_admin_mismatch_deduct', 'ok', row.ownerUuid, this.db.ownerLabel(row.ownerUuid), changed, `admin=${user.username}; mismatch=${row.kind}; id=${row.id}; deduct=${amount}`)
+      deducted = current - this.db.getBalance(row.ownerUuid, row.itemKey)
+      if (deducted <= 0) throw new Error('库存没有减少，保留异常记录等待核对。')
+      changed[0].amount = deducted
+      this.db.addTransaction('web_admin_mismatch_deduct', 'ok', row.ownerUuid, this.db.ownerLabel(row.ownerUuid), changed, `admin=${user.username}; mismatch=${row.kind}; id=${row.id}; deduct=${deducted}`)
       this.db.db.prepare(`
         UPDATE inventory_mismatches
         SET status = 'resolved',
@@ -2463,9 +2470,9 @@ class CloudStoreWebServer {
               ELSE note || '；' || ?
             END
         WHERE id = ?
-      `).run(adjusted + amount, `Web已扣除账本库存 x${amount}`, `Web已扣除账本库存 x${amount}`, id)
+      `).run(adjusted + deducted, `Web已扣除账本库存 x${deducted}`, `Web已扣除账本库存 x${deducted}`, id)
     })
-    return `已扣除 ${this.db.ownerLabel(row.ownerUuid)} 的 ${row.displayName || row.itemId} x${amount}，异常已处理。`
+    return `已扣除 ${this.db.ownerLabel(row.ownerUuid)} 的 ${row.displayName || row.itemId} x${deducted}，异常已处理。`
   }
 
   apiAdminMismatchResolve (session, body) {
@@ -2492,6 +2499,7 @@ class CloudStoreWebServer {
     if (amount <= 0) throw new Error('异常数量无效。')
     const item = this.db.getItemByKey(row.itemKey) || this.db.rowToItem(row)
     const sourceOwnerUuid = row.ownerUuid || this.db.momoOwner || this.config.momoOwner
+    let transferred = 0
     this.db.transaction(() => {
       this.db.upsertItem(item)
       if (sourceOwnerUuid !== targetOwnerUuid) {
@@ -2499,20 +2507,23 @@ class CloudStoreWebServer {
         if (sourceBalance < amount) {
           throw new Error(`${this.db.ownerLabel(sourceOwnerUuid)} 的 ${row.displayName || row.itemId} 仅剩 x${sourceBalance}，不足以转入 x${amount}。请重新同步库存异常。`)
         }
-        this.db.adjustBalance(sourceOwnerUuid, row.itemKey, -amount)
-        this.db.adjustBalance(targetOwnerUuid, row.itemKey, amount)
-        this.db.addTransaction('web_admin_mismatch_transfer_out', 'ok', sourceOwnerUuid, this.db.ownerLabel(sourceOwnerUuid), [{ ...item, amount }], `mismatch #${row.id}; admin=${user.username}; to=${targetOwnerUuid}`)
+        // 多余物品在桶里是整格的：整格从来源主人划给目标主人（实物不动）。
+        transferred = this.db.transferBalance(sourceOwnerUuid, targetOwnerUuid, row.itemKey, amount).total
+        this.db.addTransaction('web_admin_mismatch_transfer_out', 'ok', sourceOwnerUuid, this.db.ownerLabel(sourceOwnerUuid), [{ ...item, amount: transferred }], `mismatch #${row.id}; admin=${user.username}; to=${targetOwnerUuid}`)
       }
-      this.db.addTransaction('web_admin_mismatch_transfer', 'ok', targetOwnerUuid, this.db.ownerLabel(targetOwnerUuid), [{ ...item, amount }], `mismatch #${row.id}; admin=${user.username}; source=physical_extra`)
+      if (transferred > 0) this.db.addTransaction('web_admin_mismatch_transfer', 'ok', targetOwnerUuid, this.db.ownerLabel(targetOwnerUuid), [{ ...item, amount: transferred }], `mismatch #${row.id}; admin=${user.username}; source=physical_extra`)
+      const note = transferred > 0 ? `Web已转入目标库存 x${transferred}` : 'Web确认物品已属于目标库存，无需转账'
       this.db.db.prepare(`
         UPDATE inventory_mismatches
         SET status = 'resolved', resolved_at = CURRENT_TIMESTAMP,
             owner_uuid = ?, username = ?,
             note = CASE WHEN note = '' THEN ? ELSE note || '；' || ? END
         WHERE id = ?
-      `).run(targetOwnerUuid, this.db.ownerLabel(targetOwnerUuid), `Web已转入目标库存 x${amount}`, `Web已转入目标库存 x${amount}`, id)
+      `).run(targetOwnerUuid, this.db.ownerLabel(targetOwnerUuid), note, note, id)
     })
-    return `已把多余的 ${row.displayName || row.itemId} x${amount} 转入 ${this.db.ownerLabel(targetOwnerUuid)}。`
+    return transferred > 0
+      ? `已把多余的 ${row.displayName || row.itemId} x${transferred} 转入 ${this.db.ownerLabel(targetOwnerUuid)}。`
+      : `这些 ${row.displayName || row.itemId} 已属于 ${this.db.ownerLabel(targetOwnerUuid)}，无需转账，异常已关闭。`
   }
 
   resolveAdminOwnerArgument (value) {

@@ -283,17 +283,7 @@ class CraftLedger {
   }
 
   getCraftAvailableItems (ownerUuid) {
-    return this.db.db.prepare(`
-      SELECT b.owner_uuid AS ownerUuid, b.item_key AS itemKey,
-             b.amount - COALESCE((SELECT SUM(r.amount) FROM inventory_reservations r
-               WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) AS amount,
-             i.item_id AS itemId, i.display_name AS displayName,
-             i.nbt_json AS nbtJson, i.meta_json AS metaJson
-      FROM balances b JOIN items i ON i.item_key = b.item_key
-      WHERE b.owner_uuid = ? AND b.amount - COALESCE((SELECT SUM(r.amount)
-        FROM inventory_reservations r WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) > 0
-      ORDER BY i.item_id, i.created_at
-    `).all(String(ownerUuid || ''))
+    return this.db.getCraftAvailableItems(ownerUuid)
   }
 
   getCraftAvailableRows (ownerUuid) {
@@ -501,20 +491,19 @@ class CraftLedger {
       }
       const expectedAfter = this.computeAfter(before, consumed, produced)
       if (!equalItems(after, expectedAfter)) throw new Error('craft after snapshot does not match conversion')
+      // Physical takes/returns already update balances. Keep logical reservation
+      // coverage for conversion validation; availability excludes off-chest stock.
       const reservation = new Map(this.listCraftReservations(operationId).map(row => [row.itemKey, row.amount]))
       for (const next of consumed) {
         if ((reservation.get(next.itemKey) || 0) < next.amount) throw new Error(`craft consumption exceeds reservation: ${next.itemKey}`)
-        if (this.db.getBalance(operation.owner.uuid, next.itemKey) < next.amount) throw new Error(`craft consumption exceeds balance: ${next.itemKey}`)
       }
       for (const next of consumed) {
         this.db.upsertItem(next)
-        this.db.adjustBalance(operation.owner.uuid, next.itemKey, -next.amount)
         this.adjustReservation(operationId, operation.owner.uuid, next.itemKey, -next.amount)
         this.recordCraftTransaction(operation, 'craft_consume', `${operationId}:${batchKey}:consume`, next)
       }
       for (const next of produced) {
         this.db.upsertItem(next)
-        this.db.adjustBalance(operation.owner.uuid, next.itemKey, next.amount)
         this.adjustReservation(operationId, operation.owner.uuid, next.itemKey, next.amount)
         this.recordCraftTransaction(operation, 'craft_produce', `${operationId}:${batchKey}:produce`, next)
       }
