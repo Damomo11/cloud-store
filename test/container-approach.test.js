@@ -126,6 +126,23 @@ test('unloaded support, body and target remain unknown without needing intermedi
   assert.equal(f.warehouse.isStandable(new Vec3(3, 64, 0)), false)
 })
 
+test('fallback interaction range keeps legacy lower-floor barrels reachable', () => {
+  const f = fixture({ origin: new Vec3(2.5, 64, 0.5) })
+  const block = f.put('barrel', 0, 60, 0)
+  const chest = { x: 0, y: 60, z: 0, blockName: 'barrel', chestId: '0,60,0' }
+  const approach = f.warehouse.resolveContainerApproach(chest, { currentOnly: true })
+  assert.equal(approach.status, 'ready')
+  assert.equal(approach.click.blockPosition.toString(), block.position.toString())
+})
+
+test('live block interaction attributes are not capped at six blocks', () => {
+  const f = fixture({ origin: new Vec3(2.5, 64, 0.5) })
+  f.bot.entity.attributes = { 'minecraft:block_interaction_range': { value: 8 } }
+  f.put('barrel', 0, 58, 0)
+  const chest = { x: 0, y: 58, z: 0, blockName: 'barrel', chestId: '0,58,0' }
+  assert.equal(f.warehouse.resolveContainerApproach(chest, { currentOnly: true }).status, 'ready')
+})
+
 test('a wall does not prevent in-range opening, but distance and body clearance still apply', async () => {
   const f = fixture({ origin: new Vec3(3.5, 64, 0.5) })
   f.put('stone', 1, 64, 0)

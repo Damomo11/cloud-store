@@ -140,6 +140,7 @@ function surfacesAt (ctx, grid) {
 }
 
 function blockReach (bot) {
+  const maxReach = 64
   for (const [name, attribute] of Object.entries(bot.entity?.attributes || {})) {
     if (!/^(?:minecraft:)?(?:(?:player|generic)\.)?block_interaction_range$/.test(name)) continue
     let reach = Number(attribute?.value ?? attribute)
@@ -149,9 +150,12 @@ function blockReach (bot) {
     const base = reach
     for (const modifier of modifiers) if (Number(modifier.operation) === 1 && Number.isFinite(Number(modifier.amount))) reach += base * Number(modifier.amount)
     for (const modifier of modifiers) if (Number(modifier.operation) === 2 && Number.isFinite(Number(modifier.amount))) reach *= 1 + Number(modifier.amount)
-    return Math.max(0, Math.min(6, reach))
+    return Math.max(0, Math.min(maxReach, reach))
   }
-  return 4.5
+  // Older Mineflayer versions may not expose the live attribute yet. The old
+  // bot successfully opened this warehouse's lower barrels from the floor,
+  // so 6 is the compatible fallback instead of rejecting them at 4.5.
+  return 6
 }
 
 function clickFrom (ctx, block, position) {
