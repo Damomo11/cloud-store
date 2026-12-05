@@ -799,7 +799,13 @@ class Warehouse {
         await sleep(Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250)))
       }
       this.noteChestMutation(chest.chestId)
-      this.db.replaceChestSlots(chest.chestId, snapshot.chestSlots, context)
+      // 整桶已按服务端实物重读，和 refreshChestSnapshot 一样在同一次事务里了结本机器人
+      // 在这个桶上的待确认记录；留着的话，同一次恢复里下一次回库会为它再开一次桶。
+      this.db.transaction(() => {
+        const changes = this.db.replaceChestSlots(chest.chestId, snapshot.chestSlots, context)
+        this.db.clearSlotLedgerPending?.(chest.chestId, this.botId)
+        return changes
+      })
     } catch (error) {
       error.uncertainTransfer = true
       throw error
