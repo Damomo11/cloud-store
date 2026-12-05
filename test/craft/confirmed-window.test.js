@@ -170,8 +170,12 @@ function serverFixture (target, triggers, options = {}) {
   const cells = recipe.inShape
     ? recipe.inShape.flatMap((row, y) => row.flatMap((value, x) => value.id >= 0 ? [{ slot: 1 + x + width * y, id: value.id }] : []))
     : recipe.ingredients.map((value, index) => ({ slot: width * width - index, id: value.id }))
-  const counts = new Map()
-  for (const cell of cells) counts.set(cell.id, (counts.get(cell.id) || 0) + 1)
+  // A declared mix supplies per-trigger cell counts per material instead of
+  // the recipe's own single ingredient (4 oak and 4 spruce planks for a chest).
+  const counts = options.materials
+    ? new Map(options.materials.map(material => [registry.itemsByName[material.name].id, material.count]))
+    : new Map()
+  if (!options.materials) for (const cell of cells) counts.set(cell.id, (counts.get(cell.id) || 0) + 1)
   const step = { requiresTable: recipe.requiresTable, result: { name: target, count: recipe.result.count },
     inputs: [...counts].map(([id, count]) => ({ names: [registry.items[id].name], count })) }
   const bot = new EventEmitter()
@@ -208,7 +212,12 @@ function serverFixture (target, triggers, options = {}) {
   }
   const content = () => ({ windowId: menu.id, stateId: ++stateId,
     items: menu.slots.map(value => Item.toNotch(copy(value))), carriedItem: Item.toNotch(copy(menu.selectedItem)) })
-  const matches = () => cells.every(cell => menu.slots[cell.slot]?.type === cell.id) &&
+  // Vanilla tag rule: with taggedPlanks a plank cell of the recipe accepts any
+  // plank material; every other cell must hold exactly the recipe ingredient.
+  const accepts = (cell, value) => Boolean(value) && (options.taggedPlanks && registry.items[cell.id].name.endsWith('_planks')
+    ? /^[a-z0-9_]+_planks$/.test(registry.items[value.type]?.name || '')
+    : value.type === cell.id)
+  const matches = () => cells.every(cell => accepts(cell, menu.slots[cell.slot])) &&
     menu.slots.slice(1, width * width + 1).every((value, index) => !value || cells.some(cell => cell.slot === index + 1))
   const result = () => menu.updateSlot(0, matches() ? new Item(recipe.result.id, recipe.result.count) : null)
   const add = value => {
@@ -490,6 +499,29 @@ test('confirmed crafting preserves component identity through partial-stack spli
   assert.deepEqual(result.produced.map(value => [value.itemId, value.amount]), [['minecraft:piston', 36]])
   assert.equal(f.shifts, 1)
 })
+
+for (const [target, materials, grid, expected] of [
+  ['chest', [{ name: 'spruce_planks', count: 4 }, { name: 'oak_planks', count: 4 }],
+    ['spruce_planks', 'spruce_planks', 'spruce_planks', 'spruce_planks', null, 'oak_planks', 'oak_planks', 'oak_planks', 'oak_planks'],
+    [['minecraft:chest', 1]]],
+  ['stick', [{ name: 'oak_planks', count: 1 }, { name: 'spruce_planks', count: 1 }],
+    ['oak_planks', null, 'spruce_planks', null],
+    [['minecraft:stick', 4]]]
+]) {
+  test(`single confirmed ${target} trigger places each plank cell from its declared material`, async t => {
+    // The independent server accepts any plank in a plank cell, as the vanilla
+    // tag does, and refuses to craft from any other grid.
+    const f = serverFixture(target, 1, { materials, taggedPlanks: true })
+    t.after(f.close)
+    const result = await f.executor.execute({ step: f.step, triggers: 1 })
+    assert.deepEqual(result.produced.map(value => [value.itemId, value.amount]).sort(), expected)
+    assert.deepEqual(f.totals(), expected)
+    assert.equal(f.shifts, 1)
+    const shift = f.clicks.find(click => click.slot === 0 && click.mode === 1)
+    assert.deepEqual(shift.grid.map(value => value?.name || null), grid)
+    assert.equal(f.bot.inventory.selectedItem, null)
+  })
+}
 
 test('crafting stops without another click when the server never confirms a window action', async t => {
   const f = serverFixture('piston', 100, { noConfirmation: true })

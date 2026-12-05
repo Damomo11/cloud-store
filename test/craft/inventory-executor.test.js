@@ -1578,3 +1578,100 @@ test('recipe preview failure logs requested step, observed inventory, and candid
   assert.deepEqual(failure.details.inventory, [['minecraft:oak_planks', 2]])
   assert.equal(failure.details.candidates[0].rejection, 'table_requirement_mismatch')
 })
+
+const mixedPlankChestStep = {
+  requiresTable: true,
+  result: { name: 'chest', count: 1 },
+  inputs: [{ names: ['spruce_planks'], count: 4 }, { names: ['oak_planks'], count: 4 }]
+}
+
+// Records the crafting grid (item names, null for an empty cell) at every
+// result shift-click, before the simulated server consumes it.
+function recordShiftGrids (f, cells) {
+  const grids = []
+  const click = f.bot.clickWindow
+  f.bot.clickWindow = async (slot, mouseButton, mode) => {
+    if (mode === 1 && slot === 0) {
+      const window = f.bot.currentWindow || f.bot.inventory
+      grids.push(window.slots.slice(1, 1 + cells).map(value => value && registry.items[value.type].name))
+    }
+    await click(slot, mouseButton, mode)
+  }
+  return grids
+}
+
+test('3x3 mixed planks batch keeps one material per cell across a multi-trigger wave', async () => {
+  const f = proportionalFixture([item('oak_planks', 8), item('spruce_planks', 8)], [item('chest', 2)], mixedPlankChestStep, { triggers: 2 })
+  const grids = recordShiftGrids(f, 9)
+  const result = await f.executor.execute({ step: mixedPlankChestStep, triggers: 2 })
+  assert.deepEqual(amounts(result.produced), [['minecraft:chest', 2]])
+  assert.deepEqual(amounts(result.consumed), [['minecraft:oak_planks', 8], ['minecraft:spruce_planks', 8]])
+  assert.equal(f.calls.some(call => Array.isArray(call) && call[0] === 'craft'), false)
+  // Recipe cells take the declared materials in declared order; the window,
+  // the wave and the result confirmation are the same as with one material.
+  assert.deepEqual(grids, [[
+    'spruce_planks', 'spruce_planks', 'spruce_planks',
+    'spruce_planks', null, 'oak_planks',
+    'oak_planks', 'oak_planks', 'oak_planks'
+  ]])
+  assert.deepEqual(f.clicks.find(click => click.slot === 0 && click.mode === 1).grid, [2, 2, 2, 2, 0, 2, 2, 2, 2])
+  // The same stack layout with one material needs the same window clicks.
+  const single = { ...mixedPlankChestStep, inputs: [{ names: ['oak_planks'], count: 8 }] }
+  const alike = proportionalFixture([item('oak_planks', 8), item('oak_planks', 8)], [item('chest', 2)], single, { triggers: 2 })
+  await alike.executor.execute({ step: single, triggers: 2 })
+  assert.equal(f.clicks.length, alike.clicks.length)
+})
+
+test('2x2 mixed planks batch places one declared material in each stick cell', async () => {
+  const step = { requiresTable: false, result: { name: 'stick', count: 4 },
+    inputs: [{ names: ['oak_planks'], count: 1 }, { names: ['spruce_planks'], count: 1 }] }
+  const f = proportionalFixture([item('oak_planks', 2), item('spruce_planks', 2)], [item('stick', 8)], step, { triggers: 2 })
+  const grids = recordShiftGrids(f, 4)
+  const result = await f.executor.execute({ step, triggers: 2 })
+  assert.deepEqual(amounts(result.produced), [['minecraft:stick', 8]])
+  assert.deepEqual(grids, [['oak_planks', null, 'spruce_planks', null]])
+  const single = { ...step, inputs: [{ names: ['oak_planks'], count: 2 }] }
+  const alike = proportionalFixture([item('oak_planks', 2), item('oak_planks', 2)], [item('stick', 8)], single, { triggers: 2 })
+  await alike.executor.execute({ step: single, triggers: 2 })
+  assert.equal(f.clicks.length, alike.clicks.length)
+})
+
+test('native crafting adapts a plank recipe to several declared materials', async () => {
+  const f = fixture([item('oak_planks', 4), item('spruce_planks', 4)], [item('chest', 1)])
+  const result = await f.executor.execute({ step: mixedPlankChestStep })
+  assert.deepEqual(amounts(result.produced), [['minecraft:chest', 1]])
+  const chosen = f.calls.find(call => Array.isArray(call) && call[0] === 'craft')[1]
+  const cells = chosen.inShape.flat().filter(value => value.id !== -1).map(value => registry.items[value.id].name)
+  assert.deepEqual(cells, ['spruce_planks', 'spruce_planks', 'spruce_planks', 'spruce_planks',
+    'oak_planks', 'oak_planks', 'oak_planks', 'oak_planks'])
+  assert.deepEqual(withStandardRecipeOutputs(registry, chosen).delta.map(value => [registry.items[value.id].name, value.count]),
+    [['spruce_planks', -4], ['oak_planks', -4], ['chest', 1]])
+})
+
+test('each declared material owns exactly its share of the recipe cells', async () => {
+  const step = { ...mixedPlankChestStep, inputs: [
+    { names: ['birch_planks'], count: 2 }, { names: ['oak_planks'], count: 4 }, { names: ['spruce_planks'], count: 2 }] }
+  const f = fixture([item('oak_planks', 4), item('spruce_planks', 2), item('birch_planks', 2)], [item('chest', 1)])
+  await f.executor.execute({ step })
+  const chosen = f.calls.find(call => Array.isArray(call) && call[0] === 'craft')[1]
+  assert.deepEqual(chosen.inShape.flat().filter(value => value.id !== -1).map(value => registry.items[value.id].name), [
+    'birch_planks', 'birch_planks', 'oak_planks',
+    'oak_planks', 'oak_planks',
+    'oak_planks', 'spruce_planks', 'spruce_planks'
+  ])
+})
+
+test('a declaration that does not cover every tagged cell is still rejected before crafting', () => {
+  const step = { ...mixedPlankChestStep, inputs: [{ names: ['oak_planks'], count: 4 }, { names: ['spruce_planks'], count: 3 }] }
+  const f = fixture([item('oak_planks', 4), item('spruce_planks', 3)], [])
+  assert.throws(() => f.executor.preview(step), /no standard recipe matches/)
+  const failure = f.debugEvents.find(entry => entry.event === 'executor.recipe_selection_failed')
+  assert.equal(failure.details.candidates[0].rejection, 'ingredient_mismatch')
+})
+
+test('ingredient families other than planks still need one concrete item', () => {
+  const step = { requiresTable: true, result: { name: 'tnt', count: 1 },
+    inputs: [{ names: ['gunpowder'], count: 5 }, { names: ['sand'], count: 2 }, { names: ['red_sand'], count: 2 }] }
+  const f = fixture([item('gunpowder', 5), item('sand', 2), item('red_sand', 2)], [])
+  assert.throws(() => f.executor.preview(step), /no standard recipe matches/)
+})

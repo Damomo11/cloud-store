@@ -213,33 +213,74 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
   // member of an item tag (for example oak planks), while the planner may have
   // reserved another member (for example cherry planks). Keep this equivalence
   // deliberately narrow: only the vanilla planks family is interchangeable.
+  // A family declared with several members (4 oak and 4 spruce planks for a
+  // chest) shares that family's recipe cells: each member owns its declared
+  // per-trigger cell count, taken in declared order, so a cell still holds one
+  // material and the amounts stay comparable by family.
   function ingredientFamily (id) {
     const name = registry.items[id]?.name
     return name && /^[a-z0-9_]+_planks$/.test(name) ? 'minecraft:planks' : `minecraft:item:${id}`
   }
 
-  function normalizeRecipeVariants (recipe, declaredInputs) {
+  function normalizeRecipeVariants (recipe, declaredInputs, triggers = 1) {
+    const idOf = input => input.id ?? input.type
     const declaredByFamily = new Map()
     for (const input of declaredInputs) {
-      const family = ingredientFamily(input.id ?? input.type)
+      const family = ingredientFamily(idOf(input))
       const ids = declaredByFamily.get(family) || new Set()
-      ids.add(input.id ?? input.type)
+      ids.add(idOf(input))
       declaredByFamily.set(family, ids)
     }
+    const recipeCells = recipe.inShape?.flat() || recipe.ingredients || []
     const recipeInputFamilies = new Set()
-    for (const value of recipe.inShape?.flat() || recipe.ingredients || []) {
+    for (const value of recipeCells) {
       if (validItem(value)) recipeInputFamilies.add(ingredientFamily(value.id))
     }
+    const ownersByFamily = new Map()
+    for (const [family, ids] of declaredByFamily) {
+      if (ids.size < 2) continue
+      const owners = []
+      for (const input of declaredInputs) {
+        if (ingredientFamily(idOf(input)) !== family) continue
+        const cells = input.amount / triggers
+        if (!Number.isSafeInteger(cells) || cells <= 0) return recipe
+        for (let index = 0; index < cells; index++) owners.push(idOf(input))
+      }
+      const familyCells = recipeCells.filter(value => validItem(value) && ingredientFamily(value.id) === family).length
+      const consumed = (recipe.delta || []).reduce((total, value) =>
+        validItem(value) && value.count < 0 && ingredientFamily(value.id) === family ? total - value.count : total, 0)
+      // A declaration that does not cover exactly this family's cells is not a
+      // mix; leave the recipe untouched so the amount checks reject it.
+      if (owners.length !== familyCells || owners.length !== consumed) return recipe
+      ownersByFamily.set(family, owners)
+    }
+    let cursor = new Map()
     const replace = value => {
       if (!validItem(value)) return value
-      const ids = declaredByFamily.get(ingredientFamily(value.id))
+      const family = ingredientFamily(value.id)
+      const owners = ownersByFamily.get(family)
+      if (owners) {
+        const index = cursor.get(family) || 0
+        cursor.set(family, index + 1)
+        return { ...value, id: owners[index] }
+      }
+      const ids = declaredByFamily.get(family)
       return ids?.size === 1 ? { ...value, id: ids.values().next().value } : value
     }
     const normalized = { ...recipe }
     if (recipe.inShape) normalized.inShape = recipe.inShape.map(row => row.map(replace))
     if (recipe.ingredients) normalized.ingredients = recipe.ingredients.map(replace)
-    if (recipe.delta) normalized.delta = recipe.delta.map(value =>
-      value.count < 0 && recipeInputFamilies.has(ingredientFamily(value.id)) ? replace(value) : value)
+    if (recipe.delta) {
+      cursor = new Map()
+      normalized.delta = recipe.delta.flatMap(value => {
+        if (!(value.count < 0) || !validItem(value) || !recipeInputFamilies.has(ingredientFamily(value.id))) return [value]
+        // A mixed family consumes a different material per cell; its grouped
+        // consumption entry is split so each cell names its own material.
+        return ownersByFamily.has(ingredientFamily(value.id))
+          ? Array.from({ length: -value.count }, () => replace({ ...value, count: -1 }))
+          : [replace(value)]
+      })
+    }
     return normalized
   }
 
@@ -277,7 +318,7 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
       }
       let executable
       try {
-        executable = withStandardRecipeOutputs(registry, normalizeRecipeVariants(recipe, declared.inputs))
+        executable = withStandardRecipeOutputs(registry, normalizeRecipeVariants(recipe, declared.inputs, declared.triggers))
       } catch (cause) {
         candidates.push({ ...candidate, rejection: 'invalid_standard_recipe', message: cause.message })
         continue
