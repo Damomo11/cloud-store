@@ -14,6 +14,10 @@ function fixture (sources) {
     getBalance: () => 100
   }
   const warehouse = new Warehouse({ entity: { position: { x: 0.5, y: 64, z: 0.5 } }, inventory: { items: () => [] } }, db, {}, config)
+  warehouse.resolveContainerApproach = (chest, { fromPosition = warehouse.bot.entity.position } = {}) => {
+    const position = { x: chest.x + 0.5, y: chest.y, z: chest.z + 0.5 }
+    return { status: 'ready', position, distance: Math.hypot(position.x - fromPosition.x, position.y - fromPosition.y, position.z - fromPosition.z) }
+  }
   return warehouse
 }
 

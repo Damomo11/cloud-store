@@ -6,6 +6,7 @@ const EXACT_ROUTE_STOPS = 10
 const GREEDY_WORK = 1000000
 const NEAREST_WORK = 100000
 const TWO_OPT_WORK = 20000
+const APPROACH_WORK = 20000
 
 function positive (value) {
   const amount = Number(value)
@@ -290,11 +291,161 @@ function routeLength (route, origin) {
   return length
 }
 
-// Exact minimum stops for bounded small pools, then exact Euclidean travel
-// through at most 10 selected stops. Larger routes/pools use bounded heuristics.
-// All unused candidates remain fallbacks.
-function orderWithdrawCandidates (candidates, position = null) {
+// Approach legs are directed: even the next feet position may depend on the
+// previous position. Enumerate bounded prefixes, never merge by subset/last alone.
+function orderByApproach (original, origin, resolveApproach) {
+  const prepared = prepare(original)
+  let best = { route: [], cost: 0, gain: 0, complete: false }
+  let exact = false
+  if (origin && prepared?.rows.length) {
+    const { rows, jobs } = prepared
+    const own = new Float64Array(jobs.length)
+    const claim = new Float64Array(jobs.length)
+    let work = APPROACH_WORK
+    const spend = row => {
+      // Charge scans and coverage updates as well as resolver calls. Preparation
+      // stays linear in the input; all subsequent work shares this one budget.
+      const cost = 1 + 3 * row.capacities.length
+      if (cost > work) {
+        work = 0
+        return false
+      }
+      work -= cost
+      return true
+    }
+    const resolve = (row, from) => {
+      let approach
+      try {
+        approach = resolveApproach
+          ? resolveApproach(row.candidate, { fromPosition: { ...from } })
+          : row.candidate.approach
+      } catch {
+        return null
+      }
+      if (approach?.status !== 'ready') return null
+      const position = positionOf(approach.position)
+      if (!position) return null
+      // Callback distances are authoritative. A supplied fixed feet target has
+      // to be measured again from each projected origin, not its initial origin.
+      const travel = resolveApproach ? approach.distance : distance(from, position)
+      if (!Number.isFinite(travel) || travel < 0) return null
+      return { ...approach, position, distance: travel }
+    }
+    const contribution = row => {
+      let gain = 0
+      let satisfied = 0
+      for (const entry of row.capacities) {
+        const job = jobs[entry.job]
+        const before = coverage(job, own[entry.job], claim[entry.job])
+        const after = coverage(job, own[entry.job] + entry.own, claim[entry.job] + entry.claim)
+        gain += (after - before) / job.target
+        if (!enough(before, job.target) && enough(after, job.target)) satisfied++
+      }
+      return { gain, satisfied }
+    }
+    const add = row => row.capacities.map(entry => {
+      const previous = [entry.job, own[entry.job], claim[entry.job]]
+      own[entry.job] += entry.own
+      claim[entry.job] += entry.claim
+      return previous
+    })
+    const consider = (route, cost, gain, missing) => {
+      const complete = missing === 0
+      const betterCoverage = (complete && !best.complete) || (!complete && !best.complete && gain > best.gain)
+      const sameCoverage = complete === best.complete && (complete || gain === best.gain)
+      const betterRoute = route.length < best.route.length || (route.length === best.route.length && cost < best.cost)
+      if (betterCoverage || (sameCoverage && betterRoute)) best = { route: route.slice(), cost, gain, complete }
+    }
+
+    // Seed a useful prefix even when enumeration is too large or runs out of
+    // budget. Unknown/unreachable legs are never assigned a zero/center cost.
+    const pending = new Set(rows)
+    const greedy = []
+    let current = origin
+    let cost = 0
+    let gain = 0
+    let missing = jobs.length
+    while (pending.size && missing && work > 0) {
+      let next = null
+      for (const row of pending) {
+        if (!spend(row)) break
+        const change = contribution(row)
+        if (!(change.gain > 0)) continue
+        const approach = resolve(row, current)
+        if (!approach || !Number.isFinite(cost + approach.distance)) continue
+        if (!next || change.gain > next.gain ||
+          (change.gain === next.gain && approach.distance < next.approach.distance)) {
+          next = { row, approach, ...change }
+        }
+      }
+      if (!next) break
+      add(next.row)
+      pending.delete(next.row)
+      greedy.push(next)
+      current = next.approach.position
+      cost += next.approach.distance
+      gain += next.gain
+      missing -= next.satisfied
+      consider(greedy, cost, gain, missing)
+    }
+
+    if (rows.length <= EXACT_CANDIDATES && (1 << rows.length) * jobs.length <= EXACT_COVER_WORK) {
+      own.fill(0)
+      claim.fill(0)
+      const visited = new Set()
+      const route = []
+      const visit = (from, cost, gain, missing) => {
+        consider(route, cost, gain, missing)
+        if (!missing || (best.complete && route.length >= best.route.length)) return true
+        for (const row of rows) {
+          if (visited.has(row)) continue
+          if (!spend(row)) return false
+          const approach = resolve(row, from)
+          if (!approach || !Number.isFinite(cost + approach.distance)) continue
+          const change = contribution(row)
+          // A currently redundant stop can still enable a later directed leg.
+          const previous = add(row)
+          visited.add(row)
+          route.push({ row, approach })
+          const finished = visit(approach.position, cost + approach.distance,
+            gain + change.gain, missing - change.satisfied)
+          route.pop()
+          visited.delete(row)
+          for (const [job, oldOwn, oldClaim] of previous) {
+            own[job] = oldOwn
+            claim[job] = oldClaim
+          }
+          if (!finished) return false
+        }
+        return true
+      }
+      exact = visit(origin, 0, 0, jobs.length) && best.complete
+    }
+  }
+  const selected = new Set(best.route.map(entry => entry.row.index))
+  const result = best.route.map(({ row, approach }) => ({ ...row.candidate, approach }))
+  for (let index = 0; index < original.length; index++) {
+    if (!selected.has(index)) result.push(original[index])
+  }
+  Object.defineProperties(result, {
+    exact: { value: exact },
+    optimizedCount: { value: best.route.length }
+  })
+  return result
+}
+
+// Without approach data, retain the legacy fixed-center optimizer and identities.
+// With a synchronous deterministic resolveApproach(candidate, { fromPosition }),
+// or supplied candidate.approach descriptors, only ready legs enter the optimized
+// prefix. Selected clones carry their full chosen approach (feet already centered).
+// Nonenumerable exact/optimizedCount describe this prefix; all other entries stay
+// in original order as unverified fallbacks and must be resolved before execution.
+function orderWithdrawCandidates (candidates, position = null, options = {}) {
   const original = Array.from(candidates || [])
+  const resolveApproach = typeof options?.resolveApproach === 'function' ? options.resolveApproach : null
+  if (resolveApproach || original.some(candidate => candidate?.approach != null)) {
+    return orderByApproach(original, positionOf(position), resolveApproach)
+  }
   const prepared = prepare(original)
   if (!prepared || !prepared.rows.length) return original
   const { jobs, rows } = prepared

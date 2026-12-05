@@ -1,0 +1,334 @@
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const CloudStoreService = require('../src/service')
+const { DEFAULT_CONFIG } = require('../src/config')
+const { planWithdrawSources } = require('../src/withdrawSourcePlan')
+
+function fixture ({ loose = [], boxes = [], slots = [], owners = ['owner'], quick = true, resolve } = {}) {
+  const item = { itemKey: 'stone', itemId: 'minecraft:stone', displayName: '石头', nbtJson: '', metaJson: '' }
+  const calls = { slots: new Map(), reserved: [], events: [] }
+  const owned = (row, owner) => (row.ownerUuid || 'owner') === owner
+  const db = {
+    getOwnerItemsByItemKey: (owner, key) => loose.filter(row => owned(row, owner) && row.itemKey === key),
+    getOwnerItemsByItemId: (owner, id) => loose.filter(row => owned(row, owner) && row.itemId === id),
+    getOwnerShulkersContainingItemKey: (owner, key) => boxes.filter(row => owned(row, owner) && row.containedItemKey === key),
+    getOwnerShulkersContainingItemId: (owner, id) => boxes.filter(row => owned(row, owner) && row.containedItemId === id),
+    listSlotsForItemKey: (key, owner) => {
+      const id = `${owner}|${key}`
+      calls.slots.set(id, (calls.slots.get(id) || 0) + 1)
+      return slots.filter(row => owned(row, owner) && row.itemKey === key).map(row => ({ ...row }))
+    },
+    isQuickShulkerExtractionEnabled: () => quick,
+    reserveInventory: (id, rows) => { calls.events.push('reserve'); calls.reserved.push(...rows) },
+    listCustomWarehousesForPlayer: () => []
+  }
+  const warehouse = {
+    homePosition: { x: 0, y: 0, z: 0 },
+    resolveContainerApproach: resolve || ((chest, { fromPosition }) => {
+      const position = { x: chest.feet ?? chest.x, y: chest.y, z: chest.z }
+      return { status: 'ready', position, distance: Math.hypot(position.x - (fromPosition?.x || 0), position.y, position.z) }
+    }),
+    goHomeIfAway: async () => { calls.events.push('home') }
+  }
+  const catalog = { getDisplayName: id => id, getStackSize: id => id.endsWith('shulker_box') ? 1 : 64 }
+  const service = new CloudStoreService({ username: 'bot', entity: { position: { x: 0, y: 0, z: 0 } } }, db, catalog, warehouse, structuredClone(DEFAULT_CONFIG))
+  service.withdrawSourceOwners = () => owners.map((uuid, index) => ({ uuid, scope: index ? 'custom' : 'personal', vaultName: index ? uuid : '', username: uuid }))
+  const player = { uuid: 'owner', username: 'Owner' }
+  const owner = { uuid: 'owner', scope: 'personal', strictPersonal: true }
+  return { service, item, calls, slots, boxes, loose, player, owner }
+}
+
+function box (key, amount = 64, count = 1, extra = {}) {
+  return { shulkerItemKey: key, shulkerItemId: 'minecraft:shulker_box', shulkerDisplayName: key,
+    shulkerAmount: count, containedItemKey: 'stone', containedItemId: 'minecraft:stone',
+    containedDisplayName: '石头', containedAmount: amount, slotCount: amount === 1728 ? 27 : 1,
+    totalSlotCount: amount === 1728 ? 27 : 1, boxContainedAmount: amount, ...extra }
+}
+
+function slot (key, chestId, x, amount = 1, slotIndex = 0, extra = {}) {
+  return { itemKey: key, chestId, x, y: 0, z: 0, amount, slot: slotIndex, blockName: 'minecraft:barrel', ...extra }
+}
+
+async function runtime (data, requests) {
+  return data.service.refineWithdrawPlanForRequest(data.player, data.owner, requests || [{ ...data.item, amount: 64 }])
+}
+
+test('runtime jointly rejects loose6 plus largest far fingerprint58 for one nearby different box64', async () => {
+  const data = fixture({
+    loose: [{ itemKey: 'stone', itemId: 'minecraft:stone', amount: 6 }],
+    boxes: [box('largest-far', 64, 40), box('near', 64)],
+    slots: [slot('stone', 'loose', 1, 6), slot('largest-far', 'far', 100, 40), slot('near', 'near', 3)]
+  })
+  const plan = await runtime(data)
+  assert.equal(plan.allocations.length, 1)
+  assert.equal(plan.allocations[0].amount, 64)
+  assert.equal(plan.allocations[0].sourceShulkerItemKey, 'near')
+  assert.equal(plan.allocations[0].sourcePlan.sources[0].chestId, 'near')
+  assert.equal(plan.allocations[0].sourcePlan.sources[0].routeIndex, 0)
+  assert.equal(plan.sourceSelection.opens, 2)
+  assert.ok(data.calls.slots.has('owner|largest-far'))
+  assert.ok(data.calls.slots.has('owner|near'))
+})
+
+test('runtime considers every chest for the same fingerprint instead of SQL first row', async () => {
+  const data = fixture({ boxes: [box('box')], slots: [slot('box', 'first-far', 90), slot('box', 'second-near', 2)] })
+  const plan = await runtime(data)
+  assert.equal(plan.allocations[0].sourcePlan.sources[0].chestId, 'second-near')
+})
+
+test('source selection compares actual opening feet, not barrel center', async () => {
+  const data = fixture({ boxes: [box('center-close'), box('feet-close')],
+    slots: [slot('center-close', 'center-close', 1), slot('feet-close', 'feet-close', 20)],
+    resolve: (chest, { fromPosition }) => {
+      const position = { x: chest.chestId === 'center-close' ? 70 : 2, y: 0, z: 0 }
+      return { status: 'ready', position, distance: Math.abs(position.x - (fromPosition?.x || 0)), face: 'north' }
+    } })
+  const plan = await runtime(data)
+  const source = plan.allocations[0].sourcePlan.sources[0]
+  assert.equal(source.chestId, 'feet-close')
+  assert.equal(source.approach.face, 'north')
+  assert.equal(plan.sourceSelection.distance, 2)
+})
+
+test('directed route re-resolves approach from projected previous feet and pins route order', async () => {
+  const seen = []
+  const data = fixture({ loose: [
+    { itemKey: 'stone', itemId: 'minecraft:stone', amount: 64 },
+    { itemKey: 'dirt', itemId: 'minecraft:dirt', amount: 64 }
+  ], slots: [slot('stone', 'a', 1, 64), slot('dirt', 'b', 3, 64)],
+  resolve: (chest, { fromPosition }) => {
+    seen.push([chest.chestId, fromPosition?.x])
+    const x = chest.chestId === 'a' ? 1 : fromPosition?.x === 1 ? 2 : 100
+    return { status: 'ready', position: { x, y: 0, z: 0 }, distance: Math.abs(x - (fromPosition?.x || 0)) }
+  } })
+  const plan = await runtime(data, [{ ...data.item, amount: 64 }, { itemKey: 'dirt', itemId: 'minecraft:dirt', amount: 64 }])
+  assert.equal(plan.sourceSelection.distance, 2)
+  const sources = plan.allocations.flatMap(item => item.sourcePlan.sources).sort((a, b) => a.routeIndex - b.routeIndex)
+  assert.deepEqual(sources.map(source => source.chestId), ['a', 'b'])
+  assert.equal(sources[1].approach.position.x, 2)
+  assert.ok(seen.some(([id, from]) => id === 'b' && from === 1))
+})
+
+test('personal source is retained before a cheaper organization source and exact keys stay exact', async () => {
+  const data = fixture({ owners: ['owner', 'vault:team'],
+    boxes: [box('personal', 64), box('org', 64, 1, { ownerUuid: 'vault:team' }), box('wrong-key', 500, 1, { containedItemKey: 'variant' })],
+    slots: [slot('personal', 'personal', 40), slot('org', 'org', 1, 1, 0, { ownerUuid: 'vault:team' }), slot('wrong-key', 'wrong', 0)] })
+  const plan = await runtime(data)
+  assert.equal(plan.allocations[0].sourceShulkerItemKey, 'personal')
+  assert.equal(plan.allocations[0].ownerUuid, 'owner')
+  assert.equal(plan.allocations[0].itemKey, 'stone')
+  assert.equal(data.calls.slots.has('owner|wrong-key'), false)
+})
+
+test('one mixed physical box cannot independently cover two extraction jobs', async () => {
+  const data = fixture({ boxes: [box('mixed'), box('mixed', 64, 1, { containedItemKey: 'dirt', containedItemId: 'minecraft:dirt' })], slots: [slot('mixed', 'mixed', 1)] })
+  const plan = await runtime(data, [{ ...data.item, amount: 64 }, { itemKey: 'dirt', itemId: 'minecraft:dirt', amount: 64 }])
+  assert.equal(plan.allocations.reduce((sum, item) => sum + item.sourceBoxCount, 0), 1)
+  assert.equal(plan.sourceSelection.covered, 64)
+})
+
+test('source boxes and direct box delivery share a reservation resource', async () => {
+  const data = fixture({ boxes: [box('box')],
+    loose: [{ itemKey: 'box', itemId: 'minecraft:shulker_box', amount: 1 }], slots: [slot('box', 'box', 1)] })
+  const plan = await runtime(data, [{ ...data.item, amount: 64 }, { itemKey: 'box', itemId: 'minecraft:shulker_box', amount: 1 }])
+  const physical = plan.allocations.reduce((sum, item) => sum + (item.reservationAmount || item.amount), 0)
+  assert.equal(physical, 1)
+})
+
+test('full-box 1728 delivery and quick-disabled legacy whole-box semantics survive runtime refinement', async () => {
+  const full = fixture({ boxes: [box('full', 1728)], slots: [slot('full', 'full', 1)] })
+  const plan = await runtime(full, [{ ...full.item, amount: 1728 }])
+  assert.equal(plan.allocations[0].withdrawMode, undefined)
+  assert.equal(plan.allocations[0].coverageAmount, 1728)
+  assert.equal(plan.allocations[0].amount, 1)
+  const legacy = fixture({ quick: false, boxes: [box('partial', 64)], slots: [slot('partial', 'partial', 1)] })
+  const small = await runtime(legacy, [{ ...legacy.item, amount: 10 }])
+  assert.equal(small.allocations[0].withdrawMode, undefined)
+  assert.equal(small.allocations[0].itemKey, 'partial')
+  assert.equal(small.allocations[0].coverageAmount, 10)
+})
+
+test('same barrel multiple loose requests shares one actual open and exact slot budgets', async () => {
+  const data = fixture({ loose: [{ itemKey: 'stone', itemId: 'minecraft:stone', amount: 64 }], slots: [slot('stone', 'shared', 1, 64)] })
+  const plan = await runtime(data, [{ ...data.item, amount: 20 }, { ...data.item, amount: 30 }])
+  assert.equal(plan.sourceSelection.opens, 1)
+  assert.deepEqual(plan.allocations.map(item => item.sourcePlan.sources[0].slots[0].count), [20, 30])
+  assert.equal(data.calls.slots.get('owner|stone'), 1)
+})
+
+test('finalist path preparation re-reads all fingerprints and stale second change fails before moving', async () => {
+  const data = fixture({ boxes: [box('box')], slots: [slot('box', 'box', 1)] })
+  data.service.warehouse.prepareContainerApproach = async () => { data.slots[0].amount++; return { status: 'unknown' } }
+  await assert.rejects(runtime(data), /库存持续变化/)
+  assert.equal(data.calls.reserved.length, 0)
+})
+
+test('pre-reservation revalidation rejects a changed selected physical source', async () => {
+  const data = fixture({ boxes: [box('box')], slots: [slot('box', 'box', 1)] })
+  const plan = await runtime(data)
+  data.slots[0].amount = 0
+  assert.throws(() => data.service.assertWithdrawSourceAvailability(plan, data.player, data.owner, [{ ...data.item, amount: 64 }]), /固定货源已变化/)
+  assert.equal(data.calls.reserved.length, 0)
+})
+
+test('batching slices loose pins and extraction boxes without duplicated physical budgets', () => {
+  const data = fixture()
+  const source = { chestId: 'a', x: 0, y: 0, z: 0, routeIndex: 0, approach: { status: 'ready', position: { x: 0, y: 0, z: 0 } } }
+  const loose = data.service.splitAllocationsIntoInventoryBatches([{ ...data.item, amount: 130,
+    sourcePlan: { sources: [{ ...source, amount: 130, slots: [{ slot: 0, count: 64 }, { slot: 1, count: 64 }, { slot: 2, count: 2 }] }] } }], 1).flat()
+  assert.deepEqual(loose.map(item => item.sourcePlan.sources[0].slots.map(slot => slot.count)), [[64], [64], [2]])
+  const extract = data.service.splitAllocationsIntoInventoryBatches([{ ...data.item, amount: 190,
+    withdrawMode: 'shulker_extract', sourceContainedAmountPerBox: 100, sourceBoxCount: 2, reservationAmount: 2,
+    sourcePlan: { sources: [{ ...source, boxCount: 2, slots: [{ slot: 0, count: 1 }, { slot: 1, count: 1 }] }] } }], 3).flat()
+  assert.deepEqual(extract.map(item => item.amount), [100, 90])
+  assert.deepEqual(extract.map(item => item.sourceBoxCount), [1, 1])
+  assert.deepEqual(extract.map(item => item.sourcePlan.sources[0].slots[0].slot), [0, 1])
+})
+
+test('bounded large candidate heuristic still considers a nearby non-largest fingerprint', async () => {
+  const boxes = Array.from({ length: 100 }, (_, index) => box(`far-${index}`, 64, 100 - index))
+  const slots = boxes.map((row, index) => slot(row.shulkerItemKey, row.shulkerItemKey, 100 + index, 100 - index))
+  boxes.push(box('near', 64))
+  slots.push(slot('near', 'near', 1))
+  const data = fixture({ boxes, slots })
+  const plan = await runtime(data)
+  assert.equal(plan.allocations[0].sourceShulkerItemKey, 'near')
+  assert.equal(plan.sourceSelection.exactSelection, false)
+  assert.ok(plan.sourceSelection.evaluations <= 96)
+})
+
+test('many far full barrels cannot exhaust geometry before a later near192 fingerprint', async () => {
+  const queried = []
+  const boxes = [box('far-full', 1728, 16), box('near192', 192)]
+  const slots = Array.from({ length: 16 }, (_, index) => slot('far-full', `far-${index}`, 100 + index))
+  slots.push(slot('near192', 'near', 3))
+  const data = fixture({ boxes, slots, resolve: (chest, { fromPosition, budget }) => {
+    queried.push(chest.chestId)
+    if (budget.remaining < 1500) return { status: 'unknown', reason: 'budget_exhausted' }
+    budget.remaining -= 1500
+    return { status: 'ready', position: { x: chest.x, y: 0, z: 0 }, distance: Math.abs(chest.x - (fromPosition?.x || 0)) }
+  } })
+  const plan = await runtime(data)
+  assert.equal(queried[0], 'near')
+  assert.equal(plan.allocations[0].sourceShulkerItemKey, 'near192')
+})
+
+test('large fingerprint pool chooses nearby448 instead of loose6 plus far full boxes', async () => {
+  const boxes = Array.from({ length: 30 }, (_, index) => box(`far-full-${index}`, 1728, 100 - index))
+  const slots = boxes.map((row, index) => slot(row.shulkerItemKey, row.shulkerItemKey, 100 + index, 100 - index))
+  boxes.push(box('near448', 448))
+  slots.push(slot('near448', 'near', 2), slot('stone', 'loose', 1, 6))
+  const data = fixture({ boxes, slots, loose: [{ itemKey: 'stone', itemId: 'minecraft:stone', amount: 6 }] })
+  const plan = await runtime(data)
+  assert.equal(plan.allocations.length, 1)
+  assert.equal(plan.allocations[0].sourceShulkerItemKey, 'near448')
+  assert.equal(plan.allocations[0].amount, 64)
+  assert.equal(plan.sourceSelection.opens, 2)
+})
+
+test('preview stays stock-count synchronous when geometry is unknown, runtime reports geometry not zero stock', async () => {
+  let queries = 0
+  const data = fixture({ boxes: [box('box')], slots: [slot('box', 'box', 1)],
+    resolve: () => { queries++; return { status: 'unknown', reason: 'unloaded' } } })
+  const preview = data.service.buildWithdrawPlanForRequest(data.player, data.owner, [{ ...data.item, amount: 64 }])
+  assert.equal(typeof preview.then, 'undefined')
+  assert.equal(preview.allocations[0].amount, 64)
+  assert.equal(queries, 0)
+  await assert.rejects(runtime(data), /开桶落脚点或路径尚未确认/)
+  assert.equal(data.calls.reserved.length, 0)
+})
+
+test('unlocated owner stock retains existing momo-claim execution plan without fake pins', async () => {
+  const data = fixture({ loose: [{ itemKey: 'stone', itemId: 'minecraft:stone', amount: 64 }] })
+  data.service.db.getUnlocatedAmount = () => 64
+  const plan = await runtime(data)
+  assert.equal(plan.allocations[0].amount, 64)
+  assert.equal(plan.allocations[0].sourcePlan, undefined)
+  assert.equal(plan.sourceSelection.reason, 'legacy_unlocated_owner_claim')
+})
+
+test('shortlisted path preparation retains returned verified endpoint and only probes two finalists', async () => {
+  const data = fixture({ boxes: [box('box')], slots: [slot('box', 'box', 1)] })
+  let probes = 0
+  data.service.warehouse.prepareContainerApproach = async () => {
+    probes++
+    return { status: 'ready', position: { x: 7, y: 0, z: 0 }, distance: 7, pathVerified: true, reason: 'verified' }
+  }
+  const plan = await runtime(data)
+  assert.equal(probes, 1)
+  assert.equal(plan.allocations[0].sourcePlan.sources[0].approach.pathVerified, true)
+  assert.equal(plan.allocations[0].sourcePlan.sources[0].approach.position.x, 7)
+  let geometry = 0
+  data.service.warehouse.resolveContainerApproach = () => { geometry++; throw new Error('must not raycast at reservation') }
+  data.service.assertWithdrawSourceAvailability(plan, data.player, data.owner, [{ ...data.item, amount: 64 }])
+  assert.equal(geometry, 0)
+})
+
+test('path-proven unreachable finalist selects a different reserved fingerprint', async () => {
+  const data = fixture({ boxes: [box('near'), box('next')], slots: [slot('near', 'near', 1), slot('next', 'next', 4)] })
+  data.service.warehouse.prepareContainerApproach = async source => source.chestId === 'near'
+    ? { status: 'unreachable', reason: 'noPath' }
+    : { ...source.approach, pathVerified: true }
+  const plan = await runtime(data)
+  assert.equal(plan.allocations[0].sourceShulkerItemKey, 'next')
+})
+
+test('duplicate exact demands reserve later loose stock instead of fragmenting one independent box', async () => {
+  const data = fixture({ loose: [{ itemKey: 'stone', itemId: 'minecraft:stone', amount: 50 }],
+    boxes: [box('box60', 60)], slots: [slot('stone', 'loose', 1, 50), slot('box60', 'box', 2)] })
+  const plan = await runtime(data, [{ ...data.item, amount: 100 }, { ...data.item, amount: 10 }])
+  assert.equal(plan.sourceSelection.covered, 110)
+  assert.equal(plan.allocations.filter(item => item.requestIndex === 0).reduce((sum, item) => sum + item.amount, 0), 100)
+  assert.equal(plan.allocations.filter(item => item.requestIndex === 1).reduce((sum, item) => sum + item.amount, 0), 10)
+  assert.equal(plan.allocations.filter(item => item.withdrawMode === 'shulker_extract').reduce((sum, item) => sum + item.sourceBoxCount, 0), 1)
+})
+
+test('pinned quantity guard returns all items then stops instead of reusing stale pins', async () => {
+  const data = fixture()
+  const service = data.service
+  let withdrawals = 0
+  let returned = 0
+  service.config.timing.containerSettleMs = 0
+  service.bot.inventory = { items: () => [{ amount: 65 }] }
+  service.catalog.aggregatePrismarineItems = () => [{ ...data.item, amount: 65 }]
+  service.warehouse.withdrawAllocations = async () => { withdrawals++; return { withdrawn: [] } }
+  service.warehouse.depositInventoryWithoutBalance = async () => { returned++; return { leftover: [] } }
+  await assert.rejects(service.withdrawBatchWithQuantityGuard([{ ...data.item, ownerUuid: 'owner', amount: 64,
+    sourcePlan: { sources: [{ chestId: 'a', amount: 64, slots: [{ slot: 0, count: 64 }] }] } }], { storageOwner: data.owner }), /全部回库.*固定货源已变化/)
+  assert.equal(withdrawals, 1)
+  assert.equal(returned, 1)
+})
+
+test('directed route CPU budget also charges unknown legs across large selections', () => {
+  const origin = { x: 0, y: 0, z: 0 }
+  let resolved = 0
+  const actions = Array.from({ length: 400 }, (_, index) => ({ id: `action-${String(index).padStart(3, '0')}`, jobId: index,
+    demand: 1, capacity: 1, kind: 'loose', source: { chestId: `chest-${index}`, slots: [{ slot: 0, count: 1 }],
+      amount: 1, approach: { status: 'ready', position: { x: index + 1, y: 0, z: 0 } } } }))
+  planWithdrawSources({ actions, jobCount: 400, fromPosition: origin,
+    select: selected => ({ coverage: [selected.length], allocations: selected.map(action => ({ amount: 1,
+      sourcePlanId: action.id, sourcePlan: { sources: [action.source] } })) }),
+    resolveApproach: (source, { fromPosition }) => {
+      resolved++
+      return fromPosition.x === 0 || source.chestId === 'chest-399'
+        ? source.approach : { status: 'unknown', reason: 'adversarial_unloaded' }
+    } })
+  assert.ok(resolved <= 12000, `directed resolutions exceeded shared cap: ${resolved}`)
+})
+
+test('runWithdrawFlow refines after home and flush, and validates before inventory reservation', async () => {
+  const data = fixture({ boxes: [box('box')], slots: [slot('box', 'box', 1)] })
+  const service = data.service
+  service.flushResidual = async () => { data.calls.events.push('flush') }
+  const original = service.refineWithdrawPlanForRequest.bind(service)
+  service.refineWithdrawPlanForRequest = async (...args) => { data.calls.events.push('refine'); return original(...args) }
+  const validate = service.assertWithdrawSourceAvailability.bind(service)
+  service.assertWithdrawSourceAvailability = (...args) => { data.calls.events.push('validate'); return validate(...args) }
+  service.msg = () => {}
+  service.buildShortageCraftPlan = () => ({ shortages: [], craft: [] })
+  service.runWithdrawBatches = async () => ({ cancelled: true })
+  await service.runWithdrawFlow({ username: 'Owner', player: data.player, storageOwner: data.owner,
+    requests: [{ ...data.item, amount: 64 }], deliveryTarget: 'Owner', trace: null })
+  assert.deepEqual(data.calls.events.slice(0, 5), ['home', 'flush', 'refine', 'validate', 'reserve'])
+  assert.equal(data.calls.reserved[0].sourceShulkerItemKey, 'box')
+})

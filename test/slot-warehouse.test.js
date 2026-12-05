@@ -24,6 +24,10 @@ function fixture (t) {
   }
   const bot = { username: 'slot-test', entity: { position: { x: 0, y: 64, z: 0 } }, inventory: { items: () => [] } }
   const warehouse = new Warehouse(bot, db, catalog, config)
+  warehouse.resolveContainerApproach = (chest, { fromPosition = bot.entity.position } = {}) => {
+    const position = { x: chest.x + 0.5, y: chest.y, z: chest.z + 0.5 }
+    return { status: 'ready', position, distance: Math.hypot(position.x - fromPosition.x, position.y - fromPosition.y, position.z - fromPosition.z) }
+  }
   warehouse.inventoryFreeCapacityForItem = () => 2304
   const chest = (x, slots) => {
     const record = { chestId: `${x},64,0`, x, y: 64, z: 0, blockName: 'barrel' }
@@ -165,6 +169,76 @@ test('fixed-destination deposit can use an empty slot beside another owner same-
   assert.equal(chosen.chestId, source.chestId)
   assert.equal(chosen.sameItemFree, 0)
   assert.equal(chosen.emptySlots, 26)
+})
+
+test('pinned withdrawal does not leave its selected chest or take another same-key slot', async t => {
+  const { db, warehouse, chest, window } = fixture(t)
+  const source = chest(1, [{ ...stone, slot: 0, amount: 5, ownerUuid: 'owner' }, { ...stone, slot: 1, amount: 5, ownerUuid: 'owner' }])
+  chest(2, [{ ...stone, slot: 0, amount: 64, ownerUuid: 'owner' }])
+  const container = window([raw(stone, 5), raw(stone, 5)])
+  const opened = []
+  warehouse.openContainerAt = async value => { opened.push(value.chestId); return container }
+  const allocation = { ...stone, ownerUuid: 'owner', amount: 5, sourcePlan: { sources: [{ ...source, amount: 5, slots: [{ slot: 1, count: 5 }] }] } }
+  const result = await warehouse.withdrawAllocationsLocked([allocation])
+  assert.equal(result.withdrawn[0].amount, 5)
+  assert.deepEqual(opened, [source.chestId])
+  assert.equal(container.slots[0].count, 5)
+  assert.equal(container.slots[1], null)
+  assert.equal(db.getBalance('owner', stone.itemKey), 69)
+})
+
+test('pinned missing source never searches unplanned barrels', async t => {
+  const { warehouse, chest, window } = fixture(t)
+  const source = chest(1, [{ ...stone, slot: 0, amount: 5, ownerUuid: 'owner' }])
+  chest(2, [{ ...stone, slot: 0, amount: 64, ownerUuid: 'owner' }])
+  const container = window([null, raw(dirt, 1)])
+  const opened = []
+  warehouse.openContainerAt = async value => { opened.push(value.chestId); return container }
+  warehouse.searchUnlocatedBarrel = async () => assert.fail('must replan instead of unreserved search')
+  const result = await warehouse.withdrawAllocationsLocked([{ ...stone, ownerUuid: 'owner', amount: 5, sourcePlan: { sources: [{ ...source, amount: 5, slots: [{ slot: 0, count: 5 }] }] } }])
+  assert.deepEqual(opened, [source.chestId])
+  assert.equal(result.missing[0].amount, 5)
+})
+
+test('pinned route index keeps the selected mixed-source route order', async t => {
+  const { warehouse, chest } = fixture(t)
+  const loose = chest(1, [{ ...stone, slot: 0, amount: 1, ownerUuid: 'owner' }])
+  const box = chest(20, [{ ...dirt, slot: 0, amount: 1, ownerUuid: 'owner' }])
+  const order = []
+  warehouse.withdrawFromOneBarrel = async stop => {
+    order.push(stop.chestId)
+    for (const [job] of stop.serves) job.remaining = 0
+    return { withdrawn: [{ ...stone, amount: 1 }] }
+  }
+  warehouse.withdrawFromShulkerBoxes = async (allocation, options) => {
+    order.push(options.firstSource.chestId)
+    return { withdrawn: [{ ...stone, amount: 1 }], missing: [] }
+  }
+  await warehouse.withdrawAllocationsLocked([
+    { ...stone, ownerUuid: 'owner', amount: 1, sourcePlan: { sources: [{ ...loose, slots: [{ slot: 0, count: 1 }], amount: 1, routeIndex: 1 }] } },
+    { ...stone, ownerUuid: 'owner', amount: 1, withdrawMode: 'shulker_extract', sourceShulkerItemKey: dirt.itemKey, sourceBoxCount: 1,
+      sourcePlan: { sources: [{ ...box, slots: [{ slot: 0, count: 1 }], boxCount: 1, routeIndex: 0 }] } }
+  ])
+  assert.deepEqual(order, [box.chestId, loose.chestId])
+})
+
+test('pinned box extraction refuses alternative fingerprints without moving them', async t => {
+  const { warehouse, chest } = fixture(t)
+  const box = chest(20, [{ ...dirt, slot: 0, amount: 1, ownerUuid: 'owner' }])
+  const attempts = []
+  warehouse.takeOneShulkerFromChest = async (source, key, preferred, options) => {
+    attempts.push(source.chestId)
+    assert.deepEqual([...options.allowedSlots], [0])
+    return null
+  }
+  warehouse.db.upsertItem(stone)
+  warehouse.db.getOwnerShulkersContainingItemKey = () => assert.fail('pinned extraction cannot switch unreserved fingerprints')
+  const result = await warehouse.withdrawFromShulkerBoxes({
+    ...stone, amount: 1, ownerUuid: 'owner', withdrawMode: 'shulker_extract', sourceShulkerItemKey: dirt.itemKey, sourceBoxCount: 1,
+    sourcePlan: { sources: [{ ...box, slots: [{ slot: 0, count: 1 }], boxCount: 1 }] }
+  })
+  assert.deepEqual(attempts, [box.chestId])
+  assert.equal(result.missing[0].amount, 1)
 })
 
 test('slot-ledger withdrawals refuse missing owner before opening a barrel', async t => {

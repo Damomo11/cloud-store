@@ -25,6 +25,25 @@ test('craft route merges allocations for one chest and walks nearest next chest'
   assert.equal(route[0].entries.length, 2)
 })
 
+test('craft route measures actual opening targets from each projected stop', () => {
+  const origins = []
+  const targets = { 'near-center': 30, 'far-center': 2, last: 10 }
+  const entries = Object.keys(targets).map((chestId, index) => ({
+    allocation: { itemKey: chestId, amount: 1 },
+    group: { chestId, recordedAmount: 1, slots: [{ x: index + 1, y: 64, z: 0, slot: 0 }] }
+  }))
+  const route = planCraftChestRoute(entries, { x: 0, y: 64, z: 0 }, {
+    resolveApproach: (chest, { fromPosition }) => {
+      origins.push(fromPosition.x)
+      return { status: 'ready', position: { x: targets[chest.chestId], y: 64, z: 0 }, distance: Math.abs(targets[chest.chestId] - fromPosition.x) }
+    }
+  })
+  assert.deepEqual(route.map(row => row.chestId), ['far-center', 'last', 'near-center'])
+  assert.equal(route[0].approach.position.x, 2)
+  assert.ok(origins.includes(2))
+  assert.ok(origins.includes(10))
+})
+
 test('craft route is deterministic without a bot position', () => {
   const route = planCraftChestRoute([
     { allocation: { itemKey: 'b', amount: 1 }, group: { chestId: 'b', recordedAmount: 1, slots: [{ x: 1, y: 0, z: 0, slot: 0 }] } },

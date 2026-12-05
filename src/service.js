@@ -4,6 +4,7 @@ const { startTrace, traceEvent, traceSummary, traceStandalone, shortKey } = requ
 const { runHotReload } = require('./hotReload')
 const { planShortages, normalizeItemId } = require('./shortagePlanner')
 const { findWithdrawPinyinItems } = require('./withdrawPinyin')
+const { planWithdrawSources, takeSourcePlan } = require('./withdrawSourcePlan')
 const { ServuxClient, getEarlyPayloadLog, buildRegisterPacket } = require('./servux')
 const { nearestEntitySnapshot } = require('./entityDiagnostics')
 
@@ -2403,7 +2404,8 @@ class CloudStoreService {
     await this.flushResidual()
     if (this.isActiveCancelled()) return { status: 'cancelled', delivered: [], missing: [] }
 
-    const plan = this.buildWithdrawPlanForRequest(player, storageOwner, requests)
+    const plan = await this.refineWithdrawPlanForRequest(player, storageOwner, requests, trace)
+    if (this.isActiveCancelled()) return { status: 'cancelled', delivered: [], missing: [] }
     traceEvent(trace, 'plan', 'plan_result', {
       notices: plan.notices,
       allocations: plan.allocations.map(item => ({
@@ -2414,8 +2416,11 @@ class CloudStoreService {
           ? { name: item.sourceShulkerDisplayName || item.sourceShulkerItemKey || '', keyTail: shortKey(item.sourceShulkerItemKey || ''), boxes: item.sourceBoxCount || 0 }
           : undefined,
         keyTail: shortKey(item.itemKey),
-        ownerScope: item.ownerScope || storageOwner.scope || ''
+        ownerScope: item.ownerScope || storageOwner.scope || '',
+        sources: item.sourcePlan?.sources.map(source => ({ chestId: source.chestId, slots: source.slots,
+          amount: source.amount, boxCount: source.boxCount, approach: source.approach }))
       })),
+      sourceSelection: plan.sourceSelection,
       decision: `按账本拆解为 ${plan.allocations.length} 条取货计划（散装/拆盒），预留库存后逐批执行`
     })
     if (!deliveryToOther) {
@@ -2441,6 +2446,7 @@ class CloudStoreService {
     }
 
     const reservationId = `${this.botId}:${this.active?.taskId || Date.now()}`
+    this.assertWithdrawSourceAvailability(plan, player, storageOwner, requests)
     this.db.reserveInventory(reservationId, plan.allocations)
     if (this.active) this.active.reservationId = reservationId
     traceEvent(trace, 'plan', 'reserve_inventory', { reservationId })
@@ -2516,6 +2522,9 @@ class CloudStoreService {
       })
       await this.warehouse.goHome({ requireWarehouse: true })
       const returned = await this.warehouse.depositInventoryWithoutBalance('withdraw_failed_return', `owner=${storageOwner.uuid}, actor=${username}`, { ownerUuid: storageOwner.uuid, ownersByKey: attempt.ownersByKey || null })
+      if (!returned.leftover.length && batches.some(batch => batch.some(item => item.sourcePlan))) {
+        throw new Error('固定货源取货未确认，已将残余物品回库；原货源位置或指纹可能已变化，请重新发起取货。')
+      }
       if (!returned.leftover.length) {
         msgActor('账本有库存但没有取出任何物品，已逐个木桶核对实际库存，正在按最新记录重试……')
         attempt = await runBatches()
@@ -2874,6 +2883,12 @@ class CloudStoreService {
       const returned = await this.warehouse.depositInventoryWithoutBalance('withdraw_overage_return', details, { ownerUuid: context.storageOwner?.uuid || '', ownersByKey })
       if (returned.leftover?.length) {
         throw new Error(`取货数量异常，且多取物品未能全部回库：${this.formatItemList(returned.leftover)}`)
+      }
+      if (batch.some(item => item.sourcePlan)) {
+        traceEvent(context.trace, 'decision', 'quantity_guard_pinned_stop', {
+          decision: '本批已全部回库，原固定格子和源盒指纹不能复用；停止任务，请按最新库存重新取货'
+        })
+        throw new Error('取货确认异常，已将本批物品全部回库；固定货源已变化，请重新发起取货。')
       }
       if (attempt === maxAttempts) {
         throw new Error(transferError
@@ -4407,6 +4422,308 @@ class CloudStoreService {
     this.msg(username, `已清空库存记录：库存${counts.balances}条，木桶${counts.chests}个，槽位${counts.chestSlots}条，潜影盒索引${counts.shulkerContents}条，异常${counts.inventoryMismatches || 0}条，记录${counts.transactions}条，物品档案${counts.items}条。`)
   }
 
+  collectWithdrawSourceContext (player, storageOwner, requests, { snapshotOnly = false, approachOverrides = new Map() } = {}) {
+    const cache = new Map()
+    const read = (name, key, callback) => {
+      const id = `${name}|${key}`
+      if (!cache.has(id)) cache.set(id, callback())
+      return cache.get(id)
+    }
+    const owners = this.withdrawSourceOwners(player, storageOwner)
+    const jobs = []
+    const actions = []
+    const budgets = new Map()
+    const physical = new Map()
+    const chests = new Map()
+    let legacyUnlocated = false
+    const origin = this.bot?.entity?.position || this.warehouse.homePosition || null
+    const approaches = new Map()
+    const approachBudget = { remaining: 20000 }
+    const directedApproaches = new Map()
+    const resolveApproach = (chest, { fromPosition } = {}) => {
+      const key = `${chest.chestId}|${fromPosition?.x},${fromPosition?.y},${fromPosition?.z}`
+      if (approachOverrides.has(key)) return approachOverrides.get(key)
+      if (approachOverrides.has(chest.chestId)) return approachOverrides.get(chest.chestId)
+      if (!directedApproaches.has(key)) directedApproaches.set(key,
+        this.warehouse.resolveContainerApproach(chest, { fromPosition, budget: approachBudget }))
+      return directedApproaches.get(key)
+    }
+    const slotsFor = (ownerUuid, key) => read('slots', `${ownerUuid}|${key}`, () => this.db.listSlotsForItemKey(key, ownerUuid))
+    const add = (job, row, kind, key, capacity, perBox = 1) => {
+      const resource = `${job.owner.uuid}\u0000${key}`
+      budgets.set(resource, Math.max(budgets.get(resource) || 0, capacity))
+      const rows = slotsFor(job.owner.uuid, key)
+      if (snapshotOnly) return
+      const groups = new Map()
+      for (const slot of rows) {
+        if (!Number.isInteger(slot.slot) || !(Number(slot.amount) > 0)) continue
+        const slotId = `${slot.chestId}\u0000${slot.slot}`
+        physical.set(slotId, Math.max(physical.get(slotId) || 0, Number(slot.amount)))
+        const group = groups.get(slot.chestId) || { ...slot, slots: [], capacity: 0 }
+        group.slots.push({ slot: slot.slot, count: Number(slot.amount), resource: slotId })
+        group.capacity += Number(slot.amount)
+        groups.set(slot.chestId, group)
+      }
+      for (const group of groups.values()) {
+        const chest = { chestId: group.chestId, x: group.x, y: group.y, z: group.z, blockName: group.blockName }
+        chests.set(chest.chestId, chest)
+        const source = { ...chest, slots: group.slots.sort((a, b) => a.slot - b.slot), approach: null }
+        const id = `${job.id}|${kind}|${key}|${row.containedItemKey || ''}|${chest.chestId}`
+        actions.push({ id, jobId: job.id, job, kind, row, key, resource, perBox,
+          demand: Number(job.request.amount || 0), capacity: Math.min(capacity, group.capacity), source })
+      }
+    }
+    for (let ownerIndex = 0; ownerIndex < owners.length; ownerIndex++) {
+      const owner = owners[ownerIndex]
+      const quick = read('quick', owner.uuid, () => !this.db.isQuickShulkerExtractionEnabled || this.db.isQuickShulkerExtractionEnabled(owner.uuid))
+      for (let requestIndex = 0; requestIndex < requests.length; requestIndex++) {
+        const request = { ...requests[requestIndex], requestIndex: Number.isInteger(requests[requestIndex].requestIndex) ? requests[requestIndex].requestIndex : requestIndex }
+        const selector = request.itemKey ? `key:${request.itemKey}` : `id:${request.itemId}`
+        const rows = read('stock', `${owner.uuid}|${selector}`, () => request.itemKey
+          ? this.db.getOwnerItemsByItemKey(owner.uuid, request.itemKey)
+          : this.db.getOwnerItemsByItemId(owner.uuid, request.itemId))
+        const boxes = read('boxes', `${owner.uuid}|${selector}`, () => this.resolveShulkerRowsForWithdraw(owner.uuid, request))
+        const job = { id: `${ownerIndex}:${requestIndex}`, owner, ownerIndex, requestIndex, request, quick,
+          displayName: request.displayName || this.catalog.getDisplayName(request.itemId) }
+        jobs.push(job)
+        for (const row of rows) {
+          if (Number(row.amount) > 0) {
+            if (typeof this.db.getUnlocatedAmount === 'function' && read('unlocated', `${owner.uuid}|${row.itemKey}`,
+              () => this.db.getUnlocatedAmount(owner.uuid, row.itemKey)) > 0) legacyUnlocated = true
+            add(job, row, 'loose', row.itemKey, Number(row.amount))
+          }
+        }
+        for (const row of boxes) {
+          const perBox = Number(row.containedAmount || 0)
+          const capacity = Number(row.shulkerAmount || 0)
+          if (!(perBox > 0 && capacity > 0) || (request.itemKey && row.containedItemKey !== request.itemKey)) continue
+          if (!quick || (request.amount >= WHOLE_SHULKER_WITHDRAW_THRESHOLD && this.isFullSingleItemShulkerRow(row))) {
+            add(job, row, 'whole', row.shulkerItemKey, capacity, perBox)
+          }
+          if (quick) add(job, row, 'extract', row.shulkerItemKey, capacity, perBox)
+        }
+      }
+    }
+    if (!snapshotOnly) {
+      // This lower bound only schedules expensive geometry queries; final
+      // source selection always uses verified interaction feet, never centers.
+      const lowerBound = chest => origin && [chest.x, chest.y, chest.z].every(Number.isFinite)
+        ? Math.max(0, Math.hypot(chest.x - origin.x, chest.y - origin.y, chest.z - origin.z) - 7) : Infinity
+      const ordered = [...chests.values()].sort((a, b) => lowerBound(a) - lowerBound(b) || a.chestId.localeCompare(b.chestId))
+      for (const chest of ordered) {
+        approaches.set(chest.chestId, approachBudget.remaining > 0
+          ? resolveApproach(chest, { fromPosition: origin })
+          : { status: 'unknown', reason: 'source_geometry_budget_exhausted' })
+      }
+      for (const action of actions) action.source.approach = approaches.get(action.source.chestId)
+    }
+    // Includes every stock/contents/slot query, not just the eventual winners.
+    const signature = JSON.stringify([...cache].map(([key, rows]) => [key, rows]))
+    return { requests, owners, jobs, actions, budgets, physical, chests, origin, signature, resolveApproach, legacyUnlocated }
+  }
+
+  selectWithdrawSourceActions (context, selected) {
+    const budgets = new Map(context.budgets)
+    const physical = new Map(context.physical)
+    const remaining = context.requests.map(request => Number(request.amount || 0))
+    const coverage = remaining.map(() => 0)
+    const ownerCoverage = context.owners.map(() => 0)
+    const allocations = []
+    let wholeCoverage = 0
+    const byJob = new Map()
+    for (const action of selected) {
+      const group = byJob.get(action.jobId) || []
+      group.push(action)
+      byJob.set(action.jobId, group)
+    }
+    const available = action => Math.min(budgets.get(action.resource) || 0,
+      action.source.slots.reduce((sum, slot) => sum + Math.min(slot.count, physical.get(slot.resource) || 0), 0))
+    const consume = (action, units, amount) => {
+      const job = action.job
+      let left = units
+      const slots = []
+      for (const slot of action.source.slots) {
+        const count = Math.min(left, slot.count, physical.get(slot.resource) || 0)
+        if (count > 0) {
+          slots.push({ slot: slot.slot, count })
+          physical.set(slot.resource, physical.get(slot.resource) - count)
+          left -= count
+        }
+      }
+      if (left > 0) throw new Error('联合取货规划的固定格子预算不足。')
+      budgets.set(action.resource, budgets.get(action.resource) - units)
+      remaining[job.requestIndex] -= amount
+      coverage[job.requestIndex] += amount
+      ownerCoverage[job.ownerIndex] += amount
+      let allocation
+      if (action.kind === 'extract') allocation = this.shulkerRowToExtractionAllocation(action.row, units, job.displayName, job.request, amount)
+      else if (action.kind === 'whole') {
+        allocation = this.shulkerRowToAllocation(action.row, units, job.displayName, job.request, amount)
+        wholeCoverage += amount
+      } else {
+        allocation = { ...action.row, amount, requestIndex: job.request.requestIndex,
+          requestItemKey: job.request.itemKey || '', requestItemId: job.request.itemId || '', requestDisplayName: job.displayName }
+      }
+      allocation.sourcePlanId = action.id
+      allocation.sourcePlan = { sources: [{ ...action.source, slots,
+        ...(action.kind === 'extract' ? { boxCount: units } : { amount: units }) }] }
+      allocations.push(...this.withWithdrawOwner([allocation], job.owner))
+    }
+    for (const job of context.jobs) {
+      const pool = byJob.get(job.id) || []
+      const byDistance = (a, b) => Number(a.source.approach.distance || 0) - Number(b.source.approach.distance || 0) || a.id.localeCompare(b.id)
+      const stages = !job.quick || job.request.amount >= WHOLE_SHULKER_WITHDRAW_THRESHOLD
+        ? ['preferred', 'loose', job.quick ? 'extract' : 'remainder']
+        : ['loose', 'extract']
+      for (const stage of stages) {
+        const kind = stage === 'preferred' || stage === 'remainder' ? 'whole' : stage
+        let looseAllowance = Infinity
+        if (stage === 'loose' && job.quick) {
+          const sameSelector = other => job.request.itemKey
+            ? other.request.itemKey === job.request.itemKey
+            : !other.request.itemKey && other.request.itemId === job.request.itemId
+          const future = context.jobs.filter(other => other.ownerIndex === job.ownerIndex &&
+            other.requestIndex > job.requestIndex && sameSelector(other))
+            .reduce((sum, other) => sum + remaining[other.requestIndex], 0)
+          if (future > 0) {
+            const capacityByResource = kind => {
+              const capacities = new Map()
+              for (const action of pool.filter(action => action.kind === kind)) {
+                const current = capacities.get(action.resource) || { units: 0, perBox: action.perBox }
+                current.units += action.source.slots.reduce((sum, slot) => sum + Math.min(slot.count, physical.get(slot.resource) || 0), 0)
+                capacities.set(action.resource, current)
+              }
+              return [...capacities].reduce((sum, [resource, entry]) => sum +
+                Math.min(entry.units, budgets.get(resource) || 0) * entry.perBox, 0)
+            }
+            const loose = capacityByResource('loose')
+            const inside = capacityByResource('extract')
+            // Identical later requests still need independent boxes. Preserve
+            // loose units that a box already needed by this request can cover,
+            // instead of consuming all loose and stranding a later small job.
+            const preserve = Math.min(future, Math.max(0, loose + inside - remaining[job.requestIndex]))
+            looseAllowance = Math.max(0, loose - preserve)
+          }
+        }
+        const candidates = pool.filter(action => action.kind === kind &&
+          (stage !== 'preferred' || (job.quick ? this.isFullSingleItemShulkerRow(action.row) : this.isSingleItemShulkerRow(action.row))))
+        candidates.sort((a, b) => {
+          if (kind === 'whole') return byDistance(a, b)
+          const wanted = remaining[job.requestIndex]
+          const enoughA = available(a) * a.perBox >= wanted
+          const enoughB = available(b) * b.perBox >= wanted
+          return Number(enoughB) - Number(enoughA) || byDistance(a, b)
+        })
+        for (const action of candidates) {
+          const wanted = remaining[job.requestIndex]
+          if (!(wanted > 0)) break
+          const stock = Math.min(available(action), kind === 'loose' ? looseAllowance : Infinity)
+          const units = kind === 'loose' ? Math.min(wanted, stock)
+            : Math.min(stock, stage === 'preferred' ? Math.floor(wanted / action.perBox) : Math.ceil(wanted / action.perBox))
+          if (!(units > 0)) continue
+          consume(action, units, Math.min(wanted, units * action.perBox))
+          if (kind === 'loose') looseAllowance -= units
+        }
+      }
+    }
+    return { allocations, coverage, ownerCoverage, wholeCoverage }
+  }
+
+  buildWithdrawSourcePlan (context) {
+    const result = planWithdrawSources({ actions: context.actions, fromPosition: context.origin,
+      jobCount: context.jobs.length, resolveApproach: context.resolveApproach,
+      select: selected => this.selectWithdrawSourceActions(context, selected) })
+    const notices = []
+    const supplementNames = [...new Set(result.allocations.filter(item => item.ownerScope === 'custom' && item.ownerUuid !== context.owners[0]?.uuid).map(item => item.ownerVaultName))]
+    if (supplementNames.length) notices.push(`个人仓库库存不足，已自动从组织仓库 ${supplementNames.join('、')} 补取。`)
+    for (let index = 0; index < context.requests.length; index++) {
+      const request = context.requests[index]
+      const amount = result.coverage[index] || 0
+      if (amount < request.amount) {
+        const name = request.displayName || this.catalog.getDisplayName(request.itemId)
+        notices.push(`可定位库存只有 ${amount} 个${name}，${amount > 0 ? '将尽量取出' : `无法取出 ${request.amount} 个`}。`)
+      }
+    }
+    return { notices, allocations: this.mergeAllocations(result.allocations), sourceSelection: { reason: result.reason, ...result.metrics } }
+  }
+
+  async refineWithdrawPlanForRequest (player, storageOwner, requests, trace = null) {
+    if (typeof this.warehouse.resolveContainerApproach !== 'function' || typeof this.db.listSlotsForItemKey !== 'function') {
+      return this.buildWithdrawPlanForRequest(player, storageOwner, requests)
+    }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const overrides = new Map()
+      const context = this.collectWithdrawSourceContext(player, storageOwner, requests, { approachOverrides: overrides })
+      // Unlocated-owner claims from momo are deliberately left to the existing
+      // claim-aware execution path; pins must not pretend these are own slots.
+      if (context.legacyUnlocated) {
+        const legacy = this.buildWithdrawPlanForRequest(player, storageOwner, requests)
+        legacy.sourceSnapshot = context.signature
+        legacy.sourceSelection = { reason: 'legacy_unlocated_owner_claim' }
+        return legacy
+      }
+      let plan = this.buildWithdrawSourcePlan(context)
+      let awaited = false
+      let changed = false
+      const prepared = new Set()
+      // Only finalists with a real geometric target get path probes. Bound the
+      // shortlist to two 40ms probes; unknown evidence never becomes noPath.
+      if (typeof this.warehouse.prepareContainerApproach === 'function') {
+        for (let probe = 0; probe < 2; probe++) {
+          const route = [...new Map(plan.allocations.flatMap(item => item.sourcePlan.sources)
+            .map(source => [source.chestId, source])).values()].sort((a, b) => a.routeIndex - b.routeIndex)
+          const index = route.findIndex(source => !prepared.has(source.chestId))
+          if (index < 0) break
+          const source = route[index]
+          const fromPosition = index ? route[index - 1].approach.position : context.origin
+          prepared.add(source.chestId)
+          const approach = await this.warehouse.prepareContainerApproach(source, { fromPosition, approach: source.approach })
+          awaited = true
+          if (this.isActiveCancelled()) return { notices: [], allocations: [] }
+          const refreshed = this.collectWithdrawSourceContext(player, storageOwner, requests, { snapshotOnly: true })
+          if (refreshed.signature !== context.signature) { changed = true; break }
+          const key = `${source.chestId}|${fromPosition?.x},${fromPosition?.y},${fromPosition?.z}`
+          if (approach?.status === 'ready') overrides.set(key, approach)
+          else if (approach?.status === 'unreachable') overrides.set(source.chestId, approach)
+          // Failed verification invalidates the previous route, not inventory.
+          // Unknown keeps its explicit status; another finalist may still work.
+          else overrides.set(key, approach || { status: 'unknown', reason: 'path_probe_incomplete' })
+          const actions = context.actions.map(action => ({ ...action, source: { ...action.source,
+            approach: context.resolveApproach(action.source, { fromPosition: context.origin }) } }))
+          plan = this.buildWithdrawSourcePlan({ ...context, actions })
+        }
+      }
+      if (changed) {
+        traceEvent(trace, 'plan', 'source_snapshot_changed', { attempt: attempt + 1, decision: '开桶落脚点探测期间库存变化，重新收集所有指纹再规划' })
+        if (attempt === 1) throw new Error('货源规划期间库存持续变化，已停止，未取出任何物品。')
+        continue
+      }
+      // Geometry failures are NOT stock shortages. Refuse before reservation
+      // instead of reporting zero inventory or falling back to arbitrary keys.
+      const stockTarget = this.buildWithdrawPlanForRequest(player, storageOwner, requests.map((request, index) => ({
+        ...request, requestIndex: Number.isInteger(request.requestIndex) ? request.requestIndex : index
+      })))
+      const stockCoverage = this.sumWithdrawCoverageByKey(stockTarget.allocations)
+      const plannedCoverage = this.sumWithdrawCoverageByKey(plan.allocations)
+      if ([...stockCoverage].some(([key, amount]) => amount > Number(plannedCoverage.get(key) || 0))) {
+        const reason = context.actions.some(action => action.source.approach?.status === 'unknown') || awaited
+          ? '开桶落脚点或路径尚未确认' : '没有可达的固定货源'
+        throw new Error(`${reason}，已停止取货；账面库存未扣减，请稍后重试。`)
+      }
+      plan.sourceSnapshot = context.signature
+      return plan
+    }
+    throw new Error('无法确认取货货源，已停止，未取出任何物品。')
+  }
+
+  assertWithdrawSourceAvailability (plan, player, storageOwner, requests) {
+    if (!plan.sourceSnapshot) return
+    // Called synchronously immediately before reserveInventory. The caller
+    // must not insert an await between this check and the DB reservation.
+    const current = this.collectWithdrawSourceContext(player, storageOwner, requests, { snapshotOnly: true })
+    if (current.signature !== plan.sourceSnapshot) throw new Error('取货固定货源已变化，已停止，未取出任何物品。')
+  }
+
   buildWithdrawPlan (ownerUuid, requests, ownerLabel = '你当前') {
     const notices = []
     const allocations = []
@@ -4777,10 +5094,27 @@ class CloudStoreService {
     const byKey = new Map()
     for (const item of allocations) {
       const requestIndex = Number.isInteger(item.requestIndex) ? item.requestIndex : ''
-      const key = `${item.withdrawMode || 'item'}|${item.sourceShulkerItemKey || ''}|${item.itemKey}|${this.withdrawCoverageKey(item)}|${requestIndex}`
+      const pinKey = item.sourcePlanId || (item.sourcePlan ? JSON.stringify(item.sourcePlan.sources) : '')
+      const key = `${item.ownerUuid || ''}|${item.withdrawMode || 'item'}|${item.sourceShulkerItemKey || ''}|${item.itemKey}|${this.withdrawCoverageKey(item)}|${requestIndex}|${pinKey}`
       const existing = byKey.get(key)
       if (existing) {
         existing.amount += item.amount
+        if (item.sourcePlan) {
+          const sources = new Map()
+          for (const source of [...existing.sourcePlan.sources, ...item.sourcePlan.sources]) {
+            const previous = sources.get(source.chestId)
+            if (!previous) sources.set(source.chestId, { ...source, slots: source.slots.map(slot => ({ ...slot })) })
+            else {
+              const counts = new Map(previous.slots.map(slot => [slot.slot, slot.count]))
+              for (const slot of source.slots) counts.set(slot.slot, (counts.get(slot.slot) || 0) + slot.count)
+              previous.slots = [...counts].map(([slot, count]) => ({ slot, count }))
+              for (const field of ['amount', 'boxCount']) {
+                if (previous[field] != null || source[field] != null) previous[field] = Number(previous[field] || 0) + Number(source[field] || 0)
+              }
+            }
+          }
+          existing.sourcePlan = { ...existing.sourcePlan, sources: [...sources.values()] }
+        }
         if (item.withdrawMode === 'shulker_extract') {
           existing.sourceBoxCount = Number(existing.sourceBoxCount || 0) + Number(item.sourceBoxCount || 0)
           existing.reservationAmount = Number(existing.reservationAmount || 0) + Number(item.reservationAmount || 0)
@@ -4814,16 +5148,40 @@ class CloudStoreService {
       let remaining = Number.parseInt(item.amount, 10)
       if (!Number.isFinite(remaining) || remaining <= 0) continue
       const stackSize = Math.max(1, this.catalog.getStackSize(item.itemId))
+      let sourceOffset = 0
+      const pinnedExtraction = item.sourcePlan && item.withdrawMode === 'shulker_extract'
+      const perBox = Math.max(1, Number(item.sourceContainedAmountPerBox || 0))
 
       while (remaining > 0) {
         const itemWorkspaceSlots = item.withdrawMode === 'shulker_extract' ? 1 : 0
         const requiredWorkspaceSlots = Math.max(workspaceSlots, itemWorkspaceSlots)
         if (usedSlots >= limit - requiredWorkspaceSlots) pushCurrent()
         workspaceSlots = Math.max(workspaceSlots, itemWorkspaceSlots)
-        const freeSlots = Math.max(1, limit - workspaceSlots - usedSlots)
-        const amount = Math.min(remaining, freeSlots * stackSize)
+        let freeSlots = Math.max(1, limit - workspaceSlots - usedSlots)
+        // An extraction job owns independent source boxes. Never split one
+        // physical box into two batches (its fingerprint changes on return).
+        if (pinnedExtraction && remaining > freeSlots * stackSize && freeSlots * stackSize < Math.min(perBox, remaining)) {
+          pushCurrent()
+          workspaceSlots = 1
+          freeSlots = Math.max(1, limit - workspaceSlots)
+        }
+        let amount = Math.min(remaining, freeSlots * stackSize)
+        if (pinnedExtraction && amount < remaining) {
+          amount = Math.floor(amount / perBox) * perBox
+          if (amount <= 0) throw new Error('取货批次无法容纳一个独立源盒，已停止。')
+        }
         const slots = Math.ceil(amount / stackSize)
-        current.push({ ...item, amount })
+        const part = this.withDeliveredCoverageAmount(item, amount)
+        if (item.sourcePlan) {
+          const units = pinnedExtraction ? Math.ceil(amount / perBox) : amount
+          part.sourcePlan = takeSourcePlan(item.sourcePlan, sourceOffset, units, pinnedExtraction)
+          sourceOffset += units
+          if (pinnedExtraction) {
+            part.sourceBoxCount = units
+            part.reservationAmount = units
+          }
+        }
+        current.push(part)
         usedSlots += slots
         remaining -= amount
         if (usedSlots >= limit - workspaceSlots) pushCurrent()

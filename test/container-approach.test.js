@@ -1,0 +1,372 @@
+'use strict'
+
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const Vec3 = require('vec3')
+const { RaycastIterator } = require('prismarine-world').iterators
+const Warehouse = require('../src/warehouse')
+const { DEFAULT_CONFIG } = require('../src/config')
+const { validateContainerApproach, normalCandidates, cylinderCandidates } = require('../src/containerApproach')
+
+function fixture ({ origin = new Vec3(12.5, 64, 0.5), cylinder = null, floor = true } = {}) {
+  const blocks = new Map()
+  const unknown = new Set()
+  const config = structuredClone(DEFAULT_CONFIG)
+  config.debug = false
+  if (cylinder) {
+    config.warehouse.layoutMode = 'cylinder'
+    config.warehouse.cylinder = cylinder
+  }
+  const bot = {
+    entity: { position: origin, eyeHeight: 1.62, onGround: true },
+    heldItem: null,
+    currentWindow: null,
+    vehicle: null,
+    blockAt (position) {
+      const p = position.floored()
+      const key = p.toString()
+      if (unknown.has(key)) return null
+      return blocks.get(key) || { name: floor && p.y === 63 ? 'stone' : 'air', position: p, boundingBox: floor && p.y === 63 ? 'block' : 'empty', shapes: floor && p.y === 63 ? [[0, 0, 0, 1, 1, 1]] : [] }
+    }
+  }
+  let raycasts = 0
+  bot.world = {
+    raycast (eye, direction, range) {
+      raycasts++
+      const iterator = new RaycastIterator(eye, direction, range)
+      let cell = iterator.block
+      while (cell) {
+        const block = bot.blockAt(new Vec3(cell.x, cell.y, cell.z))
+        if (block) {
+          const hit = iterator.intersect(block.shapes, block.position)
+          if (hit && eye.distanceTo(hit.pos) <= range + 1e-6) return { ...block, face: hit.face, intersect: hit.pos }
+        }
+        cell = iterator.next()
+      }
+      return null
+    }
+  }
+  const warehouse = new Warehouse(bot, {}, {}, config)
+  const traces = []
+  warehouse.trace = (phase, event, fields) => traces.push({ phase, event, ...fields })
+  const pathGoals = []
+  warehouse.gotoWithMovements = async goal => {
+    pathGoals.push(goal)
+    bot.entity.position = new Vec3(goal.x + 0.5, goal.y, goal.z + 0.5)
+  }
+  bot.pathfinder = { getPathTo: () => assert.fail('getPathTo mutates active A*'), setMovements: () => assert.fail('no movement setup in nonmoving API') }
+  bot.lookAt = async () => {}
+  warehouse.lookAtBlock = async () => {}
+  const opens = []
+  bot.openContainer = async (block, face, point) => {
+    opens.push({ block, face, point })
+    return { inventoryStart: 27 }
+  }
+  const put = (name, x, y, z, shapes = [[0, 0, 0, 1, 1, 1]]) => {
+    const block = { name, position: new Vec3(x, y, z), boundingBox: shapes.length ? 'block' : 'empty', shapes }
+    blocks.set(block.position.toString(), block)
+    return block
+  }
+  const block = put('barrel', 0, 64, 0)
+  const chest = { x: 0, y: 64, z: 0, blockName: 'barrel', chestId: '0,64,0' }
+  return { warehouse, bot, config, chest, block, put, unknown, blocks, pathGoals, opens, traces, get raycasts () { return raycasts } }
+}
+
+test('resolver chooses nearest valid centered feet within click reach, not barrel center or legacy adjacent ring', () => {
+  const f = fixture()
+  const approach = f.warehouse.resolveContainerApproach(f.chest)
+  assert.equal(approach.status, 'ready')
+  assert.deepEqual(approach.position, new Vec3(4.5, 64, 0.5))
+  assert.equal(approach.distance, 8)
+  assert.equal(approach.goal.x, 4)
+  assert.deepEqual(approach.click.face, new Vec3(1, 0, 0))
+  assert.equal(approach.click.point.x, 1)
+  assert.ok(approach.click.point.y > 0.5 && approach.click.point.y < 1)
+  assert.equal(f.pathGoals.length, 0)
+  assert.equal(f.opens.length, 0)
+  assert.deepEqual(f.bot.entity.position, new Vec3(12.5, 64, 0.5))
+  const trace = f.traces.find(row => row.event === 'container_approach')
+  assert.equal(trace.status, 'ready')
+  assert.equal(trace.distance, 8)
+  assert.deepEqual(trace.origin, { x: 12.5, y: 64, z: 0.5 })
+  assert.deepEqual(trace.target, { x: 4.5, y: 64, z: 0.5 })
+})
+
+test('explicit origin controls ordering and distance independently of bot position', () => {
+  const f = fixture()
+  const approach = f.warehouse.resolveContainerApproach(f.chest, { fromPosition: new Vec3(-12.5, 64, 0.5) })
+  assert.equal(approach.status, 'ready')
+  assert.deepEqual(approach.position, new Vec3(-3.5, 64, 0.5))
+  assert.equal(approach.distance, 9)
+  assert.deepEqual(approach.click.face, new Vec3(-1, 0, 0))
+})
+
+test('already openable noncentered feet is zero move, including an explicit simulated origin', async () => {
+  const f = fixture({ origin: new Vec3(2.3, 64, 0.4) })
+  const approach = f.warehouse.resolveContainerApproach(f.chest)
+  assert.equal(approach.status, 'ready')
+  assert.equal(approach.distance, 0)
+  assert.equal(approach.reason, 'already_openable')
+  assert.deepEqual(approach.position, f.bot.entity.position)
+  await f.warehouse.gotoForContainer({ ...f.chest, approach })
+  assert.equal(f.pathGoals.length, 0)
+})
+
+test('unknown raycast/support/body/ray cells never become ready through unloaded-is-air', () => {
+  const noRaycast = fixture()
+  delete noRaycast.bot.world.raycast
+  assert.equal(noRaycast.warehouse.resolveContainerApproach(noRaycast.chest).reason, 'raycast_unavailable')
+  for (const unloaded of [new Vec3(2, 63, 0), new Vec3(2, 65, 0), new Vec3(1, 65, 0)]) {
+    const f = fixture({ origin: new Vec3(2.5, 64, 0.5) })
+    f.unknown.add(unloaded.toString())
+    const approach = f.warehouse.resolveContainerApproach(f.chest, { currentOnly: true })
+    assert.equal(approach.status, 'unknown')
+    assert.equal(approach.distance, Infinity)
+    assert.equal(approach.position, null)
+  }
+  const f = fixture()
+  f.unknown.add(new Vec3(3, 64, 0).toString())
+  assert.equal(f.warehouse.isStandable(new Vec3(3, 64, 0)), false)
+})
+
+test('solid occlusion and insufficient reach fail current-only validation', () => {
+  const f = fixture({ origin: new Vec3(3.5, 64, 0.5) })
+  f.put('stone', 1, 64, 0)
+  f.put('stone', 1, 65, 0)
+  assert.equal(f.warehouse.resolveContainerApproach(f.chest, { currentOnly: true }).status, 'unreachable')
+  const distant = fixture()
+  assert.equal(distant.warehouse.resolveContainerApproach(distant.chest, { currentOnly: true }).status, 'unreachable')
+  const shortReach = fixture({ origin: new Vec3(3.5, 64, 0.5) })
+  shortReach.bot.entity.attributes = { 'minecraft:player.block_interaction_range': { value: 2 } }
+  assert.equal(shortReach.warehouse.resolveContainerApproach(shortReach.chest, { currentOnly: true }).status, 'unreachable')
+})
+
+test('fractional snow feet and raised head clearance reuse snow geometry', async () => {
+  const f = fixture()
+  const snow = f.put('snow', 4, 64, 0, [[0, 0, 0, 1, 0.375, 1]])
+  snow.getProperties = () => ({ layers: 4 })
+  const approach = f.warehouse.resolveContainerApproach(f.chest)
+  assert.equal(approach.status, 'ready')
+  assert.deepEqual(approach.position, new Vec3(4.5, 64.375, 0.5))
+  assert.equal(approach.goal.y, 64)
+  assert.equal(approach.distance, Math.hypot(8, 0.375))
+  const modulePath = require.resolve('../src/warehouseMovements')
+  const original = require.cache[modulePath].exports
+  const movements = { marker: 'fractional_surface' }
+  require.cache[modulePath].exports = () => movements
+  try {
+    f.bot.pathfinder.getPathFromTo = function * (actualMovements, from, goal) {
+      assert.equal(actualMovements, movements)
+      const node = { x: 4, y: 64, z: 0, surfaceY: 64.375, plannedSurfaceY: 64.375 }
+      assert.equal(goal.isEnd(node), true)
+      yield { result: { status: goal.isEnd(node) ? 'success' : 'noPath', path: [node] } }
+    }
+    const prepared = await f.warehouse.prepareContainerApproach(f.chest, { approach })
+    assert.equal(prepared.status, 'ready')
+    assert.equal(prepared.pathVerified, true)
+    assert.equal(prepared.goal.y, 64)
+    assert.equal(prepared.position.y, 64.375)
+  } finally {
+    require.cache[modulePath].exports = original
+  }
+  f.put('stone', 4, 66, 0)
+  assert.equal(validateContainerApproach(f.warehouse, f.chest, approach).status, 'unreachable')
+})
+
+test('unsupported, hazardous and enclosed fully loaded worlds are not ready', () => {
+  const noSupport = fixture({ floor: false })
+  assert.equal(noSupport.warehouse.resolveContainerApproach(noSupport.chest, { currentOnly: true }).status, 'unreachable')
+  const f = fixture({ origin: new Vec3(2.5, 64, 0.5) })
+  for (const name of ['magma_block', 'cauldron', 'water_cauldron', 'lava_cauldron', 'powder_snow_cauldron', 'composter', 'hopper', 'shulker_box', 'red_shulker_box']) {
+    f.put(name, 2, 63, 0)
+    assert.equal(f.warehouse.resolveContainerApproach(f.chest, { currentOnly: true }).status, 'unreachable', name)
+  }
+  for (const name of ['chest', 'trapped_chest', 'barrel']) {
+    f.put(name, 2, 63, 0)
+    assert.equal(f.warehouse.resolveContainerApproach(f.chest, { currentOnly: true }).status, 'ready', name)
+  }
+  const edge = fixture({ origin: new Vec3(2.05, 64, 0.05) })
+  edge.put('shulker_box', 1, 63, -1)
+  assert.equal(edge.warehouse.resolveContainerApproach(edge.chest, { currentOnly: true }).status, 'unreachable')
+  const enclosed = fixture()
+  for (let x = -1; x <= 1; x++) for (let y = 63; y <= 65; y++) for (let z = -1; z <= 1; z++) {
+    if (x !== 0 || y !== 64 || z !== 0) enclosed.put('stone', x, y, z)
+  }
+  assert.equal(enclosed.warehouse.resolveContainerApproach(enclosed.chest).status, 'unreachable')
+})
+
+test('cylinder candidates obey configured tunnel, explicit origin and visible reach', () => {
+  const f = fixture({ cylinder: { axis: 'x', tunnelCenter: { x: 0, y: 64, z: 2 }, yOffsets: [0] } })
+  const approach = f.warehouse.resolveContainerApproach(f.chest)
+  assert.equal(approach.status, 'ready')
+  assert.equal(approach.position.z, 2.5)
+  assert.equal(approach.position.x, 4.5)
+  const other = f.warehouse.resolveContainerApproach(f.chest, { fromPosition: new Vec3(-12.5, 64, 2.5) })
+  assert.equal(other.position.x, -3.5)
+  assert.equal(other.position.z, 2.5)
+  const origin = new Vec3(-20.5, 64, 0.5)
+  assert.equal(normalCandidates(f.chest, origin)[0].x, -5)
+  assert.equal(cylinderCandidates(f.warehouse, f.chest, origin)[0].x, -5)
+})
+
+test('shared geometry budget is decremented and exhaustion never produces a center fallback', () => {
+  const f = fixture()
+  const budget = { remaining: 2 }
+  const approach = f.warehouse.resolveContainerApproach(f.chest, { budget })
+  assert.equal(budget.remaining, 0)
+  assert.equal(approach.status, 'unknown')
+  assert.equal(approach.reason, 'budget_exhausted')
+  assert.equal(approach.distance, Infinity)
+  assert.equal(approach.position, null)
+  f.bot.blockAt = () => assert.fail('exhausted shared budget must not inspect world or targets')
+  f.warehouse.getContainerOpenCandidates = () => assert.fail('exhausted shared budget must not enumerate targets')
+  f.warehouse.isCylinderMode = () => assert.fail('exhausted shared budget must not generate candidates')
+  for (let index = 0; index < 1000; index++) {
+    assert.equal(f.warehouse.resolveContainerApproach(f.chest, { budget }).reason, 'budget_exhausted')
+  }
+  const generation = fixture()
+  const generationBudget = { remaining: 3 }
+  assert.equal(generation.warehouse.resolveContainerApproach(generation.chest, { budget: generationBudget }).reason, 'budget_exhausted')
+  assert.equal(generationBudget.remaining, 0)
+})
+
+test('planned descriptor controls movement and exactly the raycast face/cursor passed to opening', async () => {
+  const f = fixture()
+  const approach = f.warehouse.resolveContainerApproach(f.chest)
+  await f.warehouse.openContainerAt({ ...f.chest, approach })
+  assert.equal(f.pathGoals.length, 1)
+  assert.deepEqual(f.bot.entity.position, approach.position)
+  assert.equal(f.opens.length, 1)
+  assert.deepEqual(f.opens[0].face, approach.click.face)
+  assert.deepEqual(f.opens[0].point, approach.click.point)
+  assert.deepEqual(f.opens[0].block.position, approach.click.blockPosition)
+})
+
+test('a still-valid nonnearest planned descriptor is honored rather than silently replanned', async () => {
+  const f = fixture({ origin: new Vec3(-12.5, 64, 0.5) })
+  const approach = f.warehouse.resolveContainerApproach(f.chest)
+  f.bot.entity.position = new Vec3(12.5, 64, 0.5)
+  await f.warehouse.gotoForContainer({ ...f.chest, approach })
+  assert.equal(f.pathGoals[0].x, -4)
+  assert.deepEqual(f.bot.entity.position, approach.position)
+})
+
+test('stale planned support re-resolves before moving; occlusion during look prevents any click', async () => {
+  const f = fixture()
+  const approach = f.warehouse.resolveContainerApproach(f.chest)
+  f.put('air', 4, 63, 0, [])
+  await f.warehouse.gotoForContainer({ ...f.chest, approach })
+  assert.notDeepEqual(f.bot.entity.position, approach.position)
+  const g = fixture({ origin: new Vec3(3.5, 64, 0.5) })
+  g.warehouse.lookAtBlock = async () => {
+    g.put('stone', 1, 64, 0)
+    g.put('stone', 1, 65, 0)
+  }
+  await assert.rejects(g.warehouse.openContainerAt(g.chest))
+  assert.equal(g.opens.length, 0)
+})
+
+test('cushion arrived within radius still finishes selected feet via exact residual container goal', async () => {
+  const f = fixture()
+  const approach = f.warehouse.resolveContainerApproach(f.chest)
+  f.warehouse.cushionMovementEnabled = true
+  let cushionTarget
+  f.warehouse.cushionTravel = { approach: async options => {
+    cushionTarget = options.target
+    f.bot.entity.position = new Vec3(6.5, 64, 0.5)
+    return { outcome: 'arrived' }
+  } }
+  await f.warehouse.openContainerAt({ ...f.chest, approach })
+  assert.deepEqual(cushionTarget, approach.position)
+  assert.equal(f.pathGoals.length, 1)
+  assert.deepEqual(f.bot.entity.position, approach.position)
+  assert.equal(f.opens.length, 1)
+})
+
+test('path ending near barrel but not selected/openable feet cannot click', async () => {
+  const f = fixture()
+  let calls = 0
+  f.warehouse.gotoWithMovements = async () => { calls++; f.bot.entity.position = new Vec3(6.5, 64, 0.5) }
+  await assert.rejects(f.warehouse.openContainerAt(f.chest), error => error.code === 'CONTAINER_APPROACH_UNREACHABLE')
+  assert.equal(calls, 3)
+  assert.equal(f.opens.length, 0)
+})
+
+test('failed selected path reselects a different validated stand within a bounded retry', async () => {
+  const f = fixture()
+  const approach = f.warehouse.resolveContainerApproach(f.chest)
+  const goals = []
+  f.warehouse.gotoWithMovements = async goal => {
+    goals.push(goal)
+    if (goals.length === 1) throw new Error('No path to selected stand')
+    f.bot.entity.position = new Vec3(goal.x + 0.5, goal.y, goal.z + 0.5)
+  }
+  await f.warehouse.openContainerAt({ ...f.chest, approach })
+  assert.equal(goals.length, 2)
+  assert.notDeepEqual(goals[0], goals[1])
+  assert.equal(f.opens.length, 1)
+  assert.ok(f.traces.some(row => row.event === 'container_approach_retry'))
+})
+
+test('feet on a loaded floor cell edge remains already-openable and verifies adjacent support', () => {
+  const f = fixture({ origin: new Vec3(2.05, 64, 0.05) })
+  const approach = f.warehouse.resolveContainerApproach(f.chest)
+  assert.equal(approach.status, 'ready')
+  assert.equal(approach.distance, 0)
+  f.unknown.add(new Vec3(1, 63, -1).toString())
+  assert.equal(f.warehouse.resolveContainerApproach(f.chest, { currentOnly: true }).status, 'unknown')
+})
+
+test('huge cylinder offset lists are capped before candidate enumeration', () => {
+  const f = fixture({ cylinder: { axis: 'x', tunnelCenter: { y: 64, z: 2 }, yOffsets: Array.from({ length: 100000 }, (_, i) => i) } })
+  assert.ok(cylinderCandidates(f.warehouse, f.chest, f.bot.entity.position).length <= 16 * 11)
+})
+
+test('sync verifyPath stays nonmoving/unknown while async preparation skips active navigation', async () => {
+  const f = fixture()
+  const sync = f.warehouse.resolveContainerApproach(f.chest, { verifyPath: true })
+  assert.equal(sync.status, 'unknown')
+  assert.equal(sync.reason, 'path_verification_required')
+  f.bot.pathfinder.goal = { active: true }
+  f.bot.pathfinder.getPathFromTo = () => assert.fail('must skip active navigation')
+  const prepared = await f.warehouse.prepareContainerApproach(f.chest)
+  assert.equal(prepared.status, 'unknown')
+  assert.equal(prepared.reason, 'navigation_active')
+})
+
+test('async bounded generator verifies shortlisted goal from explicit origin without mutating active A*', async () => {
+  const f = fixture()
+  const approach = f.warehouse.resolveContainerApproach(f.chest, { fromPosition: new Vec3(-12.5, 64, 0.5) })
+  const modulePath = require.resolve('../src/warehouseMovements')
+  const original = require.cache[modulePath].exports
+  const movements = { marker: 'same_cached_movements' }
+  require.cache[modulePath].exports = () => movements
+  let calls = 0
+  let yielded = false
+  const origin = new Vec3(12.5, 64, 0.5)
+  try {
+    f.bot.pathfinder.getPathFromTo = function * (actualMovements, from, goal, options) {
+      calls++
+      assert.equal(actualMovements, movements)
+      assert.deepEqual(from, origin)
+      assert.equal(goal.x, -4)
+      assert.ok(options.timeout <= 40)
+      assert.equal(options.tickTimeout, 5)
+      assert.equal(options.optimizePath, false)
+      assert.equal(options.resetEntityIntersects, false)
+      setImmediate(() => { yielded = true })
+      yield { result: { status: 'partial' } }
+      assert.equal(yielded, true)
+      yield { result: { status: 'success' } }
+    }
+    const prepared = await f.warehouse.prepareContainerApproach(f.chest, { fromPosition: origin, approach })
+    assert.equal(prepared.status, 'ready')
+    assert.deepEqual(prepared.position, approach.position)
+    assert.equal(prepared.pathVerified, true)
+    assert.equal(calls, 1)
+    assert.equal(f.pathGoals.length, 0)
+    assert.equal(f.opens.length, 0)
+  } finally {
+    require.cache[modulePath].exports = original
+  }
+})
