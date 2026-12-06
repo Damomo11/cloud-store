@@ -1,6 +1,7 @@
 'use strict'
 
 const { randomUUID } = require('node:crypto')
+const { craftReconciliationKeys } = require('./snapshots')
 const CraftLedger = require('./ledger')
 const { planToCraftCommand } = require('./index')
 const { shortKey } = require('../traceLog')
@@ -537,39 +538,11 @@ class CraftController {
   }
 
   recoveryItemKeys (operation) {
-    // The old snapshot contains the entire warehouse. Only this order's exact
-    // identities can prove its conversion; unrelated completed work is neither
-    // a shortage nor an unexplained gain of this order.
-    const keys = new Set()
-    const ids = new Set()
-    const add = values => {
-      for (const item of values || []) {
-        for (const key of [item?.itemKey, item?.sourceShulkerItemKey, item?.reservationItemKey]) {
-          if (key) keys.add(String(key))
-        }
-        if (!item?.itemKey && item?.itemId) ids.add(String(item.itemId))
-      }
-    }
-    const data = operation?.data || {}
-    add(operation?.reservations)
-    if (operation?.id) add(this.ledger.listCraftReservations?.(operation.id))
-    add(data.inputs)
-    add(data.boxReservations)
-    add(data.held)
-    add(data.recoveryIntent?.observed)
-    add(this.inventory())
-    for (const pending of [data.pending, data.recoveryIntent?.pending]) {
-      add(pending?.before)
-      add(pending?.expectedConsumed)
-      add(pending?.expectedProduced)
-    }
-    // Old journals may declare expected products by itemId only. Keep every
-    // observed/catalogued exact variant in their comparison, never guess one.
-    for (const values of [data.physicalTotals, data.recoveryBaseline, data.recoveryIntent?.baseline]) {
-      add((values || []).filter(item => ids.has(item.itemId)))
-    }
-    for (const id of ids) add(this.db.getItemsByItemId?.(id))
-    return keys
+    return craftReconciliationKeys({
+      data: operation.data, reservations: operation.reservations,
+      reserved: this.ledger.listCraftReservations?.(operation.id), observed: this.inventory(),
+      itemsById: id => this.db.getItemsByItemId?.(id)
+    })
   }
 
   sameRecoveryTotals (operation, left, right) {

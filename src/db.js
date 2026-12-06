@@ -4,7 +4,7 @@ const crypto = require('node:crypto')
 const { AsyncLocalStorage } = require('node:async_hooks')
 const Database = require('better-sqlite3')
 const { stableStringify } = require('./utils')
-const { compactCraftSnapshots } = require('./craft/snapshots')
+const { compactCraftSnapshots, craftReconciliationKeys } = require('./craft/snapshots')
 
 // 26.3 via 首次部署时刻（2026-11-17 18:37:29 +08:00 = UTC 10:37:29，本地 commit
 // 0727790）。items.created_at 早于它的行，metaJson 容器内容数字是 1.21.11
@@ -3240,49 +3240,45 @@ class StoreDb {
       .all().map(row => ({ ...row, botId: String(row.botId || ''), actor: String(row.actor || '') }))
   }
 
-  // 在途合成/恢复记录仍占用的物品键集合 = 该记录可能还在动的账：
-  // 预留行（inventory_reservations）+ 背包持有（data.held/pending.before）+
-  // 实物基线（physicalTotals/recoveryBaseline/recoveryIntent.baseline）+
-  // 待确认转化（pending.expectedConsumed/expectedProduced）。
-  // 其他机器人做同步对账时剔除这些键（同 packing 的 deferredKeys 语义）：
-  // 恢复中机器人的背包物品不在桶里，不剔除会被同步当成"缺失"抽干账面
-  //（2026-11-22 生产事故：xmcbot01 恢复记录挂着期间 !存/取 被全库锁死）。
-  pendingCraftReconciliationKeys ({ excludeOperationId = '' } = {}) {
+  // 全仓同步只保护其他在途合成单实际涉及的物品。损坏记录必须指出订单并停止本次核对。
+  pendingCraftReconciliationKeys ({ excludeOperationId = '', candidates = [] } = {}) {
     const keys = new Set()
-    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='craft_operations'").get()) return keys
-    const collect = value => {
-      if (!value || typeof value !== 'object') return
-      if (value.itemKey) keys.add(String(value.itemKey))
-    }
-    const rows = this.db.prepare(`
-      SELECT id, data_json AS dataJson FROM craft_operations
-      WHERE state NOT IN ('completed','complete','failed') AND id <> ?
-    `).all(String(excludeOperationId || ''))
-    const walk = value => {
-      if (Array.isArray(value)) { for (const entry of value) walk(entry); return }
-      if (!value || typeof value !== 'object') return
-      collect(value)
-    }
+    if (!this.hasPendingCraft()) return keys
+    const rows = this.db.prepare(`SELECT id, bot_id AS botId, phase, data_json AS dataJson,
+      owner_json AS ownerJson, reservations_json AS allocations FROM craft_operations
+      WHERE state NOT IN ('completed','complete','failed') AND id <> ?`).all(String(excludeOperationId || ''))
+    const reserved = this.db.prepare('SELECT item_key AS itemKey FROM inventory_reservations WHERE reservation_id = ?')
+    const sourceBox = this.db.prepare(`SELECT owner_uuid AS owner, old_box_item_key AS oldKey, target_item_json AS target,
+      new_box_item_json AS newBox, extracted_items_json AS extracted, reservation_context_json AS context
+      FROM shulker_repack_recovery WHERE bot_id = ?`)
     for (const row of rows) {
-      let data = null
-      try { data = JSON.parse(row.dataJson || '{}') } catch { continue }
-      walk(data.held)
-      walk(data.physicalTotals)
-      walk(data.recoveryBaseline)
-      walk(data.recoveryIntent?.baseline)
-      walk(data.pending?.before)
-      walk(data.pending?.expectedConsumed)
-      walk(data.pending?.expectedProduced)
-    }
-    if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inventory_reservations'").get()) {
-      const reserved = this.db.prepare(`
-        SELECT DISTINCT r.item_key AS itemKey
-        FROM inventory_reservations r
-        JOIN craft_operations c ON c.id = r.reservation_id
-        WHERE c.state NOT IN ('completed','complete','failed') AND c.id <> ?
-      `).all(String(excludeOperationId || ''))
-      for (const value of reserved) {
-        if (value?.itemKey) keys.add(String(value.itemKey))
+      try {
+        const data = JSON.parse(row.dataJson)
+        for (const pending of [data?.pending, data?.recoveryIntent?.pending]) {
+          if (pending != null && (!Array.isArray(pending.before) ||
+              (!Array.isArray(pending.expectedProduced) && !Array.isArray(data.recoveryIntent?.observed)))) {
+            throw new Error('待确认转换缺少背包证据')
+          }
+        }
+        const observed = []
+        const box = sourceBox.get(row.botId)
+        if (box) {
+          const id = JSON.parse(box.context).reservationId
+          if (id === row.id || (!id && box.owner === JSON.parse(row.ownerJson).uuid)) {
+            observed.push({ itemKey: box.oldKey }, JSON.parse(box.target), ...JSON.parse(box.extracted))
+            if (box.newBox) observed.push(JSON.parse(box.newBox))
+          }
+        }
+        const scope = craftReconciliationKeys({
+          data, reservations: JSON.parse(row.allocations), reserved: reserved.all(row.id), observed, candidates,
+          itemsById: id => this.getItemsByItemId(id)
+        })
+        if (!scope.size && (row.phase !== 'ready' || !Array.isArray(data.held) || data.pendingReturnChestId != null || data.recoveryIntent)) {
+          throw new Error('缺少本单预留、持有或转换的物品标识')
+        }
+        for (const key of scope) keys.add(key)
+      } catch (error) {
+        throw new Error(`合成单 ${row.id} 的对账范围无法确认（${error.message}），请复核该单后再同步。`, { cause: error })
       }
     }
     return keys
@@ -5415,7 +5411,7 @@ class StoreDb {
     // 恢复对账事务自己（craftOperationId 存在）结算自己的键，只剔除
     // "其他"在途记录的键；普通同步对账剔除全部在途键。
     const craftDeferredKeys = this.pendingCraftReconciliationKeys({
-      excludeOperationId: String(context.craftOperationId || '')
+      excludeOperationId: String(context.craftOperationId || ''), candidates: actualTotals
     })
     const scopeKeys = itemKeys === undefined ? null : new Set(itemKeys)
     const deferKeys = row => (!scopeKeys || scopeKeys.has(row.itemKey)) && !deferredKeys.has(row.itemKey) && !craftDeferredKeys.has(row.itemKey)

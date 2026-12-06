@@ -38,8 +38,11 @@ function fixture (options = {}) {
   ledger.begin({ id, botId: 'bot-a', owner: { uuid: 'alice', username: 'Alice' }, actor: 'Alice', allocations: before,
     data: options.ready ? { held: [], pending: null, physicalTotals: before, accountTotalsAtStart, stepIndex: 0 } : undefined })
   if (!options.ready) {
+    const takes = stored.map((value, slot) => ({
+      slot, ownerUuid: 'alice', itemKey: catalog.fromPrismarineItem(value).itemKey, amount: value.count
+    }))
     stored = []
-    refresh({ cause: 'craft', takeKeys: before.map(item => item.itemKey) })
+    refresh({ cause: 'craft', takes })
   }
   const data = {
     held: products,

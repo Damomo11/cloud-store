@@ -82,4 +82,36 @@ function expandCraftSnapshots (data, database, { terminal = false } = {}) {
   return next
 }
 
-module.exports = { compactCraftSnapshots, expandCraftSnapshots }
+// A whole-warehouse baseline supplies variants for old itemId-only evidence.
+// Its unrelated rows never become part of the order's reconciliation scope.
+function craftReconciliationKeys ({ data, reservations, reserved, observed, candidates, itemsById }) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('合成记录格式无效')
+  if (Object.hasOwn(data, 'snapshotFormat') && data.snapshotFormat !== FORMAT) throw new Error('未知合成快照格式')
+  const keys = new Set()
+  const ids = new Set()
+  const add = rows => {
+    if (rows == null) return
+    if (!Array.isArray(rows)) throw new Error('合成物品记录格式无效')
+    for (const row of rows) {
+      if (!row?.itemKey && !row?.itemId && !row?.sourceShulkerItemKey && !row?.reservationItemKey) throw new Error('缺少物品标识')
+      for (const key of [row.itemKey, row.sourceShulkerItemKey, row.reservationItemKey]) {
+        if (key) keys.add(String(key))
+      }
+      if (!row.itemKey && row.itemId) ids.add(String(row.itemId))
+    }
+  }
+  for (const rows of [reservations, reserved, data.inputs, data.boxReservations, data.held, data.recoveryIntent?.observed, observed]) add(rows)
+  for (const pending of [data.pending, data.recoveryIntent?.pending]) {
+    if (pending == null) continue
+    for (const field of ['before', 'expectedConsumed', 'expectedProduced']) add(pending[field])
+  }
+  if (ids.size) {
+    for (const id of ids) add(itemsById(id))
+    for (const rows of [data.physicalTotals, data.recoveryBaseline, data.recoveryIntent?.baseline, candidates]) {
+      for (const row of rows || []) if (row?.itemKey && ids.has(row.itemId)) keys.add(row.itemKey)
+    }
+  }
+  return keys
+}
+
+module.exports = { compactCraftSnapshots, expandCraftSnapshots, craftReconciliationKeys }

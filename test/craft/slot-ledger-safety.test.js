@@ -380,3 +380,32 @@ function serverWithdrawalFixture () {
   }
   return { ...f, warehouse, catalog, server, chest, bot, withdrawals: () => withdrawals, close: () => f.db.close() }
 }
+
+test('a craft protects its sources and pending conversion while unrelated inventory still reconciles', t => {
+  const f = fixture()
+  t.after(() => f.db.close())
+  seed(f.db, material, 2)
+  f.db.addBalanceItems('bob', [qty(other, 5)])
+  f.db.upsertItem(output)
+  const op = begin(f, [qty(material, 2)])
+  const pending = { before: [qty(material, 2)], expectedConsumed: [qty(material, 2)], expectedProduced: [{ itemId: output.itemId, amount: 4 }] }
+  f.ledger.checkpoint(op.id, 'crafting', { ...op.data, held: [qty(material, 2)], pending })
+  f.db.beginShulkerRepackRecovery('bot-a', { ownerUuid: 'alice', oldBoxItemKey: 'box:source',
+    targetItem: material, beforeAmount: 2, requestedAmount: 1, reservationContext: { reservationId: op.id } })
+  assert.deepEqual([...f.db.pendingCraftReconciliationKeys()].sort(), ['box:source', material.itemKey, output.itemKey].sort())
+  assert.equal(f.db.pendingCraftReconciliationKeys({ excludeOperationId: op.id }).size, 0)
+  for (let i = 0; i < 2; i++) f.db.reconcileTotalsToMomo([])
+  assert.equal(f.db.getBalance('bob', other.itemKey), 0)
+  assert.equal(f.db.getBalance('alice', material.itemKey), 2)
+  assert.equal(f.db.db.prepare("SELECT amount FROM inventory_mismatches WHERE owner_uuid='bob' AND kind='missing'").get().amount, 5)
+})
+
+test('an unreadable active craft journal blocks reconciliation with its order id', t => {
+  const f = fixture()
+  t.after(() => f.db.close())
+  seed(f.db, material, 2)
+  const op = begin(f, [qty(material, 2)])
+  f.db.db.prepare('UPDATE craft_operations SET data_json=? WHERE id=?').run('{broken', op.id)
+  assert.throws(() => f.db.reconcileTotalsToMomo([]), /craft:audit/)
+  assert.equal(f.db.getBalance('alice', material.itemKey), 2)
+})
