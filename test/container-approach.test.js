@@ -571,7 +571,7 @@ test('async bounded generator verifies shortlisted goal from explicit origin wit
       assert.ok(options.timeout <= 40)
       assert.equal(options.tickTimeout, 5)
       assert.equal(options.optimizePath, false)
-      assert.equal(options.resetEntityIntersects, false)
+      assert.equal(options.resetEntityIntersects, true)
       setImmediate(() => { yielded = true })
       yield { result: { status: 'partial' } }
       assert.equal(yielded, true)
@@ -587,4 +587,57 @@ test('async bounded generator verifies shortlisted goal from explicit origin wit
   } finally {
     require.cache[modulePath].exports = original
   }
+})
+
+test('repeated path probes reset entity intersections instead of accumulating corridor blockages', async () => {
+  const { EventEmitter } = require('node:events')
+  const mcData = require('minecraft-data')('1.21.11')
+  const Block = require('prismarine-block')(mcData)
+  const { pathfinder } = require('mineflayer-pathfinder')
+  const containerApproach = require('../src/containerApproach')
+
+  const makeBlock = (name, pos) => {
+    const b = new Block(mcData.blocksByName[name].id, mcData.blocksByName[name].defaultState, 0)
+    b.position = pos.clone()
+    return b
+  }
+
+  const bot = Object.assign(new EventEmitter(), {
+    version: '1.21.11',
+    registry: mcData,
+    supportFeature: () => true,
+    setControlState: () => {},
+    physics: {},
+    game: { minY: -64 },
+    entity: { position: new Vec3(-23044.45, -53, -24777.49), velocity: new Vec3(0, 0, 0), onGround: true, eyeHeight: 1.62, effects: {} },
+    entities: {
+      otherBot: { name: 'player', width: 0.6, height: 1.8, position: new Vec3(-23044.52, -53, -24777.45) }
+    },
+    inventory: { items: () => [] },
+    blockAt (position) {
+      const p = position.floored()
+      if (p.z === -24778 && (p.y === -53 || p.y === -52)) return makeBlock('air', p)
+      if (p.x === -23057 && p.y === -48 && p.z === -24776) return makeBlock('barrel', p)
+      return makeBlock('stone', p)
+    }
+  })
+  bot.entities.self = bot.entity
+  pathfinder(bot)
+
+  const config = structuredClone(DEFAULT_CONFIG)
+  config.debug = false
+  config.warehouse.layoutMode = 'cylinder'
+  config.warehouse.cylinder = { axis: 'x', tunnelCenter: { x: null, y: null, z: null }, yOffsets: [0, -1, 1] }
+  const warehouse = new Warehouse(bot, {}, {}, config)
+  const chest = { chestId: '-23057,-48,-24776', x: -23057, y: -48, z: -24776, blockName: 'barrel' }
+  const fromPosition = new Vec3(-23040.5, -53, -24777.5)
+  const movements = require('../src/warehouseMovements')(bot)
+
+  for (let i = 0; i < 45; i++) {
+    const prepared = await containerApproach.prepareContainerApproach(warehouse, chest, { fromPosition })
+    assert.equal(prepared.status, 'ready', `iteration ${i} should stay ready`)
+    assert.equal(prepared.reason, 'path_verified')
+    assert.equal(prepared.pathVerified, true)
+  }
+  assert.equal(movements.entityIntersections['-23045,-53,-24778'], 1)
 })
