@@ -9,6 +9,7 @@ const { shortKey } = require('../traceLog')
 const { createConfirmedWindowClicker } = require('./confirmed-window')
 const { planTransfer } = require('./transfer-plan')
 const { findCraftRecipes } = require('./live-recipes')
+const { canStackPhysically, physicalStackKey } = require('../utils')
 
 // A fragmented source stack can be split with right-clicks, but each click is
 // a separate server window action.  Keep small legacy batches compatible while
@@ -456,9 +457,10 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
         const normalized = catalog.fromPrismarineItem(value)
         const stackSize = Math.max(1, Number(value.stackSize || catalog.getStackSize(normalized.itemId) || 1))
         if (stackSize <= 1) continue
-        const entries = groups.get(normalized.itemKey) || []
+        const stackKey = physicalStackKey(value, catalog)
+        const entries = groups.get(stackKey) || []
         entries.push({ slot, count: Number(value.count) || 0, stackSize, itemKey: normalized.itemKey })
-        groups.set(normalized.itemKey, entries)
+        groups.set(stackKey, entries)
       }
       let selected = null
       for (const entries of groups.values()) {
@@ -527,7 +529,11 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
     const remaining = new Map()
     for (let slot = window.inventoryStart; slot < window.inventoryEnd; slot++) {
       const value = window.slots[slot]
-      if (value) remaining.set(slot, { count: Number(value.count) || 0, itemKey: catalog.fromPrismarineItem(value).itemKey })
+      if (value) remaining.set(slot, {
+        count: Number(value.count) || 0,
+        itemKey: catalog.fromPrismarineItem(value).itemKey,
+        stackKey: physicalStackKey(value, catalog)
+      })
     }
     const plan = []
     const groups = new Map()
@@ -545,29 +551,30 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
         const value = window.slots[slot]
         if (!value || source.count <= 0 || value.type !== group.ingredient.id ||
           (group.ingredient.metadata != null && value.metadata !== group.ingredient.metadata)) continue
-        const candidate = candidatesByKey.get(source.itemKey) || { total: 0, maxStack: 0, entries: [] }
+        const candidate = candidatesByKey.get(source.stackKey) || { itemKey: source.itemKey, total: 0, maxStack: 0, entries: [] }
         candidate.total += source.count
         candidate.maxStack = Math.max(candidate.maxStack, Number(value.stackSize || 1))
         candidate.entries.push({ slot, count: source.count, stackSize: Number(value.stackSize || 1) })
-        candidatesByKey.set(source.itemKey, candidate)
+        candidatesByKey.set(source.stackKey, candidate)
       }
       const selectedKeys = []
       const candidates = [...candidatesByKey.entries()]
         .filter(([, candidate]) => candidate.maxStack >= triggers && candidate.total >= triggers)
         .sort((left, right) => right[1].total - left[1].total)
-      for (const [itemKey, candidate] of candidates) {
+      for (const [stackKey, candidate] of candidates) {
         const availableCells = Math.floor(candidate.total / triggers)
         for (let index = 0; index < availableCells && selectedKeys.length < group.cells.length; index++) {
-          selectedKeys.push(itemKey)
+          selectedKeys.push(stackKey)
         }
       }
       if (selectedKeys.length < group.cells.length) return null
       for (const [index, cellIndex] of group.cells.entries()) {
         const cell = cells[cellIndex]
         const selectedKey = selectedKeys[index]
+        const candidate = candidatesByKey.get(selectedKey)
         let needed = triggers
         const sources = []
-        const matching = [...(candidatesByKey.get(selectedKey)?.entries || [])]
+        const matching = [...(candidate?.entries || [])]
         matching.sort((left, right) => {
           const leftCount = remaining.get(left.slot)?.count || 0
           const rightCount = remaining.get(right.slot)?.count || 0
@@ -581,7 +588,7 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
           const current = remaining.get(source.slot)
           if (!current || current.count <= 0) continue
           const count = Math.min(needed, current.count)
-          sources.push({ slot: source.slot, count, sourceCount: current.count, itemKey: selectedKey })
+          sources.push({ slot: source.slot, count, sourceCount: current.count, itemKey: candidate.itemKey })
           remaining.set(source.slot, { ...current, count: current.count - count })
           needed -= count
         }
@@ -1137,7 +1144,7 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
     for (let slot = 9; slot < 45; slot++) {
       const value = bot.inventory.slots[slot]
       if (!value) { if (empty < 0) empty = slot; continue }
-      if (value.count >= value.stackSize || catalog.fromPrismarineItem(value).itemKey !== key) continue
+      if (value.count >= value.stackSize || catalog.fromPrismarineItem(value).itemKey !== key || !canStackPhysically(value, item, catalog)) continue
       if (value.count + item.count <= value.stackSize) return slot
       if (partial < 0) partial = slot
     }
