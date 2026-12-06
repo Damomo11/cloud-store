@@ -3432,6 +3432,8 @@ class CloudStoreService {
     if (this.craftAutoRecoveryRunning || this.connectionInvalidated) return
     this.craftAutoRecoveryRunning = true
     let retry = false
+    let recipient = ''
+    let admin = ''
     try {
       if (this.config?.craft?.enabled === false || !this.bot._craftingExecutor) return
       if (!this.db.hasPendingCraft?.(this.botId)) {
@@ -3446,17 +3448,27 @@ class CloudStoreService {
         this.taskPool?.hasInFlightCraft?.(this.botId) || this.getCraftController().isBusy?.() ||
         this.taskPool?.queue?.some(task => task.stickyWorker?.botId === this.botId &&
           (task.type === 'craft_recovery' || task.resumeOperationId))) return
-      const admin = this.db.listAdmins().find(row => row.username)?.username || ''
+      const controller = this.getCraftController()
+      const opActor = op => String(op?.actor || op?.actorUsername || op?.owner?.username || '').trim()
+      const pendingOp = controller.ledger?.pending?.(this.botId)?.[0] ||
+        (this.db.pendingCraftOperations?.() || []).find(row => row.botId === this.botId)
+      admin = this.db.listAdmins().find(row => row.username)?.username || ''
+      recipient = opActor(pendingOp)
+      const taskUsername = recipient || admin
       console.log(`[craft:auto-recover] ${this.bot.username} retrying its pending craft journal`)
-      let result = await this.enqueueTask(admin, 'craft_recovery', worker => worker.getCraftController().recover(),
+      let result = await this.enqueueTask(taskUsername, 'craft_recovery', worker => worker.getCraftController().recover(),
         { exclusive: true, stickyWorker: this, silent: true, rejectOnError: true })
+      if (result?.operationId) {
+        recipient = opActor(controller.ledger?.get?.(result.operationId)) || recipient
+      }
       if (result?.status === 'resumable' && result.operationId && !this.connectionInvalidated) {
         // enqueueTask resolves after recovery has released its pool lease. The
         // resume is pinned to the original bot, even across a reconnect.
         const recovery = result
-        result = await this.enqueueTask(admin, 'craft', worker =>
+        result = await this.enqueueTask(recipient || taskUsername, 'craft', worker =>
           recoverAndResumeCraft(worker, worker.getCraftController(), recovery),
         { stickyWorker: this, resumeOperationId: recovery.operationId, silent: true, rejectOnError: true })
+        recipient = opActor(controller.ledger?.get?.(result?.operationId || recovery.operationId)) || recipient
       }
       retry = Boolean(this.db.hasPendingCraft?.(this.botId))
       if (!retry) {
@@ -3468,18 +3480,18 @@ class CloudStoreService {
           : result?.status === 'recovered'
             ? `机器人 ${this.bot.username} 已自动恢复中断合成，物品已回仓${result.diffRegistered ? '，差异已登记库存异常' : ''}。`
             : null
-        if (notice) for (const row of this.db.listAdmins()) if (row.username) this.msg(row.username, notice)
+        const target = recipient || admin
+        if (notice && target) this.msg(target, notice)
       }
       return result
     } catch (error) {
       retry = true
       const message = String(error?.message || error)
       console.error(`[craft:auto-recover] ${this.bot.username} will retry:`, message)
-      if (!error?.silent && this.craftAutoRecoveryLastError !== message) {
+      const target = recipient || admin
+      if (!error?.silent && target && this.craftAutoRecoveryLastError !== message) {
         this.craftAutoRecoveryLastError = message
-        for (const row of this.db.listAdmins()) {
-          if (row.username) this.msg(row.username, `机器人 ${this.bot.username} 自动合成恢复暂未完成，将退避重试：${message}`)
-        }
+        this.msg(target, `机器人 ${this.bot.username} 自动合成恢复暂未完成，将退避重试：${message}`)
       }
       return { status: 'retrying' }
     } finally {
