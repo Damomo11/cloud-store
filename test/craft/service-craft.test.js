@@ -46,6 +46,7 @@ function createFixture () {
     sent,
     tasks,
     close () {
+      clearTimeout(service.craftAutoRecoveryTimer)
       db.close()
       fs.rmSync(directory, { recursive: true, force: true })
     }
@@ -364,6 +365,7 @@ test('scheduleCraftAutoRecovery recovers a pending journal and notifies admins',
     // craft_recovery task manually like taskPool.dispatch would; the
     // admin notice fires after the task resolves.
     fixture.db.hasPendingCraft = () => true
+    fixture.service.ready = true
     fixture.service.scheduleCraftAutoRecovery()
     await new Promise(resolve => setTimeout(resolve, 5500))
     assert.equal(fixture.tasks.length, 1)
