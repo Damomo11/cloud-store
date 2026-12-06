@@ -1849,6 +1849,7 @@ class CloudStoreService {
       exclusive: Boolean(options.exclusive),
       resumeOperationId: options.resumeOperationId,
       stickyWorker,
+      rejectOnError: Boolean(options.rejectOnError),
       onQueued: position => {
         if (options.silent) return
         const stickyBusy = stickyWorker && (stickyWorker.active || stickyWorker.recoveringFromDeath)
@@ -3448,14 +3449,14 @@ class CloudStoreService {
       const admin = this.db.listAdmins().find(row => row.username)?.username || ''
       console.log(`[craft:auto-recover] ${this.bot.username} retrying its pending craft journal`)
       let result = await this.enqueueTask(admin, 'craft_recovery', worker => worker.getCraftController().recover(),
-        { exclusive: true, stickyWorker: this, silent: true })
+        { exclusive: true, stickyWorker: this, silent: true, rejectOnError: true })
       if (result?.status === 'resumable' && result.operationId && !this.connectionInvalidated) {
         // enqueueTask resolves after recovery has released its pool lease. The
         // resume is pinned to the original bot, even across a reconnect.
         const recovery = result
         result = await this.enqueueTask(admin, 'craft', worker =>
           recoverAndResumeCraft(worker, worker.getCraftController(), recovery),
-        { stickyWorker: this, resumeOperationId: recovery.operationId, silent: true })
+        { stickyWorker: this, resumeOperationId: recovery.operationId, silent: true, rejectOnError: true })
       }
       retry = Boolean(this.db.hasPendingCraft?.(this.botId))
       if (!retry) {
@@ -3474,7 +3475,7 @@ class CloudStoreService {
       retry = true
       const message = String(error?.message || error)
       console.error(`[craft:auto-recover] ${this.bot.username} will retry:`, message)
-      if (this.craftAutoRecoveryLastError !== message) {
+      if (!error?.silent && this.craftAutoRecoveryLastError !== message) {
         this.craftAutoRecoveryLastError = message
         for (const row of this.db.listAdmins()) {
           if (row.username) this.msg(row.username, `机器人 ${this.bot.username} 自动合成恢复暂未完成，将退避重试：${message}`)

@@ -386,8 +386,12 @@ class BotTaskPool {
       })
       task.resolve(result)
     } catch (error) {
-      worker.handleCommandError(task.username, error)
-      task.resolve(null)
+      if (task.rejectOnError) {
+        task.reject(error)
+      } else {
+        worker.handleCommandError(task.username, error)
+        task.resolve(null)
+      }
     } finally {
       this.inFlight.delete(worker)
       this.resolveCraftDrainWaiters()
