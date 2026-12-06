@@ -257,3 +257,38 @@ test('未定位搜索跳过仍被占用的木桶，在下一桶取货并保留�
   assert.ok(warehouse.warehouseState.barrelSlotLeases.get('a').get(other).has(0))
   assert.equal(warehouse.warehouseState.barrelLeases.size, 0)
 })
+
+test('buildUnlocatedSearchGroups pre-sorts huge negative-coordinate chest pools by distance before approach resolution', () => {
+  const chests = []
+  for (let x = -23015; x >= -23068; x--) {
+    for (let y = -45; y >= -58; y--) {
+      for (let z = -24774; z >= -24778; z--) {
+        chests.push({ chestId: `${x},${y},${z}`, x, y, z, blockName: 'barrel' })
+      }
+    }
+  }
+  const { warehouse } = createFixture({ limit: 5, chests })
+  warehouse.bot.entity.position = new Vec3(-23054.22, -53, -24777.5)
+  let resolveCalls = 0
+  warehouse.resolveContainerApproach = (chest, options = {}) => {
+    resolveCalls++
+    if (options.budget) {
+      if (options.budget.remaining < 8) {
+        options.budget.remaining = 0
+        return { status: 'unknown', distance: Infinity, reason: 'budget_exhausted' }
+      }
+      options.budget.remaining -= 8
+    }
+    const from = options.fromPosition || warehouse.bot.entity.position
+    return {
+      status: 'ready',
+      distance: Math.hypot((chest.x + 0.5) - from.x, (chest.y + 0.5) - from.y, (chest.z + 0.5) - from.z),
+      position: new Vec3(chest.x, chest.y, chest.z + 1)
+    }
+  }
+
+  const groups = warehouse.buildUnlocatedSearchGroups()
+  assert.equal(groups.length, 5)
+  assert.ok(groups.every(group => Math.abs(group.slots[0].x - (-23054)) <= 2), '无记录搜索也应命中身边近处木桶')
+  assert.ok(resolveCalls < 1500 && resolveCalls < chests.length / 2, `expected bounded resolution checks, got ${resolveCalls}`)
+})

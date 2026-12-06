@@ -1118,35 +1118,33 @@ class Warehouse {
 
     const origin = options.routePosition || this.bot.entity?.position || this.homePosition
     const resolve = this.containerRouteResolver()
-    const distanceSquared = chest => {
-      chest.approach ||= resolve(chest, { fromPosition: origin })
-      const distance = chest.approach?.status === 'ready' ? chest.approach.distance : Infinity
-      return distance * distance
-    }
-    let best
+    let best = null
     if (options.craftBatch) {
-      best = candidatePool
-        .sort((a, b) => {
-          const sameCapacity = b.sameItemFree - a.sameItemFree
-          if (sameCapacity) return sameCapacity
-          const distance = distanceSquared(a) - distanceSquared(b)
-          if (distance) return distance
-          return a.chestId.localeCompare(b.chestId)
+      if (candidatePool.length) {
+        let topCapacity = -Infinity
+        for (const chest of candidatePool) {
+          if (chest.sameItemFree > topCapacity) topCapacity = chest.sameItemFree
+        }
+        const topTier = candidatePool.filter(chest => chest.sameItemFree === topCapacity)
+        best = this.selectNearestChestsByApproach(topTier, origin, resolve, {
+          limit: 1,
+          compareTie: (a, b) => a.chestId.localeCompare(b.chestId)
         })[0] || null
+      }
     } else {
       // 容量优先；差距小（≤8 格）的桶里选最近的，省跑路
       candidatePool.sort((a, b) => b.score - a.score || b.sameItemFree - a.sameItemFree || b.emptySlots - a.emptySlots || a.chestId.localeCompare(b.chestId))
       const top = candidatePool[0]
       if (top) {
         const nearGroup = candidatePool.filter(chest => top.score - chest.score <= 8)
-        nearGroup.sort((a, b) => distanceSquared(a) - distanceSquared(b) || b.score - a.score || a.chestId.localeCompare(b.chestId))
-        best = nearGroup[0]
-      } else {
-        best = null
+        best = this.selectNearestChestsByApproach(nearGroup, origin, resolve, {
+          limit: 1,
+          compareTie: (a, b) => b.score - a.score || a.chestId.localeCompare(b.chestId)
+        })[0] || null
       }
     }
     if (best) {
-      distanceSquared(best)
+      best.approach ||= resolve(best, { fromPosition: origin })
       this.debug(`deposit candidate ${this.describeChest(best)} sameFree=${best.sameItemFree} emptySlots=${best.emptySlots}`)
     }
     return best
@@ -1816,12 +1814,74 @@ class Warehouse {
     return containerApproach.createGeometryCache(this)
   }
 
-  containerRouteResolver (budget = { remaining: 20000 }) {
+  containerRawDistance (chest, origin) {
+    if (!origin || !chest) return Infinity
+    const ox = Number(origin.x), oy = Number(origin.y), oz = Number(origin.z)
+    const cx = Number(chest.x), cy = Number(chest.y), cz = Number(chest.z)
+    if (!Number.isFinite(ox) || !Number.isFinite(oy) || !Number.isFinite(oz) ||
+        !Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(cz)) {
+      return Infinity
+    }
+    return Math.hypot((cx + 0.5) - ox, (cy + 0.5) - oy, (cz + 0.5) - oz)
+  }
+
+  containerApproachReachMargin () {
+    const rawReach = Number(this.bot?.entity?.attributes?.['minecraft:block_interaction_range']?.value)
+    const reach = Number.isFinite(rawReach) && rawReach > 0 ? rawReach : 4.5
+    return Math.max(8.5, reach + 4)
+  }
+
+  // 先按到 origin 的几何距离从近到远预排，再逐个校验真实可站位点；
+  // 一旦后续桶即使按最大交互半径扣减也不可能比已集齐的候选更近，立即剪枝，
+  // 避免在数千个桶里按 chestId 字典序耗尽共享预算而把近处桶误判为 Infinity。
+  selectNearestChestsByApproach (chests, origin, resolve, options = {}) {
+    const list = Array.isArray(chests) ? chests : []
+    if (!list.length) return []
+    const limit = Math.max(1, Number(options.limit) || 1)
+    const compareId = (a, b) => String(a?.chestId || '').localeCompare(String(b?.chestId || ''))
+    const compareTie = typeof options.compareTie === 'function' ? options.compareTie : compareId
+    const margin = this.containerApproachReachMargin()
+    const ordered = list
+      .map(chest => ({ chest, rawDistance: this.containerRawDistance(chest, origin) }))
+      .sort((a, b) => (a.rawDistance - b.rawDistance) || compareTie(a.chest, b.chest) || compareId(a.chest, b.chest))
+
+    const minEvaluations = Math.min(ordered.length, Math.max(limit, 16))
+    const ready = []
+    const fallbacks = []
+    const compareReady = (a, b) => (a.approach.distance - b.approach.distance) ||
+      compareTie(a, b) || compareId(a, b)
+    let evaluated = 0
+    for (const entry of ordered) {
+      if (evaluated >= minEvaluations && ready.length >= limit && Number.isFinite(entry.rawDistance)) {
+        const cutoff = ready[limit - 1].approach.distance
+        if (entry.rawDistance - margin > cutoff) break
+      }
+      evaluated++
+      const chest = entry.chest
+      chest.approach ||= resolve(chest, { fromPosition: origin })
+      if (chest.approach?.status === 'ready' && Number.isFinite(chest.approach.distance)) {
+        ready.push(chest)
+        ready.sort(compareReady)
+        if (ready.length > limit) ready.length = limit
+      } else if (ready.length < limit) {
+        fallbacks.push(chest)
+      }
+    }
+    if (ready.length >= limit) return ready
+    fallbacks.sort((a, b) => compareTie(a, b) || compareId(a, b))
+    return [...ready, ...fallbacks.slice(0, limit - ready.length)]
+  }
+
+  containerRouteResolver (options = {}) {
+    const budget = options && Object.prototype.hasOwnProperty.call(options, 'budget')
+      ? options.budget
+      : (options && Object.prototype.hasOwnProperty.call(options, 'remaining') ? options : { remaining: 20000 })
+    const trace = options?.trace === true
     const cache = new Map()
     const geometryCache = this.createContainerGeometryCache()
     return (chest, { fromPosition } = {}) => {
       const key = `${chest.chestId || `${chest.x},${chest.y},${chest.z}`}|${fromPosition?.x},${fromPosition?.y},${fromPosition?.z}`
-      if (!cache.has(key)) cache.set(key, this.resolveContainerApproach(chest, { fromPosition, budget, geometryCache }))
+      if (!cache.has(key)) cache.set(key, this.resolveContainerApproach(chest, { fromPosition, budget, geometryCache, trace }))
       return cache.get(key)
     }
   }
@@ -2616,22 +2676,18 @@ class Warehouse {
     }
     const origin = this.bot.entity?.position || this.homePosition
     const resolve = this.containerRouteResolver()
-    return chests
-      .map(chest => {
-        const approach = resolve(chest, { fromPosition: origin })
-        return { chest: { ...chest, approach }, distance: approach?.status === 'ready' ? approach.distance : Infinity }
-      })
-      .sort((a, b) => a.distance - b.distance || String(a.chest.chestId).localeCompare(String(b.chest.chestId)))
-      .slice(0, limit)
-      .map(({ chest }) => ({
-        chestId: chest.chestId,
-        // 没有账本记录，不能假装是 0 个——用 null 表示"未知"，
-        // 避免下游把它当成"账本说这个桶是空的"。
-        recordedAmount: null,
-        unknown: true,
-        approach: chest.approach,
-        slots: [{ x: chest.x, y: chest.y, z: chest.z, blockName: chest.blockName }]
-      }))
+    return this.selectNearestChestsByApproach(chests, origin, resolve, {
+      limit,
+      compareTie: (a, b) => String(a.chestId).localeCompare(String(b.chestId))
+    }).map(chest => ({
+      chestId: chest.chestId,
+      // 没有账本记录，不能假装是 0 个——用 null 表示"未知"，
+      // 避免下游把它当成"账本说这个桶是空的"。
+      recordedAmount: null,
+      unknown: true,
+      approach: chest.approach,
+      slots: [{ x: chest.x, y: chest.y, z: chest.z, blockName: chest.blockName }]
+    }))
   }
 
   // 搜一个没有槽位记录的木桶：单次尝试、最多等 unlocatedBarrelWaitMs，
@@ -5517,7 +5573,9 @@ class Warehouse {
 
   resolveContainerApproach (chest, options = {}) {
     const approach = containerApproach.resolveContainerApproach(this, chest, options)
-    this.traceContainerApproach(chest, approach, options.fromPosition || this.bot.entity?.position)
+    if (options.trace !== false) {
+      this.traceContainerApproach(chest, approach, options.fromPosition || this.bot.entity?.position)
+    }
     return approach
   }
 
