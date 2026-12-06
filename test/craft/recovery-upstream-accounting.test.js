@@ -5,6 +5,7 @@ const os = require('node:os')
 const path = require('node:path')
 const StoreDb = require('../../src/db')
 const CraftLedger = require('../../src/craft/ledger')
+const { CraftController } = require('../../src/craft/controller')
 const CloudStoreWebServer = require('../../src/webServer')
 const { DEFAULT_CONFIG } = require('../../src/config')
 
@@ -24,36 +25,35 @@ function fixture (t) {
   t.after(() => { if (db.db.open) db.close(); fs.rmSync(directory, { recursive: true, force: true }) })
   return {
     get db () { return db }, ledger, server,
-    begin (id = 'craft:a', botId = 'bot-a') {
+    begin (id = 'craft:a', botId = 'bot-a', data = {}) {
       return ledger.begin({ id, botId, owner: { uuid: 'alice', username: 'Alice' }, target: {}, allocations: [],
-        data: { held: [], pending: null, stepIndex: 0 } })
+        data: { held: [], pending: null, stepIndex: 0, physicalTotals: [qty(diamond, 10)], ...data } })
     },
     reopen () { db.close(); db = new StoreDb(dbPath, config); server.db = db }
   }
 }
 
-test('recovery reconciles its own journal with upstream extra and missing allocation policy', t => {
+test('slot refresh records owner losses and unknown extras while a craft journal remains open', t => {
   const f = fixture(t)
+  const chestId = '0,64,0'
+  f.db.upsertChest({ chestId, x: 0, y: 64, z: 0, blockName: 'barrel' })
+  // 把原有无着账实物落库，不能同时保留两份余额。
+  f.db.replaceChestSlots(chestId, [{ ...diamond, slot: 0, amount: 10 }], {
+    cause: 'deposit', owner: 'alice', creditClaims: [{ ownerUuid: 'alice', itemKey: diamond.itemKey, limit: 10 }]
+  })
   f.begin()
-  // 新行为（2026-11-22 按机器人拆锁）：普通对账放行不再全库拒绝。该单
-  // allocations 为空，没有在途预留键，diamond 账面 10 vs 实扫 8 的缺额
-  // 按常规同步规则处理（登记 unresolved + 缺口扣账留痕）。
+  f.db.replaceChestSlots(chestId, [{ ...diamond, slot: 0, amount: 8 }, { ...stick, slot: 1, amount: 4 }], { cause: 'sync' })
   const plain = f.db.reconcileTotalsToMomo([qty(diamond, 8), qty(stick, 4)])
-  assert.deepEqual(plain.addedToMomo.map(item => item.itemKey), ['stick|plain'], 'non-pending keys reconcile normally')
-  assert.equal(plain.unresolved[0]?.itemKey, 'diamond|plain')
-  assert.equal(plain.unresolved[0]?.amount, 2)
-  // 之后的恢复对账结算（allowedOperationId=craft:a）沿用原校验：账面已被
-  // 第一次普通对账的"同步即扣"修正为 8，stick 也已划入 momo，第二次对账
-  // 是幂等空转（addedToMomo 空）。
+  assert.deepEqual(plain.addedToMomo, [], 'slot refresh has already booked the unknown extra to momo')
+  assert.deepEqual(plain.unresolved, [])
   const result = f.db.reconcileTotalsToMomo([qty(diamond, 8), qty(stick, 4)], 'craft:a')
   assert.equal(f.db.getBalance('alice', diamond.itemKey), 8)
   assert.equal(f.db.getBalance(f.db.momoOwner, stick.itemKey), 4)
   assert.deepEqual(result.addedToMomo, [])
   const missing = f.db.db.prepare("SELECT amount, balance_adjusted FROM inventory_mismatches WHERE kind = 'missing'").get()
   assert.deepEqual(missing, { amount: 2, balance_adjusted: 2 })
-  // 新行为：craft:a 的恢复对账事务结束后不再有全局锁，普通 adjustBalance
-  // 放行（旧测试用它验证恢复豁免不逃逸；拆锁后这条路径由 pendingCraftBotIds
-  // 的机器人锁覆盖，见 multi-bot-recovery.test.js）。
+  const extra = f.db.db.prepare("SELECT owner_uuid AS owner, amount FROM inventory_mismatches WHERE kind = 'extra'").get()
+  assert.deepEqual(extra, { owner: f.db.momoOwner, amount: 4 })
   assert.doesNotThrow(() => f.db.adjustBalance('alice', diamond.itemKey, 1))
 })
 
@@ -69,57 +69,103 @@ test('plain reconciliation defers pending-craft reservation keys instead of drai
   assert.equal(f.db.getBalance('alice', diamond.itemKey), 10, 'deferred keys are not swept into momo or deducted')
 })
 
-test('recovery delta sync does not deduct unrelated stock omitted by a stale chest cache', t => {
+test('craft fallback does not deduct unrelated stock omitted by a stale chest cache', t => {
   const f = fixture(t)
-  f.begin()
-  f.db.addInventoryMismatch('missing', 'alice', 'Alice', diamond, 1, 'pre-existing shortage')
   const staleCache = [qty(diamond, 8)]
-  const result = f.db.reconcileRecoveryDeltaToMomo(staleCache, staleCache, 'craft:a')
-  assert.deepEqual(result, {
-    addedToMomo: [],
-    removedFromMomo: [],
-    unresolved: [],
-    driftRepair: { repaired: 0, movedAmount: 0 },
-    diffSummary: {
-      missingBoxKinds: 0,
-      missingPlainKinds: 0,
-      extraBoxKinds: 0,
-      extraPlainKinds: 0,
-      missingTop: [],
-      extraTop: []
-    }
-  })
+  f.begin('craft:a', 'bot-a', { physicalTotals: staleCache, recoveryBaseline: staleCache })
+  f.db.addInventoryMismatch('missing', 'alice', 'Alice', diamond, 1, 'pre-existing shortage')
+  const controller = new CraftController({ db: f.db, ledger: f.ledger, botId: 'bot-a',
+    bot: { inventory: { items: () => [] } }, catalog: { aggregatePrismarineItems: items => items } })
+
+  const result = controller.settleRecoveryDiff(new Error('verified physical mismatch'), staleCache, () => {})
+
+  assert.equal(result.status, 'recovered')
+  assert.equal(result.diffRegistered, false)
   assert.equal(f.db.getBalance('alice', diamond.itemKey), 10)
   assert.equal(f.db.db.prepare("SELECT status FROM inventory_mismatches WHERE note = 'pre-existing shortage'").get().status, 'open')
+  assert.equal(f.db.db.prepare('SELECT COUNT(*) AS n FROM inventory_mismatches').get().n, 1)
+  assert.equal(f.ledger.pending().length, 0)
 })
 
-test('recovery delta sync applies existing extra and missing policies only to changed totals', t => {
+test('craft fallback records only its backpack delta without changing returned slot owners', t => {
   const f = fixture(t)
-  f.begin()
-  const result = f.db.reconcileRecoveryDeltaToMomo(
-    [qty(diamond, 10)], [qty(diamond, 8), qty(stick, 3)], 'craft:a'
-  )
+  const before = [qty(diamond, 10)]
+  const observed = [qty(diamond, 8), qty(stick, 3)]
+  f.begin('craft:a', 'bot-a', { recoveryIntent: { baseline: before, observed, pending: { before } } })
+  const chestId = '0,64,0'
+  f.db.upsertChest({ chestId, x: 0, y: 64, z: 0, blockName: 'barrel' })
+  f.db.adjustUnlocated('alice', diamond.itemKey, -10)
+  f.db.replaceChestSlots(chestId, observed.map((item, slot) => ({ ...item, slot })), { cause: 'return', owner: 'alice' })
+  const controller = new CraftController({ db: f.db, ledger: f.ledger, botId: 'bot-a',
+    bot: { inventory: { items: () => [] } }, catalog: { aggregatePrismarineItems: items => items } })
+
+  const result = controller.settleRecoveryDiff(new Error('unproven conversion'), observed, () => {})
+
+  assert.equal(result.diffRegistered, true)
   assert.equal(f.db.getBalance('alice', diamond.itemKey), 8)
-  assert.equal(f.db.getBalance(f.db.momoOwner, stick.itemKey), 3)
-  assert.equal(result.unresolved[0].amount, 2)
-  assert.equal(result.addedToMomo[0].amount, 3)
-  const missing = f.db.db.prepare("SELECT amount, balance_adjusted FROM inventory_mismatches WHERE kind = 'missing'").get()
-  assert.deepEqual(missing, { amount: 2, balance_adjusted: 2 })
+  assert.equal(f.db.getBalance('alice', stick.itemKey), 3)
+  assert.equal(f.db.getBalance(f.db.momoOwner, stick.itemKey), 0)
+  const missing = f.db.db.prepare("SELECT owner_uuid AS owner, amount, balance_adjusted FROM inventory_mismatches WHERE kind = 'missing'").get()
+  assert.deepEqual(missing, { owner: 'alice', amount: 2, balance_adjusted: 2 })
+  const extra = f.db.db.prepare("SELECT owner_uuid AS owner, amount FROM inventory_mismatches WHERE kind = 'extra'").get()
+  assert.deepEqual(extra, { owner: 'alice', amount: 3 })
+  assert.equal(f.db.db.prepare("SELECT COUNT(*) AS n FROM transactions WHERE type = 'sync_deduct'").get().n, 0)
 })
 
-test('a recovery exemption never bypasses another unfinished journal', t => {
+test('Web review of a craft loss cannot deduct surviving stock and extras keep their recorded source', t => {
+  const f = fixture(t)
+  const before = [qty(diamond, 10)]
+  const observed = [qty(diamond, 8), qty(stick, 3)]
+  f.begin('craft:a', 'bot-a', { recoveryIntent: { baseline: before, observed, pending: { before } } })
+  const chestId = '0,64,0'
+  f.db.upsertChest({ chestId, x: 0, y: 64, z: 0, blockName: 'barrel' })
+  f.db.adjustUnlocated('alice', diamond.itemKey, -10)
+  f.db.replaceChestSlots(chestId, observed.map((item, slot) => ({ ...item, slot })), { cause: 'return', owner: 'alice' })
+  const controller = new CraftController({ db: f.db, ledger: f.ledger, botId: 'bot-a',
+    bot: { inventory: { items: () => [] } }, catalog: { aggregatePrismarineItems: items => items } })
+  controller.settleRecoveryDiff(new Error('unproven conversion'), observed, () => {})
+  const rows = f.db.db.prepare('SELECT id, kind FROM inventory_mismatches').all()
+
+  f.server.apiAdminMismatchDeduct({}, { id: rows.find(row => row.kind === 'missing').id })
+  f.server.apiAdminMismatchResolve({}, { id: rows.find(row => row.kind === 'extra').id, targetOwnerUuid: f.db.momoOwner })
+
+  assert.equal(f.db.getBalance('alice', diamond.itemKey), 8)
+  assert.equal(f.db.getBalance('alice', stick.itemKey), 0)
+  assert.equal(f.db.getBalance(f.db.momoOwner, stick.itemKey), 3)
+  assert.equal(f.db.db.prepare("SELECT COUNT(*) AS n FROM transactions WHERE type = 'web_admin_mismatch_deduct'").get().n, 0)
+  assert.equal(f.db.db.prepare("SELECT COUNT(*) AS n FROM inventory_mismatches WHERE status = 'open'").get().n, 0)
+})
+
+test('craft fallback finishes only its own journal and leaves another bot claims unchanged', t => {
   const f = fixture(t)
   f.begin()
   f.begin('craft:b', 'bot-b')
-  // 新行为：craft:a 的恢复对账放行（不再全库拒绝），diamond 账面 10 vs
-  // 实扫 0 按常规规则结算（扣 alice + 留痕）；craft:b 的记录原样保留。
-  const result = f.db.reconcileTotalsToMomo([], 'craft:a')
-  assert.deepEqual(result.addedToMomo, [])
-  assert.equal(result.unresolved[0]?.itemKey, 'diamond|plain')
-  assert.equal(result.unresolved[0]?.amount, 10)
-  assert.ok(f.db.db.prepare("SELECT COUNT(*) AS n FROM inventory_mismatches WHERE kind = 'missing' AND owner_uuid = 'alice'").get().n >= 1,
-    'shortage is registered for review instead of locking the store')
-  assert.equal(f.ledger.pending().length, 2)
+  f.db.reserveInventory('craft:b', [{ ownerUuid: 'alice', ...diamond, amount: 4 }])
+  const controller = new CraftController({ db: f.db, ledger: f.ledger, botId: 'bot-a',
+    bot: { inventory: { items: () => [] } }, catalog: { aggregatePrismarineItems: items => items } })
+
+  const result = controller.settleRecoveryDiff(new Error('verified physical mismatch'), [], () => {})
+
+  assert.equal(result.status, 'recovered')
+  assert.equal(f.db.getBalance('alice', diamond.itemKey), 10)
+  assert.equal(f.db.db.prepare('SELECT COUNT(*) AS n FROM inventory_mismatches').get().n, 0)
+  assert.deepEqual(f.ledger.pending().map(operation => operation.id), ['craft:b'])
+  assert.equal(f.ledger.listCraftReservations('craft:b')[0].amount, 4)
+})
+
+test('craft fallback still reconciles its owner unlocated claims within the exact order keys', t => {
+  const f = fixture(t)
+  f.begin('craft:a', 'bot-a', { inputs: [qty(diamond, 10)], recoveryBaseline: [qty(diamond, 10)] })
+  const controller = new CraftController({ db: f.db, ledger: f.ledger, botId: 'bot-a',
+    bot: { inventory: { items: () => [] } }, catalog: { aggregatePrismarineItems: items => items } })
+
+  const result = controller.settleRecoveryDiff(new Error('verified physical mismatch'), [qty(diamond, 8)], () => {})
+
+  assert.equal(result.diffRegistered, true)
+  assert.equal(f.db.getBalance('alice', diamond.itemKey), 8)
+  const missing = f.db.db.prepare("SELECT owner_uuid AS owner, amount, balance_adjusted FROM inventory_mismatches WHERE kind = 'missing'").get()
+  assert.deepEqual(missing, { owner: 'alice', amount: 2, balance_adjusted: 2 })
+  assert.equal(f.ledger.pending().length, 0)
 })
 
 test('a failed recovery transaction rolls back upstream reconciliation and mismatch notes together', t => {
@@ -164,13 +210,16 @@ test('manual missing rows keep the legacy default of no prior deduction', t => {
   assert.equal(f.db.getBalance('alice', diamond.itemKey), 7)
 })
 
-test('confirmed withdrawal shortages record their automatic deduction for later Web review', t => {
+test('withdraw shortage reports stay unadjusted until reliable slot evidence or Web review deducts them', t => {
   const f = fixture(t)
   f.db.deductConfirmedMissing('alice', 'Alice', [qty(diamond, 2)])
   const row = f.db.db.prepare('SELECT id, balance_adjusted FROM inventory_mismatches').get()
-  assert.equal(row.balance_adjusted, 2)
+  assert.equal(row.balance_adjusted, 0)
+  assert.equal(f.db.getBalance('alice', diamond.itemKey), 10)
+  f.server.apiAdminMismatchDeduct({}, { id: row.id })
   f.server.apiAdminMismatchDeduct({}, { id: row.id })
   assert.equal(f.db.getBalance('alice', diamond.itemKey), 8)
+  assert.equal(f.db.db.prepare('SELECT balance_adjusted FROM inventory_mismatches WHERE id = ?').get(row.id).balance_adjusted, 2)
 })
 
 test('upgrading old sync shortage notes prevents a second deduction while unrelated old notes stay unadjusted', t => {

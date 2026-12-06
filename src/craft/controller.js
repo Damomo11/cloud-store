@@ -1399,7 +1399,14 @@ class CraftController {
   settleRecoveryDiff (error, actual, check) {
     const operation = this.ledger.pending(this.botId)[0]
     if (!operation || !Array.isArray(actual)) throw new Error('恢复差异结算缺少本轮实物账本。')
-    const baseline = operation.data.recoveryIntent?.baseline || operation.data.recoveryBaseline || operation.data.physicalTotals
+    const intent = operation.data.recoveryIntent
+    const pending = intent?.pending
+    if (pending && (!Array.isArray(pending.before) || !Array.isArray(intent.observed))) {
+      throw new Error('恢复差异结算缺少本单合成前后的背包证据；恢复记录仍保留。')
+    }
+    const missing = pending ? difference(pending.before, intent.observed) : []
+    const extra = pending ? difference(intent.observed, pending.before) : []
+    const baseline = intent?.baseline || operation.data.recoveryBaseline || operation.data.physicalTotals
     if (!Array.isArray(baseline)) throw new Error('恢复差异结算缺少原始实物基线。')
     const ledgerBaseline = this.recoveryLedgerBaseline(operation)
     const accountingBaseline = this.recoveryAccountingBaseline(operation, baseline)
@@ -1411,11 +1418,21 @@ class CraftController {
       const result = this.db.runWithBotContext
         ? this.db.runWithBotContext({ botId: this.botId }, reconciliation)
         : reconciliation()
+      // Slot refreshes already booked the take and return. Keep the interrupted
+      // backpack delta for review without deducting the missing input again.
+      for (const [kind, items] of [['missing', missing], ['extra', extra]]) {
+        for (const item of items) {
+          this.db.addInventoryMismatch(kind, operation.owner.uuid, operation.owner.username || operation.owner.uuid,
+            item, item.amount, `合成恢复 operation=${operation.id}；中断背包${kind === 'missing' ? '减少' : '增加'} x${item.amount}；取存已按格子账记账，本次只留痕待复核。`,
+            kind === 'missing' ? item.amount : 0)
+        }
+      }
       this.ledger.checkpoint(operation.id, 'ready', { ...operation.data, held: [], pending: null,
         physicalTotals: actual, recoveryBaseline: baseline, recoveryLedgerBaseline: ledgerBaseline, recoveryReconciled: true })
       this.ledger.finish(operation.id, 'failed', `恢复对账重试 ${RECOVER_RETRY_ATTEMPTS} 次未通过，已同步实物账目并登记差异：${error.message}`)
       return { status: 'recovered', operationId: operation.id,
-        diffRegistered: Boolean(result.addedToMomo.length || result.removedFromMomo.length || result.unresolved.length) }
+        diffRegistered: Boolean(missing.length || extra.length || result.addedToMomo.length || result.removedFromMomo.length ||
+          result.deductedUnlocated?.length || result.unresolved.length) }
     })
   }
 

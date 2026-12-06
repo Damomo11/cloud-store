@@ -362,6 +362,9 @@ test('an unrecoverable reconciliation mismatch settles as a registered diff and 
     // 差异登记进库存异常（cobblestone 多 1），管理员可在 Web 复核。
     const mismatches = f.db.db.prepare('SELECT * FROM inventory_mismatches WHERE status = ?').all('open')
     assert.ok(mismatches.some(row => row.kind === 'extra' && row.amount === 1), 'extra cobblestone registered')
+    const extra = catalog.fromPrismarineItem(f.make('cobblestone', 1))
+    assert.equal(f.db.getBalance('alice', extra.itemKey), 1)
+    assert.equal(f.db.getBalance(f.db.momoOwner, extra.itemKey), 0)
     // 未动 alice 的既有账面：原料归属保留。
     assert.equal(f.db.getBalance('alice', plank.itemKey), 2)
     assert.equal(f.db.getBalance('alice', stick.itemKey), 4)

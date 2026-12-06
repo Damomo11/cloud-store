@@ -25,16 +25,22 @@ function fixture (options = {}) {
   const before = catalog.aggregatePrismarineItems(toItems(inputItems))
   const products = catalog.aggregatePrismarineItems(toItems(productItems))
   let inventory = options.ready ? [] : toItems(options.observedItems || options.held || productItems)
-  let stored = options.ready ? toItems(inputItems) : []
+  let stored = toItems(inputItems)
   const db = new StoreDb(':memory:', config)
   const chest = { chestId: '0,64,0', x: 0, y: 64, z: 0, blockName: 'barrel' }
   db.upsertChest(chest)
-  db.addBalanceItems('alice', before)
+  const refresh = (context = {}) => db.replaceChestSlots(chest.chestId,
+    stored.map((value, slot) => ({ ...catalog.fromPrismarineItem(value), slot })), context)
+  refresh({ cause: 'deposit', owner: 'alice' })
   const ledger = new CraftLedger(db)
   const id = 'craft:server-evidence'
   const accountTotalsAtStart = db.getLedgerTotals()
   ledger.begin({ id, botId: 'bot-a', owner: { uuid: 'alice', username: 'Alice' }, actor: 'Alice', allocations: before,
     data: options.ready ? { held: [], pending: null, physicalTotals: before, accountTotalsAtStart, stepIndex: 0 } : undefined })
+  if (!options.ready) {
+    stored = []
+    refresh({ cause: 'craft', takeKeys: before.map(item => item.itemKey) })
+  }
   const data = {
     held: products,
     pending: {
@@ -64,8 +70,6 @@ function fixture (options = {}) {
   let deposits = 0
   let depositOptions = null
   let openAttempts = 0
-  const refresh = () => db.replaceChestSlots(chest.chestId, stored.map((value, slot) => ({ ...catalog.fromPrismarineItem(value), slot })))
-  refresh()
   const warehouse = {
     withWarehouseLock: fn => fn(),
     goHomeIfAway: async () => {},
@@ -82,7 +86,7 @@ function fixture (options = {}) {
       const deposited = catalog.aggregatePrismarineItems(inventory)
       stored.push(...inventory)
       inventory = []
-      refresh()
+      refresh({ cause: 'return', owner: options.ownerUuid || config.momoOwner })
       return { deposited, leftover: [], stopReason: '' }
     }
   }
@@ -107,9 +111,6 @@ test('slot-ledger recovery keeps unconsumed inputs out of produced deltas', asyn
     f.ledger.checkpoint(operation.id, 'crafting', { ...operation.data, pending: {
       ...operation.data.pending, expectedConsumed: consumed, triggers: 1, progressBefore: { stepIndex: 0, nextTrigger: 0 }
     } })
-    f.db.adjustBalance('alice', f.before[0].itemKey, -4)
-    const replace = f.db.replaceChestSlots.bind(f.db)
-    f.db.replaceChestSlots = (chestId, slots) => replace(chestId, slots, { owner: 'alice', cause: 'return' })
     assert.equal((await f.controller.recover()).status, 'recovered')
     assert.equal(f.confirmed(), 1)
     assert.equal(f.db.getBalance('alice', f.before[0].itemKey), 2)
@@ -250,7 +251,7 @@ test('failed resume preserves the journal if another inventory task changes the 
     f.warehouse.withWarehouseLock = async fn => {
       lockCalls++
       if (lockCalls === 1) {
-        f.db.replaceChestSlots(f.chest.chestId, f.products.map((item, slot) => ({ ...item, slot })))
+        f.db.replaceChestSlots(f.chest.chestId, f.products.map((item, slot) => ({ ...item, slot })), { cause: 'deposit', owner: 'alice' })
       }
       return fn()
     }
@@ -276,10 +277,11 @@ test('cancelling failed-resume settlement keeps the recovery journal and balance
       return fn()
     }
 
+    const balances = f.db.getOwnerBalances('alice')
     await assert.rejects(f.controller.settleResumeFailure(operation.id, new Error('recipe no longer matches')), /task fuse/)
 
     assert.equal(f.ledger.pending().length, 1)
-    assert.equal(f.db.getBalance('alice', f.before[0].itemKey), 2)
+    assert.deepEqual(f.db.getOwnerBalances('alice'), balances)
     assert.equal(f.db.getBalance(f.db.momoOwner, f.products[0].itemKey), 0)
   } finally { f.close() }
 })
@@ -349,9 +351,8 @@ test('recovery resumes a proven partial batch when NBT variants were consumed un
 
 test('a mismatched backpack settles through registered diff instead of locking the whole store', async () => {
   // Backpack holds sticks x1: neither the raw inputs nor the full conversion.
-  // 旧行为：对账失败 → 抛错 + 保留记录锁全库等人工（2026-11-05 生产事故路径）。
-  // 新行为：3 次重试后按中断基线登记逐 key 差异（2 planks missing、1 stick
-  // extra）+ 失败销账闭环：实物已回仓、归属与异常都留痕，管理员可在 Web 复核。
+  // 按持久化背包证据登记 2 planks missing、1 stick extra；
+  // 格子账已经记录取料和回库，异常留痕不能再次扣账或改变回库归属。
   const f = fixture({ held: [{ name: 'stick', count: 1 }] })
   try {
     const result = await f.controller.recover()
@@ -370,9 +371,12 @@ test('a mismatched backpack settles through registered diff instead of locking t
     assert.equal(missing.amount, 2)
     assert.equal(excess.item_key, f.products[0].itemKey)
     assert.equal(excess.amount, 1)
-    // Existing sync rules deduct missing stock and credit extras to momo.
+    assert.equal(missing.owner_uuid, 'alice')
+    assert.equal(missing.balance_adjusted, 2)
+    assert.equal(excess.owner_uuid, 'alice')
     assert.equal(f.db.getBalance('alice', f.before[0].itemKey), 0)
-    assert.equal(f.db.getBalance(f.db.momoOwner, f.products[0].itemKey), 1)
+    assert.equal(f.db.getBalance('alice', f.products[0].itemKey), 1)
+    assert.equal(f.db.getBalance(f.db.momoOwner, f.products[0].itemKey), 0)
   } finally { f.close() }
 })
 
@@ -434,18 +438,11 @@ test('recovery parks a cursor holding a crafted stack into a backpack slot first
     }
     f.bot.closeWindow = () => {}
     let returned = []
-    f.warehouse.depositAllPossible = async () => {
+    f.warehouse.depositAllPossible = async options => {
       returned = [...backpack]
       const rows = backpack.map((value, index) => ({ ...catalog.fromPrismarineItem(value), slot: index }))
       backpack = []
-      f.db.db.transaction(() => {
-        f.db.db.prepare('DELETE FROM chest_slots WHERE chest_id = ?').run(f.chest.chestId)
-        for (const row of rows) {
-          f.db.upsertItem({ itemKey: row.itemKey, itemId: row.itemId, displayName: row.displayName, nbtJson: row.nbtJson ?? '', metaJson: row.metaJson ?? '' })
-          f.db.db.prepare('INSERT INTO chest_slots (chest_id, slot, item_key, amount) VALUES (?, ?, ?, ?)')
-            .run(f.chest.chestId, row.slot, row.itemKey, row.amount)
-        }
-      })()
+      f.db.replaceChestSlots(f.chest.chestId, rows, { cause: 'return', owner: options.ownerUuid })
       return { deposited: rows, leftover: [], stopReason: '' }
     }
     const result = await f.controller.recover()
@@ -469,13 +466,16 @@ test('recovery keeps the journal when the deposit leaves items behind (full ware
 })
 
 
-test('fallback sync fixes balances before releasing the recovery journal', async () => {
+test('craft fallback preserves returned slot ownership before releasing the recovery journal', async () => {
   const f = fixture({ held: [{ name: 'stick', count: 1 }] })
   try {
     f.db.upsertChest({ chestId: '1,64,0', x: 1, y: 64, z: 0, blockName: 'barrel' })
-    assert.equal((await f.controller.recover()).status, 'recovered')
+    const result = await f.controller.recover()
+    assert.equal(result.status, 'recovered')
+    assert.equal(result.diffRegistered, true)
     assert.equal(f.db.getBalance('alice', f.before[0].itemKey), 0)
-    assert.equal(f.db.getBalance(f.db.momoOwner, f.products[0].itemKey), 1)
+    assert.equal(f.db.getBalance('alice', f.products[0].itemKey), 1)
+    assert.equal(f.db.getBalance(f.db.momoOwner, f.products[0].itemKey), 0)
     assert.equal(f.ledger.pending().length, 0)
     assert.equal(f.openAttempts(), 0, 'fallback reconciliation must not rescan unrelated registered chests')
     assert.doesNotThrow(() => f.db.assertNoPendingCraft())
@@ -488,12 +488,13 @@ test('recovery does not settle an arbitrary retry failure without a verified mis
     const operation = f.ledger.pending()[0]
     f.ledger.checkpoint(operation.id, 'ready', { ...operation.data, held: [], pending: null,
       recoveryIntent: { phase: 'crafting', baseline: f.before, observed: [] } })
-    f.db.replaceChestSlots(f.chest.chestId, f.products.map((item, slot) => ({ ...item, slot })))
+    f.db.replaceChestSlots(f.chest.chestId, f.products.map((item, slot) => ({ ...item, slot })), { cause: 'deposit', owner: 'alice' })
     f.controller.recoverLocked = async () => { throw new Error('temporary recovery read failure') }
 
+    const balances = f.db.getOwnerBalances('alice')
     await assert.rejects(f.controller.recover(), /temporary recovery read failure/)
 
-    assert.equal(f.db.getBalance('alice', f.before[0].itemKey), 2)
+    assert.deepEqual(f.db.getOwnerBalances('alice'), balances)
     assert.equal(f.db.getBalance(f.db.momoOwner, f.products[0].itemKey), 0)
     assert.equal(f.ledger.pending().length, 1)
   } finally { f.close() }
@@ -509,11 +510,9 @@ test('recovery fallback does not book another bot inventory change to momo', asy
     const extra = f.controller.catalog.aggregatePrismarineItems([
       new Item(f.controller.catalog.mcData.itemsByName.stick.id, 4)
     ])
-    f.db.runWithBotContext({ botId: 'bot-b' }, () => f.db.addBalanceItems('bob', extra))
-    f.db.replaceChestSlots(f.chest.chestId, [
-      ...f.before.map((item, slot) => ({ ...item, slot })),
-      ...extra.map((item, slot) => ({ ...item, slot: slot + f.before.length }))
-    ])
+    f.db.upsertChest({ chestId: '1,64,0', x: 1, y: 64, z: 0, blockName: 'barrel' })
+    f.db.runWithBotContext({ botId: 'bot-b' }, () => f.db.replaceChestSlots('1,64,0',
+      extra.map((item, slot) => ({ ...item, slot })), { cause: 'deposit', owner: 'bob' }))
     f.controller.recoverLocked = async () => {
       throw Object.assign(new Error('verified physical mismatch'), { recoveryMismatch: true })
     }
@@ -536,7 +535,7 @@ test('recovery fallback does not count a confirmed craft batch twice', async () 
       ...operation.data, before: f.before, after: f.products, held: [], pending: null,
       physicalTotals: f.products, recovery: true
     })
-    f.db.replaceChestSlots(f.chest.chestId, f.products.map((item, slot) => ({ ...item, slot })))
+    f.db.replaceChestSlots(f.chest.chestId, f.products.map((item, slot) => ({ ...item, slot })), { cause: 'deposit', owner: 'alice' })
     const confirmed = f.ledger.get(operation.id)
     f.ledger.checkpoint(operation.id, 'ready', { ...confirmed.data, held: [], pending: null,
       physicalTotals: f.products, recoveryBaseline: f.products })
@@ -550,6 +549,22 @@ test('recovery fallback does not count a confirmed craft batch twice', async () 
     assert.equal(f.db.getBalance('alice', f.products[0].itemKey), f.products[0].amount)
     assert.equal(f.db.getBalance(f.db.momoOwner, f.products[0].itemKey), 0)
     assert.equal(f.db.getBalance('alice', f.before[0].itemKey), 0)
+  } finally { f.close() }
+})
+
+test('craft fallback keeps the journal when persisted backpack evidence is incomplete', async () => {
+  const f = fixture({ held: [{ name: 'stick', count: 1 }] })
+  try {
+    const operation = f.ledger.pending()[0]
+    const pending = { ...operation.data.pending }
+    delete pending.before
+    f.ledger.checkpoint(operation.id, operation.phase, { ...operation.data, pending })
+
+    await assert.rejects(f.controller.recover(), /背包证据/)
+
+    assert.equal(f.ledger.pending().length, 1)
+    assert.equal(f.db.db.prepare('SELECT COUNT(*) AS n FROM inventory_mismatches').get().n, 0)
+    assert.equal(f.db.getBalance('alice', f.products[0].itemKey), 1)
   } finally { f.close() }
 })
 
@@ -579,11 +594,15 @@ test('fallback sync and finish roll back together and a retry does not duplicate
     }
     await assert.rejects(f.controller.recover(), /finish unavailable/)
     assert.equal(f.db.db.prepare('SELECT COUNT(*) AS n FROM inventory_mismatches').get().n, 0)
-    assert.equal(f.db.getBalance('alice', f.before[0].itemKey), 2)
+    assert.equal(f.db.getBalance('alice', f.before[0].itemKey), 0)
+    assert.equal(f.db.getBalance('alice', f.products[0].itemKey), 1)
     assert.equal(f.ledger.pending().length, 1)
     assert.equal((await f.controller.recover()).status, 'recovered')
     assert.equal(f.db.db.prepare('SELECT COUNT(*) AS n FROM inventory_mismatches').get().n, 2)
     assert.equal(f.db.getBalance('alice', f.before[0].itemKey), 0)
+    assert.equal(f.db.getBalance('alice', f.products[0].itemKey), 1)
+    assert.equal((await f.controller.recover()).status, 'empty')
+    assert.equal(f.db.db.prepare('SELECT COUNT(*) AS n FROM inventory_mismatches').get().n, 2)
   } finally { f.close() }
 })
 
@@ -620,7 +639,7 @@ test('the warehouse mutex remains owned throughout retries and fallback settleme
     let signal
     const firstDeposit = new Promise(resolve => { signal = resolve })
     const deposit = f.warehouse.depositAllPossible
-    f.warehouse.depositAllPossible = async () => { const result = await deposit(); signal(); return result }
+    f.warehouse.depositAllPossible = async (...args) => { const result = await deposit(...args); signal(); return result }
     const recovery = f.controller.recover()
     await firstDeposit
     let entered = false
@@ -640,14 +659,15 @@ test('cancellation between recovery attempts never reaches the fallback balance 
   const f = fixture({ held: [{ name: 'stick', count: 1 }] })
   try {
     const deposit = f.warehouse.depositAllPossible
-    f.warehouse.depositAllPossible = async () => {
-      const result = await deposit()
+    f.warehouse.depositAllPossible = async (...args) => {
+      const result = await deposit(...args)
       setImmediate(() => f.controller.cancel('disconnected during retry'))
       return result
     }
     await assert.rejects(f.controller.recover(), /disconnected during retry/)
     assert.equal(f.ledger.pending().length, 1)
-    assert.equal(f.db.getBalance('alice', f.before[0].itemKey), 2)
+    assert.equal(f.db.getBalance('alice', f.before[0].itemKey), 0)
+    assert.equal(f.db.getBalance('alice', f.products[0].itemKey), 1)
     assert.equal(f.db.db.prepare('SELECT COUNT(*) AS n FROM inventory_mismatches').get().n, 0)
     assert.equal(f.controller.isBusy(), false)
   } finally { f.close() }
@@ -670,7 +690,7 @@ test('cancelling while closing a recovery window prevents a later cursor click',
     await assert.rejects(f.controller.recover(), /cancelled during window close/)
     assert.equal(clicks, 0)
     assert.equal(f.ledger.pending().length, 1)
-    assert.equal(f.db.getBalance('alice', f.before[0].itemKey), 2)
+    assert.equal(f.db.getBalance('alice', f.before[0].itemKey), 0)
   } finally { f.close() }
 })
 
