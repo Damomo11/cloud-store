@@ -792,6 +792,7 @@ class CraftController {
         await this.measurePhase('preflight', {}, async () => {
           await this.settleResidue()
           await this.settleStaleMenu()
+          await this.warehouse.reconcilePendingSlotLedger?.()
         })
         this.assertCleanInventory()
         this.debug('controller.preflight_complete', { inventory: this.summarizeItems(this.inventory()) })

@@ -188,6 +188,27 @@ test('an unproven extraction keeps both recovery journals and cannot settle as a
   } finally { f.close() }
 })
 
+test('a previous owned return is reconciled before capturing a new craft baseline', async () => {
+  const f = fixture()
+  try {
+    const plank = f.seed('alice', 'oak_planks', 2)
+    f.stored.get(plank.itemKey).count = 3
+    f.db.markSlotLedgerPending('0,64,0', { cause: 'return', owner: 'alice' }, 'bot-a')
+    let priorReturnConfirmed = false
+    f.warehouse.reconcilePendingSlotLedger = async () => {
+      if (!f.db.listSlotLedgerPending().length) return
+      assert.equal(f.db.hasPendingCraft('bot-a'), false, 'the previous transfer must not enter the new order baseline')
+      f.warehouse.refreshChestSnapshot()
+      f.db.clearSlotLedgerPending('0,64,0', 'bot-a')
+      priorReturnConfirmed = true
+    }
+    const result = await f.controller.run(f.request())
+    assert.equal(priorReturnConfirmed, true)
+    assert.equal(result.status, 'resumable')
+    assert.equal(f.db.getBalance('alice', plank.itemKey), 3)
+  } finally { f.close() }
+})
+
 test('automatic recovery returns held materials without reacquiring its own warehouse lock', async () => {
   const f = fixture()
   try {

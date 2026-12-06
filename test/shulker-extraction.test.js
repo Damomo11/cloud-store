@@ -11,7 +11,7 @@ const Warehouse = require('../src/warehouse')
 const ItemCatalog = require('../src/itemCatalog')
 const { DEFAULT_CONFIG } = require('../src/config')
 
-test('a leased shulker return reconciles foreign receipts before depositing under an exclusive barrel lease', async t => {
+test('a leased shulker return leaves an unconfirmed peer receipt for its original bot before retrying', async t => {
   const config = structuredClone(DEFAULT_CONFIG)
   config.debug = false
   config.timing.containerSettleMs = 0
@@ -59,11 +59,19 @@ test('a leased shulker return reconciles foreign receipts before depositing unde
     inventory = []
     return 1
   }
-  await warehouse.returnShulkerToChest(chest, box, { lease: true, ownerUuid: 'alice' })
+  await assert.rejects(warehouse.returnShulkerToChest(chest, box, { lease: true, ownerUuid: 'alice' }), /待复核/)
+  assert.equal(id, 0, 'an unknown peer transfer must not be reread as this bot movement')
+  assert.equal(db.getBalance('bob', stoneInfo.itemKey), 5)
+  assert.equal(db.listSlotLedgerPending()[0].botId, 'other')
+  peer.leaseBarrel(chest.chestId)
+  db.runWithBotContext({ botId: 'other' }, () => peer.replaceSyncedChestSlots(chest.chestId, [{ ...stoneInfo, slot: 0, amount: 4 }]))
+  peer.releaseBarrel(chest.chestId)
+  await db.runWithBotContext({ botId: warehouse.botId }, () => warehouse.returnShulkerToChest(chest, box, { lease: true, ownerUuid: 'alice' }))
   assert.equal(db.getBalance('bob', stoneInfo.itemKey), 4)
   assert.equal(db.getBalance('alice', boxInfo.itemKey), 1)
   assert.deepEqual(db.listSlotLedgerPending(), [])
   assert.equal(warehouse.warehouseState.barrelLeases.size, 0)
+  assert.equal(db.peerStorageMovements(warehouse.botId)[stoneInfo.itemKey], -1)
 })
 
 function createPlanningService ({ loose = 0, boxes = 1, perBox = 64, singleItem = true } = {}) {

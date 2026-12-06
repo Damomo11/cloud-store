@@ -17,6 +17,10 @@ const { planCraftChestRoute } = require('./craft/withdraw-route')
 const { orderWithdrawCandidates } = require('./withdrawRoute')
 const { ServuxClient } = require('./servux')
 
+function foreignPendingBarrels (db, botId) {
+  return new Set((db.listSlotLedgerPending?.() || []).filter(row => row.botId !== botId).map(row => row.chestId))
+}
+
 class Warehouse {
   constructor (bot, db, catalog, config, warehouseMutex = null, warehouseState = null, cushionLeaseRegistry = null, cushionLogWriter = null, cushionTravelDebugWriter = null) {
     this.bot = bot
@@ -881,10 +885,13 @@ class Warehouse {
     return Boolean(lease && lease !== this.leaseOwner)
   }
 
-  leaseBarrel (chestId) {
+  leaseBarrel (chestId, { reconcilePending = false } = {}) {
     this.assertConnectionHealthy()
     if (this.hasForeignBarrelLease(chestId) || this.hasForeignSlotLeases(chestId)) {
       throw new Error(`木桶 ${chestId} 仍被其他任务占用，请稍后重试。`)
+    }
+    if (!reconcilePending && foreignPendingBarrels(this.db, this.botId).has(chestId)) {
+      throw new Error(`木桶 ${chestId} 还有其他机器人的搬运记录待复核，请等待原机器人恢复。`)
     }
     this.warehouseState.barrelLeases.set(chestId, this.leaseOwner)
   }
@@ -1098,9 +1105,10 @@ class Warehouse {
       }
     }
 
+    const foreignPending = foreignPendingBarrels(this.db, this.botId)
     const candidates = [...chests.values()]
       .filter(chest => !skipped.has(chest.chestId) && !this.warehouseState.barrelLeases.has(chest.chestId) &&
-        !this.hasForeignSlotLeases(chest.chestId))
+        !this.hasForeignSlotLeases(chest.chestId) && !foreignPending.has(chest.chestId))
       .map(chest => {
         const emptySlots = Math.max(0, containerSlots - chest.usedSlots.size)
         return {
@@ -1112,7 +1120,7 @@ class Warehouse {
       .filter(chest => chest.sameItemFree > 0 || chest.emptySlots > 0)
     const fullRecordCandidates = [...chests.values()]
       .filter(chest => !skipped.has(chest.chestId) && !this.warehouseState.barrelLeases.has(chest.chestId) &&
-        !this.hasForeignSlotLeases(chest.chestId))
+        !this.hasForeignSlotLeases(chest.chestId) && !foreignPending.has(chest.chestId))
       .map(chest => {
         const emptySlots = Math.max(0, containerSlots - chest.usedSlots.size)
         return { ...chest, emptySlots, score: 0 }
@@ -3562,15 +3570,10 @@ class Warehouse {
     if (!this.catalog.isShulkerBox(normalized.itemId)) throw new Error(`待放回物品不是潜影盒：${normalized.displayName}`)
     if (lease) {
       // The destination of a returned box is chosen only after opening. Keep
-      // this short read/return section exclusive and settle earlier receipts
-      // from an independent server snapshot before recording our own return.
+      // this short read/return section exclusive. A peer's unknown transfer
+      // must be recovered by that peer, preserving movement attribution.
       await this.waitBarrelSlotsFree(chest.chestId)
       return this.withBarrelLeases([chest.chestId], async () => {
-        if ((this.db.listSlotLedgerPending?.() || []).some(row => row.chestId === chest.chestId && row.botId !== this.botId)) {
-          const snapshot = await readServerContainer(this, chest, this.catalog, this.bot, { validateOffhand: true })
-          this.replaceSyncedChestSlots(chest.chestId, snapshot.chestSlots)
-          this.noteChestMutation(chest.chestId)
-        }
         return this.returnShulkerToChest(chest, item, { ownerUuid })
       })
     }
@@ -4749,7 +4752,8 @@ class Warehouse {
       const chest = this.db.listChests().find(value => value.chestId === chestId)
       if (!chest) throw new Error(`上次搬运的木桶 ${chestId} 未登记，需先核对后再回存。`)
       await this.waitBarrelSlotsFree(chest.chestId)
-      this.leaseBarrel(chestId)
+      // This is the original bot's recovery, not a new transfer by a peer.
+      this.leaseBarrel(chestId, { reconcilePending: true })
       try {
         const snapshot = await readServerContainer(this, chest, this.catalog, this.bot, { validateOffhand: true })
         this.replaceSyncedChestSlots(chestId, snapshot.chestSlots)

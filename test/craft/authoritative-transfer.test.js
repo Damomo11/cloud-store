@@ -176,6 +176,36 @@ test('craft return holds one barrel through the transfer and releases it before 
   } finally { f.close() }
 })
 
+test('craft withdrawal cannot attribute a peer unconfirmed return to its own slot receipt', async () => {
+  const f = fixture({ withdraw: true })
+  try {
+    const info = f.catalog.fromPrismarineItem(f.server.chest)
+    f.db.markSlotLedgerPending(f.chest.chestId, { cause: 'return', owner: 'alice' }, 'peer')
+    const Item = require('prismarine-item')(f.catalog.mcData)
+    f.server.chest = new Item(f.server.chest.type, 5)
+    await assert.rejects(f.warehouse.withdrawCraftBatchAllocationsLocked([{ ...info, amount: 4, ownerUuid: 'alice' }],
+      { requireServerEvidence: true }), /待复核/)
+    assert.equal(f.opens(), 0)
+    assert.equal(f.db.getBalance('alice', info.itemKey), 4)
+    assert.equal(f.db.listSlotLedgerPending()[0].botId, 'peer')
+    assert.equal(f.db.peerStorageMovements('peer')[info.itemKey] || 0, 0)
+  } finally { f.close() }
+})
+
+test('craft return selects a different barrel while a peer return is unconfirmed', async () => {
+  const f = fixture({ modern: true })
+  try {
+    const other = { chestId: '1,64,0', x: 1, y: 64, z: 0, blockName: 'barrel' }
+    f.db.upsertChest(other)
+    f.db.markSlotLedgerPending(f.chest.chestId, { cause: 'return', owner: 'bob' }, 'peer')
+    const result = await f.warehouse.depositAllPossible({ requireServerEvidence: true, craftBatch: true, barrelLease: true, ownerUuid: 'alice' })
+    assert.equal(result.deposited.reduce((sum, value) => sum + value.amount, 0), 4)
+    assert.ok(f.openedChestIds.every(id => id === other.chestId))
+    assert.equal(f.db.listSlotLedgerPending()[0].botId, 'peer')
+    assert.equal(f.db.listSlotLedgerPending()[0].chestId, f.chest.chestId)
+  } finally { f.close() }
+})
+
 test('strict deposit confirms a fresh server container and player snapshot', async () => {
   const f = fixture()
   try {
