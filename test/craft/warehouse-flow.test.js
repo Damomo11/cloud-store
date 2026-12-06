@@ -57,12 +57,30 @@ function fixture () {
   const db = new StoreDb(':memory:', config)
   let inventory = []
   const stored = new Map()
+  const slotOf = new Map()
   let withdrawCalls = 0
   let depositCalls = 0
   const chest = { chestId: '0,64,0', x: 0, y: 64, z: 0, blockName: 'barrel' }
   db.upsertChest(chest)
-  function refresh () {
-    db.replaceChestSlots(chest.chestId, [...stored.values()].filter(item => item.count > 0).map((item, slot) => ({ ...catalog.fromPrismarineItem(item), slot })))
+  const keyOf = item => catalog.fromPrismarineItem(item).itemKey
+  const slotFor = key => {
+    if (!slotOf.has(key)) slotOf.set(key, slotOf.size)
+    return slotOf.get(key)
+  }
+  function addToStored (item, count) {
+    const key = keyOf(item)
+    if (!stored.has(key)) {
+      // 保留物品自己的成分/指纹（潜影盒内容、命名物品），只把数量清零后累加。
+      stored.set(key, Object.assign(Object.create(Object.getPrototypeOf(item)), item, { count: 0 }))
+    }
+    slotFor(key)
+    stored.get(key).count += count
+  }
+  // 实物变化带着上下文写进格子账：东西落进谁的格子就记到谁名下，取走的由流程自己解释。
+  // 夹具不手工加减余额，记了多少全由 db 的格子账逻辑决定。
+  function refresh (context = {}) {
+    db.replaceChestSlots(chest.chestId, [...stored.values()].filter(item => item.count > 0)
+      .map(item => ({ ...catalog.fromPrismarineItem(item), amount: item.count, slot: slotFor(keyOf(item)) })), context)
   }
   const bot = new (require('node:events').EventEmitter)()
   bot._client = new (require('node:events').EventEmitter)()
@@ -83,25 +101,23 @@ function fixture () {
           withdrawn.push({ ...db.getItemByKey(a.itemKey), amount: count })
         }
       }
-      refresh()
+      refresh({ cause: 'craft', takeKeys: allocations.map(a => a.itemKey) })
       return { withdrawn, missing: allocations.filter(a => !withdrawn.some(w => w.itemKey === a.itemKey && w.amount === a.amount)) }
     },
-    depositAllPossible: async () => {
+    depositAllPossible: async options => {
       depositCalls++
       const deposited = catalog.aggregatePrismarineItems(inventory)
-      for (const item of inventory) {
-        const key = catalog.fromPrismarineItem(item).itemKey
-        if (!stored.has(key)) stored.set(key, make(item.name, 0))
-        stored.get(key).count += item.count
-      }
+      for (const item of inventory) addToStored(item, item.count)
       inventory = []
-      refresh()
+      refresh({ cause: options?.craftBatch ? 'craft' : 'deposit', owner: String(options?.ownerUuid || config.momoOwner) })
       return { deposited, stopReason: '' }
     },
     openContainerAt: async () => {
       const container = { id: 7, type: 'minecraft:generic_9x3', inventoryStart: 27, inventoryEnd: 63 }
       const items = Array.from({ length: 63 }, () => Item.toNotch(null))
-      Array.from(stored.values()).filter(value => value.count > 0).forEach((value, index) => { items[index] = Item.toNotch(value) })
+      for (const [key, value] of stored) {
+        if (value.count > 0) items[slotOf.get(key)] = Item.toNotch(value)
+      }
       inventory.forEach((value, index) => { items[27 + index] = Item.toNotch(value) })
       bot.currentWindow = container
       bot._client.emit('open_window', { windowId: container.id })
@@ -109,16 +125,15 @@ function fixture () {
       bot.emit('windowOpen', container)
       return container
     },
-    refreshChestSnapshot: () => refresh(),
+    refreshChestSnapshot: (target, container, context) => refresh(context),
     closeContainerQuietly: () => { bot.currentWindow = null }
   }
   function seed (owner, name, count) {
     const item = make(name, count)
     const row = catalog.fromPrismarineItem(item)
-    db.addBalanceItems(owner, [row])
-    if (!stored.has(row.itemKey)) stored.set(row.itemKey, make(name, 0))
-    stored.get(row.itemKey).count += count
-    refresh()
+    // 东西放在这位主人名下的格子里，余额由格子账给出。
+    addToStored(item, count)
+    refresh({ cause: 'deposit', owner })
     return row
   }
   const executor = {
@@ -135,26 +150,32 @@ function fixture () {
     cancel: () => {},
     isBusy: () => false
   }
-  return { db, config, catalog, bot, warehouse, executor, seed, stored, make, refresh,
+  return { db, config, catalog, bot, warehouse, executor, seed, stored, make, refresh, addToStored,
     getInventory: () => inventory, setInventory: items => { inventory = items },
     counts: () => ({ withdrawCalls, depositCalls }) }
 }
 
-test('a table-open failure is marked retryable only after physical recovery finishes', async t => {
+test('a table-open failure returns the original resumable order after physical recovery', async t => {
   const { CraftController } = require('../../src/craft/controller')
   const f = fixture(); t.after(() => f.db.close())
   const input = f.seed('alice', 'oak_planks', 2)
+  const execute = f.executor.execute
   f.executor.execute = async () => {
     throw Object.assign(new Error('crafting table window did not open'), { recoveryRequired: true })
   }
   const controller = new CraftController({ ...f, botId: 'bot-a' })
-  await assert.rejects(controller.run({ actor: 'Alice', owner: { uuid: 'alice' }, item: 'stick', quantity: 4 }),
-    error => error.message === 'crafting table window did not open；实物恢复和对账已完成')
-  assert.deepEqual(controller.ledger.pending(), [])
+  const recovered = await controller.run({ actor: 'Alice', owner: { uuid: 'alice' }, item: 'stick', quantity: 4 })
+  assert.equal(recovered.status, 'resumable')
+  assert.equal(controller.ledger.pending()[0].id, recovered.operationId)
   assert.deepEqual(f.getInventory(), [])
   assert.equal(f.db.getBalance('alice', input.itemKey), 2)
   assert.equal(f.stored.get(input.itemKey).count, 2)
   assert.equal(f.db.getOwnerTotalByItemId('alice', 'minecraft:stick'), 0)
+  f.executor.execute = execute
+  const completed = await controller.resume(recovered.operationId)
+  assert.equal(completed.status, 'complete')
+  assert.equal(completed.operationId, recovered.operationId)
+  assert.deepEqual(controller.ledger.pending(), [])
 })
 
 // Physical box opening is a seam; reservations, fingerprint changes, conversion,
@@ -171,9 +192,9 @@ function withBoxedStock (f) {
       return slots
     }) } }]
     const row = f.catalog.fromPrismarineItem(value)
-    f.db.addBalanceItems(owner, [row])
-    f.stored.set(row.itemKey, value)
-    f.refresh()
+    // 盒子放在这位主人名下的木桶格里，余额由格子账给出。
+    f.addToStored(value, 1)
+    f.refresh({ cause: 'deposit', owner })
     return row
   }
   const original = f.warehouse.withdrawAllocationsLocked
@@ -181,6 +202,8 @@ function withBoxedStock (f) {
   f.warehouse.db = f.db
   f.warehouse.bot = f.bot
   f.warehouse.botId = 'bot-a'
+  // 合成批次取料会按当前位置解析木桶落脚点，夹具带上真实方法。
+  f.warehouse.containerRouteResolver = Warehouse.prototype.containerRouteResolver
   f.warehouse.mergeItems = Warehouse.prototype.mergeItems
   f.warehouse.withdrawFromShulkerBoxes = async allocation => {
     extracted.push(allocation)
@@ -208,7 +231,8 @@ function withBoxedStock (f) {
     if (!source.count) f.stored.delete(allocation.sourceShulkerItemKey)
     f.stored.set(product.itemKey, changed)
     f.setInventory([...f.getInventory(), ...added])
-    f.refresh()
+    // 旧盒离桶、拆后的余盒落回主人名下的格子；拆出的原料在机器人手上，没有余额。
+    f.refresh({ cause: 'shulker', owner: allocation.ownerUuid, takeKeys: [allocation.sourceShulkerItemKey] })
     return { withdrawn, missing: [] }
   }
   f.warehouse.withdrawAllocationsLocked = async (allocations, options) => {
@@ -587,16 +611,23 @@ test('does not start another batch when returning the confirmed batch exceeds it
       return result
     }
 
-    await assert.rejects(controller.run({
+    const recovered = await controller.run({
       actor: 'Alice',
       owner: { uuid: 'alice', username: 'Alice', scope: 'personal' },
       item: 'stick',
       quantity: 12
-    }), /合成任务超时/)
+    })
+    assert.equal(recovered.status, 'resumable')
+    assert.deepEqual(controller.ledger.get(recovered.operationId).data.progress, { stepIndex: 0, nextTrigger: 1 })
 
-    assert.equal(f.db.getBalance('alice', f.db.getOwnerItemsByItemId('alice', 'minecraft:stick')[0]?.itemKey || ''), 4)
-    assert.equal(f.db.getOwnerItemsByItemId('alice', 'minecraft:stick').reduce((sum, item) => sum + item.amount, 0), 4)
-    assert.equal(f.db.getOwnerItemsByItemId('alice', 'minecraft:oak_planks').reduce((sum, item) => sum + item.amount, 0), 4)
+    const stickKey = f.catalog.fromPrismarineItem(f.make('stick', 1)).itemKey
+    const plankKey = f.catalog.fromPrismarineItem(f.make('oak_planks', 1)).itemKey
+    assert.equal(f.db.getBalance('alice', stickKey), 4)
+    assert.equal(f.db.getBalance('alice', plankKey), 4)
+    assert.equal(f.stored.get(stickKey).count, 4)
+    assert.equal(f.db.getOwnerItemsByItemId('alice', 'minecraft:stick').length, 0, 'returned output stays reserved until the order finishes')
+    assert.deepEqual(controller.ledger.listCraftReservations(recovered.operationId).map(row => [row.itemKey, row.amount]).sort(),
+      [[plankKey, 4], [stickKey, 4]].sort())
     assert.equal(f.counts().withdrawCalls, 1)
   } finally {
     Date.now = originalNow
@@ -1056,7 +1087,7 @@ test('whole warehouse craft flow converts only Alice stock and returns products 
   } finally { f.db.close() }
 })
 
-test('controller timings separate lock wait, withdrawal, execution, ledger and return', async () => {
+test('controller timings separate preflight, home, withdrawal, execution, ledger and return', async () => {
   const { CraftController } = require('../../src/craft/controller')
   const f = fixture()
   try {
@@ -1065,7 +1096,6 @@ test('controller timings separate lock wait, withdrawal, execution, ledger and r
     const controller = new CraftController({ ...f, botId: 'bot-a', debugCraft: (event, details) => events.push({ event, details }) })
     const result = await controller.run({ actor: 'Alice', owner: { uuid: 'alice', scope: 'personal' }, item: 'stick', quantity: 4 })
     assert.equal(result.status, 'complete')
-    assert.ok(events.find(entry => entry.event === 'controller.lock_acquired').details.waitMs >= 0)
     for (const phase of ['preflight', 'home', 'withdraw', 'execute', 'return']) {
       const entry = events.find(entry => entry.event === 'controller.phase_complete' && entry.details.phase === phase)
       assert.ok(entry?.details.elapsedMs >= 0, phase)
@@ -1137,7 +1167,7 @@ test('initial craft journal records the physical baseline before navigation', as
     const controller = new CraftController({ ...f, botId: 'bot-a' })
     let observed
     f.warehouse.goHomeIfAway = async () => {
-      observed = controller.ledger.pending()[0]
+      observed ||= controller.ledger.pending()[0]
       throw new Error('navigation interrupted')
     }
     await assert.rejects(controller.run({ actor: 'Alice', owner: { uuid: 'alice' }, item: 'stick', quantity: 4 }), /navigation interrupted/)
@@ -1155,7 +1185,8 @@ test('a partial withdrawal is returned without creating a new deposit balance', 
     f.warehouse.refreshChestSnapshot()
     const controller = new CraftController({ ...f, botId: 'bot-a' })
     await assert.rejects(controller.run({ actor: 'Alice', owner: { uuid: 'alice', username: 'Alice' }, item: 'stick', quantity: 4 }), /原料|material/)
-    assert.equal(f.db.getBalance('alice', plank.itemKey), 2)
+    // 余额跟着实物走：桶里实际只有 1 个；取走又退回的那一个不会多出一份额外余额。
+    assert.equal(f.db.getBalance('alice', plank.itemKey), 1)
     assert.equal(f.stored.get(plank.itemKey).count, 1)
     assert.deepEqual(f.getInventory(), [])
     assert.deepEqual(controller.ledger.pending(), [])
@@ -1252,17 +1283,28 @@ test('full warehouse keeps settled outputs reserved and never issues a second de
   const f = fixture()
   try {
     const plank = f.seed('alice', 'oak_planks', 2)
+    const deposit = f.warehouse.depositAllPossible
     f.warehouse.depositAllPossible = async () => ({ stopReason: 'full' })
     const controller = new CraftController({ ...f, botId: 'bot-a' })
     await assert.rejects(controller.run({ actor: 'Alice', owner: { uuid: 'alice' }, item: 'stick', quantity: 4 }), /空间不足/)
     assert.equal(f.db.getBalance('alice', plank.itemKey), 0)
-    const sticks = f.db.getOwnerBalances('alice').find(item => item.itemId === 'minecraft:stick')
-    assert.equal(sticks.amount, 4)
+    const stickKey = f.catalog.fromPrismarineItem(f.make('stick', 1)).itemKey
+    // 成品还在机器人手上：确认只记预留、不记余额，仓库里没有可取的木棍。
+    assert.equal(f.db.getBalance('alice', stickKey), 0)
+    const operation = controller.ledger.pending()[0]
+    assert.equal(controller.ledger.listCraftReservations(operation.id).find(row => row.itemKey === stickKey).amount, 4)
     assert.equal(controller.ledger.pending().length, 1)
     assert.equal(controller.ledger.getCraftAvailableItems('alice').length, 0)
     // 新行为（2026-11-22 拆锁）：裸 adjustBalance 放行；产出由预留行
     //（getCraftAvailableItems=0 可见）保护而非全局锁。
-    assert.doesNotThrow(() => f.db.adjustBalance('bob', sticks.itemKey, 1))
+    assert.doesNotThrow(() => f.db.adjustBalance('bob', stickKey, 1))
+    assert.equal(f.db.db.prepare("SELECT COUNT(*) AS n FROM transactions WHERE type='craft_produce'").get().n, 1)
+    // 仓库腾出空间后恢复：木棍回库只记一次余额，也不会再记一笔产出。
+    f.warehouse.depositAllPossible = deposit
+    const recovery = await controller.recover()
+    assert.equal(recovery.status, 'resumable')
+    assert.equal((await controller.resume(recovery.operationId)).status, 'complete')
+    assert.equal(f.db.getBalance('alice', stickKey), 4)
     assert.equal(f.db.db.prepare("SELECT COUNT(*) AS n FROM transactions WHERE type='craft_produce'").get().n, 1)
   } finally { f.db.close() }
 })
@@ -1356,7 +1398,8 @@ test('partial return resumes from server snapshots without crediting settled pro
       const key = f.catalog.fromPrismarineItem(item).itemKey
       f.stored.set(key, f.make('stick', 2))
       f.setInventory([f.make('stick', 2)])
-      f.refresh()
+      // 先落地的 2 个记在合成主人名下。
+      f.refresh({ cause: 'return', owner: 'alice' })
       return { deposited: [{ ...f.catalog.fromPrismarineItem(item), amount: 2 }], stopReason: '' }
     }
     const controller = new CraftController({ ...f, botId: 'bot-a' })
@@ -1389,8 +1432,9 @@ test('unexplained loss cannot release reservations or turn into a successful rec
     f.setInventory([f.make('stick', 3)])
     await assert.rejects(controller.recover(), /空间不足|实物与记录不一致|人工核对/)
     assert.equal(controller.ledger.pending().length, 1)
-    const sticks = f.db.getOwnerBalances('alice').find(item => item.itemId === 'minecraft:stick')
-    assert.equal(sticks.amount, 4)
+    // 成品从未落库：账面没有木棍，只有本单的预留行记着这 4 个。
+    const stickKey = f.catalog.fromPrismarineItem(f.make('stick', 1)).itemKey
+    assert.equal(f.db.getBalance('alice', stickKey), 0)
     assert.equal(controller.ledger.listCraftReservations(controller.ledger.pending()[0].id)[0].amount, 4)
   } finally { f.db.close() }
 })
@@ -1456,7 +1500,13 @@ for (const resumed of [false, true]) {
         }
         const attemptsBefore = executions
         const attempt = resumed ? controller.resume(operationId) : controller.run(request)
-        await assert.rejects(attempt, inventoryFull ? /合成取料时机器人背包已满，本批原料未取齐/ : /仓库原料取出失败或不足/)
+        if (resumed) {
+          await assert.rejects(attempt, inventoryFull ? /合成取料时机器人背包已满，本批原料未取齐/ : /仓库原料取出失败或不足/)
+        } else {
+          const recovered = await attempt
+          assert.equal(recovered.status, 'resumable')
+          operationId = recovered.operationId
+        }
         assert.equal(executions, attemptsBefore, 'incomplete inputs must never reach the executor')
         assert.equal(controller.isBusy(), false)
         if (resumed) {
@@ -1468,13 +1518,16 @@ for (const resumed of [false, true]) {
           assert.equal(recovered.status, 'resumable')
           assert.equal(recovered.operationId, operationId)
         } else {
-          assert.equal(controller.ledger.pending('bot-a').length, 0, 'proven unchanged ingredients are returned immediately')
+          const pending = controller.ledger.pending('bot-a')
+          assert.equal(pending.length, 1, 'proven unchanged ingredients retain the original order for continuation')
+          assert.equal(pending[0].id, operationId)
+          assert.deepEqual(pending[0].data.progress, { stepIndex: 0, nextTrigger: 0 })
         }
         assert.deepEqual(f.getInventory(), [])
         assert.equal(f.db.getBalance('alice', plank.itemKey), 2)
         assert.equal(f.stored.get(plank.itemKey).count, 2)
         f.warehouse.withdrawAllocationsLocked = withdraw
-        const finished = resumed ? await controller.resume(operationId) : await controller.run(request)
+        const finished = await controller.resume(operationId)
         assert.equal(finished.status, 'complete')
         assert.equal(f.db.getOwnerItemsByItemId('alice', 'minecraft:stick')[0].amount, request.quantity)
         assert.equal(controller.ledger.pending('bot-a').length, 0)
