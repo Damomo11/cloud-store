@@ -407,6 +407,7 @@ class Warehouse {
         const c = this.nextDepositChest(skipped, nextChestArgs)
         if (c) {
           const candidates = this.depositLedgerCandidates(c.chestId, ownerFor)
+          if (options.craftBatch) this.leaseBarrel(c.chestId)
           this.leaseBarrelSlots(c.chestId, candidates.slots)
           this.trace('deposit', 'deposit_slots_preoccupied', {
             chest: this.describeChest(c),
@@ -565,6 +566,7 @@ class Warehouse {
       } finally {
         this.closeContainerQuietly(container)
         if (options.barrelLease) this.releaseBarrelSlots(chest.chestId)
+        if (options.barrelLease && options.craftBatch) this.releaseBarrel(chest.chestId)
       }
 
       if (craftVisited && (!reopenAfterConfirmedClose || !this.bot.inventory.items().length)) {
@@ -698,6 +700,10 @@ class Warehouse {
 
   async verifyCraftContainer (chest, context = {}) {
     try {
+      if (this.warehouseState.barrelLeases.get(chest.chestId) !== this.leaseOwner) {
+        await this.waitBarrelSlotsFree(chest.chestId)
+        return await this.withBarrelLeases([chest.chestId], () => this.verifyCraftContainer(chest, context))
+      }
       // 桶可能正被其它 bot 的并行存入租用（锁外放物品段）；等租约放掉
       // 再取权威快照对账，避免把"别人正在放"的中间状态当成不一致。
       await this.waitBarrelLeaseRelease(chest.chestId)
@@ -760,6 +766,10 @@ class Warehouse {
 
   async refreshUnconfirmedCraftReturn (chest, context = {}) {
     try {
+      if (this.warehouseState.barrelLeases.get(chest.chestId) !== this.leaseOwner) {
+        await this.waitBarrelSlotsFree(chest.chestId)
+        return await this.withBarrelLeases([chest.chestId], () => this.refreshUnconfirmedCraftReturn(chest, context))
+      }
       let snapshot
       let diagnostics
       for (let attempt = 1; attempt <= 2; attempt++) {
@@ -2397,11 +2407,12 @@ class Warehouse {
         items: routeGroup.entries.map(entry => ({ item: entry.allocation.itemKey, amount: entry.remaining })),
         decision: '合成批次按当前位置路线合并同一木桶访问'
       })
-      // 先等他 bot 的整桶独占租约放租（异常回存等流程仍独占整桶）。合成批次取料
-      // 不再整桶独占：三方证据比对通过后只对本批要取物品所在格子登记"任务占用"，
-      // 多只 bot 可在同一桶并行取不同物品；处理完（含异常）在 finally 按桶解除
-      // 本 bot 的任务占用。
-      await this.waitBarrelLeaseRelease(chest.chestId)
+      // Recovery compares whole-barrel snapshots and attributes their deltas to
+      // this bot. Keep read/click/receipt together; other barrels and crafting
+      // tables remain available to peers throughout this short transfer.
+      await this.waitBarrelSlotsFree(chest.chestId)
+      const acquiredBarrel = this.warehouseState.barrelLeases.get(chest.chestId) !== this.leaseOwner
+      if (acquiredBarrel) this.leaseBarrel(chest.chestId)
       let container
       let evidence
       let transferAttempted = false
@@ -2604,7 +2615,13 @@ class Warehouse {
             })
             continue
           }
-          if (available !== entry.group.recordedAmount) {
+          // Routing precedes the lease. A peer may have completed a legitimate
+          // withdrawal since then; compare against this open's verified ledger
+          // rows, retaining the exact owner/slot and server-evidence checks.
+          const own = new Set(ownSlots)
+          const recordedAmount = attempt.recorded.filter(row => own.has(row.slot) && row.itemKey === itemKey)
+            .reduce((sum, row) => sum + row.amount, 0)
+          if (available !== recordedAmount) {
             const error = new Error('合成取料时箱子实物与记录不一致，等待人工核对。')
             error.uncertainTransfer = true
             throw error
@@ -2642,6 +2659,7 @@ class Warehouse {
         if (this.bot.currentWindow === container) this.closeContainerQuietly(container)
         // 任务占用：按桶解除本 bot 的槽位占用（本桶未登记过即空操作）。
         this.releaseBarrelSlots(chest.chestId)
+        if (acquiredBarrel) this.releaseBarrel(chest.chestId)
       }
     }
 
@@ -3390,11 +3408,15 @@ class Warehouse {
   }
 
   async takeOneShulkerFromChest (chest, itemKey, preferredSlots = [], { lease = false, ownerUuid = '', allowedSlots = null } = {}) {
+    if (lease && this.warehouseState.barrelLeases.get(chest.chestId) !== this.leaseOwner) {
+      await this.waitBarrelSlotsFree(chest.chestId)
+      return this.withBarrelLeases([chest.chestId], () => this.takeOneShulkerFromChest(chest, itemKey, preferredSlots,
+        { lease: true, ownerUuid, allowedSlots }))
+    }
     // 取盒即出账：刷新桶记录时格子账会自动从盒子主人名下扣掉这一个
     const takeContext = { cause: 'withdraw', takeKeys: [itemKey] }
-    // 任务占用：开桶前先等他 bot 的整桶独占租约（异常回存 dumpInventoryItemsToChest
-    // 等仍是独占）放租。lease 模式不再整桶独占，只对源盒所在格子登记任务占用
-    // （桶内槽位级），多只 bot 可在同一桶并行取不同盒子；异常路径在 finally 放租。
+    // The leased call retains its barrel through the complete take receipt;
+    // per-slot checks still enforce the source owner's exact allocation.
     if (lease) await this.waitBarrelLeaseRelease(chest.chestId)
     const occupied = new Set()
     let container = null

@@ -156,9 +156,9 @@ test('craft revalidates the slot owner after waiting or walking to its source ch
     liveLedger.begin({ id: 'craft:owner-race', botId: f.warehouse.botId, owner, actor: owner.username,
       allocations: [{ ...f.catalog.fromPrismarineItem(f.server.chest), ownerUuid: 'alice', amount: 4 }],
       data: { held: [], pending: null, stepIndex: 0, physicalTotals: f.db.getLedgerTotals() } })
-    const initialWait = f.warehouse.waitBarrelLeaseRelease.bind(f.warehouse)
+    const initialWait = f.warehouse.waitBarrelSlotsFree.bind(f.warehouse)
     let changed = false
-    f.warehouse.waitBarrelLeaseRelease = async chestId => {
+    f.warehouse.waitBarrelSlotsFree = async chestId => {
       await initialWait(chestId)
       if (!changed) {
         // Simulate an external ledger edit. The admin API now protects this reservation.

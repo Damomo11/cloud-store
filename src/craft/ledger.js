@@ -156,7 +156,8 @@ class CraftLedger {
     // paired ledger snapshot; only a fresh physical read captures a new pair.
     const withLedger = !strict && validObject && Array.isArray(data.physicalTotals) &&
       (data.physicalTotals.peerMoves || !Array.isArray(data.physicalLedgerTotals))
-      ? { ...data, ...(data.physicalTotals.peerMoves ? { physicalPeerMoves: data.physicalTotals.peerMoves } : {}), physicalLedgerTotals: this.db.getLedgerTotals() }
+      ? { ...data, ...(data.physicalTotals.peerMoves ? { physicalPeerMoves: data.physicalTotals.peerMoves } : {}),
+          physicalLedgerTotals: data.physicalTotals.ledgerTotals ?? this.db.getLedgerTotals() }
       : data
     const source = validObject ? clone(strict ? data : compactCraftSnapshots(withLedger, this.db.db)) : {}
     const next = { ...defaults, ...source }

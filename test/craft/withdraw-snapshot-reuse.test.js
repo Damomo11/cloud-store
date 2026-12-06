@@ -104,6 +104,56 @@ test('craft batch reuses confirmed content with real clicks and inventory mirror
   await runBatch({}, f => assert.equal(f.openCalls, 1))
 })
 
+for (const boxed of [false, true]) {
+  test(`craft withdrawal excludes peer writes from the first read through the slot receipt (boxed=${boxed})`, async () => {
+    let f
+    f = fixture({ beforeOpen () {
+      assert.ok(f.warehouse.warehouseState.barrelLeases.get(f.chest.chestId) === f.warehouse.leaseOwner)
+      const peer = new Warehouse({}, f.db, f.catalog, f.warehouse.config, null, f.warehouse.warehouseState)
+      assert.throws(() => peer.leaseBarrel(f.chest.chestId), /其他任务占用/)
+    } })
+    try {
+      if (boxed) {
+        const Item = require('prismarine-item')(f.catalog.mcData)
+        const box = new Item(f.catalog.mcData.itemsByName.shulker_box.id, 1)
+        const info = f.catalog.fromPrismarineItem(box)
+        f.server.updateSlot(0, box)
+        f.db.replaceChestSlots(f.chest.chestId, [{ ...info, slot: 0 }], { cause: 'deposit', owner: 'alice' })
+        const taken = await f.warehouse.takeOneShulkerFromChest(f.chest, info.itemKey, [0], { lease: true, ownerUuid: 'alice' })
+        assert.equal(f.catalog.fromPrismarineItem(taken).itemKey, info.itemKey)
+        assert.equal(f.db.getBalance('alice', info.itemKey), 0)
+      } else {
+        const result = await f.warehouse.withdrawCraftBatchAllocationsLocked([{ itemKey: f.stoneKey, amount: 4, ownerUuid: 'alice' }], { requireServerEvidence: true })
+        assert.equal(result.withdrawn.reduce((sum, value) => sum + value.amount, 0), 4)
+      }
+      assert.equal(f.warehouse.warehouseState.barrelLeases.size, 0)
+      assert.equal(f.warehouse.warehouseState.barrelSlotLeases.size, 0)
+      assert.deepEqual(f.listenerCounts(), f.initialListeners)
+    } finally { f.db.close() }
+  })
+}
+
+test('a stale route amount uses fresh matching owner stock after a peer completed its withdrawal', async () => {
+  const f = fixture()
+  try {
+    const Item = require('prismarine-item')(f.catalog.mcData)
+    const planned = f.db.listSlotsForItemKey(f.stoneKey, 'alice')
+    const remaining = f.catalog.fromItemIdAmount('minecraft:stone', 8)
+    f.server.updateSlot(0, new Item(f.catalog.mcData.itemsByName.stone.id, 8))
+    f.db.runWithBotContext({ botId: 'peer' }, () => f.db.replaceChestSlots(f.chest.chestId, [{ ...remaining, slot: 0 }], {
+      cause: 'withdraw', takes: [{ slot: 0, ownerUuid: 'alice', itemKey: f.stoneKey, amount: 4 }]
+    }))
+    // Route selection saw 12 before the peer's completed receipt; the new
+    // independent packet and current slot ledger both prove the remaining 8.
+    f.db.listSlotsForItemKey = () => planned
+    const result = await f.warehouse.withdrawCraftBatchAllocationsLocked([{ itemKey: f.stoneKey, amount: 4, ownerUuid: 'alice' }], { requireServerEvidence: true })
+    assert.equal(result.withdrawn.reduce((sum, value) => sum + value.amount, 0), 4)
+    assert.deepEqual(result.missing, [])
+    assert.equal(f.db.getBalance('alice', f.stoneKey), 4)
+    assert.equal(f.bot.inventory.items()[0].count, 4)
+  } finally { f.db.close() }
+})
+
 test('craft split withdrawal waits for each server response before sending the next click', async () => {
   const f = fixture({ responseDelayMs: 20 })
   try {

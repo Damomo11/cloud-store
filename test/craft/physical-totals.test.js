@@ -7,6 +7,30 @@ const ItemCatalog = require('../../src/itemCatalog')
 const { DEFAULT_CONFIG } = require('../../src/config')
 const { CraftController } = require('../../src/craft/controller')
 
+test('a physical baseline retains the ledger from that read when a later return leaves physical totals unchanged', () => {
+  const db = new StoreDb(':memory:', DEFAULT_CONFIG)
+  try {
+    const catalog = new ItemCatalog(DEFAULT_CONFIG.server.version, {}, {})
+    const Item = require('prismarine-item')(catalog.mcData)
+    const value = new Item(catalog.mcData.itemsByName.stone.id, 1)
+    const info = catalog.fromPrismarineItem(value)
+    db.upsertChest({ chestId: '0,64,0', x: 0, y: 64, z: 0, blockName: 'barrel' })
+    db.replaceChestSlots('0,64,0', [{ ...info, slot: 0, amount: 4 }], { cause: 'deposit', owner: 'alice' })
+    let held = [value]
+    const controller = new CraftController({ db, catalog, bot: { inventory: { items: () => held } }, botId: 'bot-a' })
+    const physical = controller.physicalTotals()
+    const ledgerAtRead = db.getLedgerTotals()
+    held = []
+    db.replaceChestSlots('0,64,0', [{ ...info, slot: 0, amount: 5 }], { cause: 'return', owner: 'alice' })
+    let op = controller.ledger.begin({ id: 'craft:paired-read', botId: 'bot-a', owner: { uuid: 'alice' }, allocations: [],
+      data: { held: [], pending: null, physicalTotals: physical } })
+    assert.deepEqual(op.data.physicalLedgerTotals, ledgerAtRead)
+    assert.notDeepEqual(op.data.physicalLedgerTotals, db.getLedgerTotals())
+    op = controller.ledger.checkpoint(op.id, 'ready', { ...op.data, physicalTotals: controller.physicalTotals() })
+    assert.deepEqual(op.data.physicalLedgerTotals, db.getLedgerTotals())
+  } finally { db.close() }
+})
+
 test('craft physical totals aggregate exact variants without fetching every warehouse slot or item', () => {
   const db = new StoreDb(':memory:', DEFAULT_CONFIG)
   try {

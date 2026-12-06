@@ -515,6 +515,10 @@ class CraftController {
   }
 
   physicalTotals () {
+    // Physical rows, peer movements and their ledger pair share one DB view.
+    if (this.db.db?.inTransaction === false && typeof this.db.transaction === 'function') {
+      return this.db.transaction(() => CraftController.prototype.physicalTotals.call(this))
+    }
     // Aggregate registered storage by exact identity before loading metadata.
     // Read afresh at each checkpoint; recovery must never use cached amounts.
     const slots = typeof this.db.db?.prepare === 'function'
@@ -536,6 +540,7 @@ class CraftController {
         }))
     const totals = merge([...slots, ...this.inventory()])
     if (this.db.peerStorageMovements) Object.defineProperty(totals, 'peerMoves', { value: this.db.peerStorageMovements(this.botId) })
+    if (this.db.getLedgerTotals) Object.defineProperty(totals, 'ledgerTotals', { value: this.db.getLedgerTotals() })
     return totals
   }
 

@@ -141,6 +141,41 @@ function storingOperation (f, emitDebug) {
   return { controller, operation, ledger }
 }
 
+for (const method of ['verifyCraftContainer', 'refreshUnconfirmedCraftReturn']) {
+  test(`${method} keeps a full-barrel lease across its independent server read`, async () => {
+    const f = fixture({ withdraw: true })
+    try {
+      const peer = new Warehouse({}, f.db, f.catalog, f.config, null, f.warehouse.warehouseState)
+      const open = f.warehouse.openContainerAt
+      f.warehouse.openContainerAt = async chest => {
+        assert.ok(f.warehouse.warehouseState.barrelLeases.get(chest.chestId) === f.warehouse.leaseOwner)
+        assert.throws(() => peer.leaseBarrel(chest.chestId), /其他任务占用/)
+        peer.leaseBarrel('another-barrel')
+        peer.releaseBarrel('another-barrel')
+        return open(chest)
+      }
+      await f.warehouse[method](f.chest, { cause: 'return', owner: 'alice' })
+      assert.equal(f.warehouse.warehouseState.barrelLeases.size, 0)
+      assert.equal(f.db.getBalance('alice', f.catalog.fromPrismarineItem(f.server.chest).itemKey), 4)
+    } finally { f.close() }
+  })
+}
+
+test('craft return holds one barrel through the transfer and releases it before the final verification ends', async () => {
+  const f = fixture({ modern: true })
+  try {
+    const open = f.warehouse.openContainerAt
+    f.warehouse.openContainerAt = async chest => {
+      assert.ok(f.warehouse.warehouseState.barrelLeases.get(chest.chestId) === f.warehouse.leaseOwner)
+      return open(chest)
+    }
+    const result = await f.warehouse.depositAllPossible({ requireServerEvidence: true, craftBatch: true, barrelLease: true, ownerUuid: 'alice' })
+    assert.equal(result.deposited.reduce((sum, value) => sum + value.amount, 0), 4)
+    assert.equal(f.warehouse.warehouseState.barrelLeases.size, 0)
+    assert.equal(f.warehouse.warehouseState.barrelSlotLeases.size, 0)
+  } finally { f.close() }
+})
+
 test('strict deposit confirms a fresh server container and player snapshot', async () => {
   const f = fixture()
   try {
