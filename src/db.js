@@ -475,6 +475,9 @@ class StoreDb {
 
       -- 格子级账本（新格式）。一行 = 某个木桶格里归一个主人所有的物品，x/y/z 是木桶方块在世界里的坐标。
       -- 一格只有一个主人，空格不记行；chest_id 由坐标算出，和 chests / chest_slots 同格式。
+      CREATE TABLE IF NOT EXISTS bot_storage_movements (
+        bot_id TEXT NOT NULL, item_key TEXT NOT NULL, amount INTEGER NOT NULL, PRIMARY KEY(bot_id, item_key)
+      );
       CREATE TABLE IF NOT EXISTS slot_ledger (
         x INTEGER NOT NULL,
         y INTEGER NOT NULL,
@@ -631,6 +634,9 @@ class StoreDb {
     const hasCraftOperations = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'craft_operations'").get()
     const hasPackingOperations = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'packing_operations'").get()
     const durableReservations = []
+    if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='craft_parts'").get()) {
+      durableReservations.push('SELECT p.id FROM craft_parts p JOIN craft_groups g ON g.id=p.group_id WHERE g.announced=0')
+    }
     if (hasCraftOperations) durableReservations.push("SELECT id FROM craft_operations WHERE state NOT IN ('completed', 'complete', 'failed')")
     if (hasPackingOperations) durableReservations.push("SELECT id FROM packing_operations WHERE state NOT IN ('completed', 'failed')")
     const staleReservations = this.db.prepare(durableReservations.length
@@ -3281,6 +3287,15 @@ class StoreDb {
   }
 
   // 未终结的合成记录列表（!合成清空用）：跨机器人，按 bot+订单号排序
+  activeCraftFleet () {
+    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='craft_operations'").get()) return []
+    return this.db.prepare(`SELECT bot_id AS botId, actor, phase,
+      json_extract(target_json, '$.name') AS target, json_extract(target_json, '$.quantity') AS quantity,
+      json_extract(data_json, '$.progress.stepIndex') AS stepIndex,
+      json_array_length(data_json, '$.plan.craftSteps') AS steps FROM craft_operations
+      WHERE state NOT IN ('completed', 'failed')`).all()
+  }
+
   pendingCraftOperations () {
     if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='craft_operations'").get()) return []
     return this.db.prepare("SELECT id, bot_id AS botId, actor, state, phase FROM craft_operations WHERE state NOT IN ('completed','complete','failed') ORDER BY bot_id, id")
@@ -4613,6 +4628,18 @@ class StoreDb {
         this.db.prepare("DELETE FROM slot_ledger_temp WHERE x = ? AND y = ? AND z = ? AND reason <> 'empty'").run(pos.x, pos.y, pos.z)
       }
 
+      // Difference of confirmed physical snapshots, attributed to their reader
+      // in the same transaction. A peer returning or taking the same item must
+      // not change the conservation proof of another bot's interrupted craft.
+      const botId = this.transactionContext.getStore()?.botId
+      if (botId) {
+        const deltas = new Map(this.db.prepare('SELECT item_key AS k, SUM(amount) AS n FROM chest_slots WHERE chest_id=? GROUP BY item_key')
+          .all(chestId).map(row => [row.k, -row.n]))
+        for (const slot of list) deltas.set(slot.itemKey, (deltas.get(slot.itemKey) || 0) + slot.amount)
+        const add = this.db.prepare(`INSERT INTO bot_storage_movements VALUES(?,?,?)
+          ON CONFLICT(bot_id,item_key) DO UPDATE SET amount=amount+excluded.amount`)
+        for (const [key, delta] of deltas) if (delta) add.run(botId, key, delta)
+      }
       this.db.prepare('DELETE FROM chest_slots WHERE chest_id = ?').run(chestId)
       const stmt = this.db.prepare(`
         INSERT INTO chest_slots (chest_id, slot, item_key, amount)
@@ -5153,6 +5180,11 @@ class StoreDb {
 
   clearAllWarehouseSlots () {
     this.db.prepare('DELETE FROM chest_slots').run()
+  }
+
+  peerStorageMovements (botId) {
+    return Object.fromEntries(this.db.prepare(`SELECT item_key AS k, SUM(amount) AS n FROM bot_storage_movements
+      WHERE bot_id != ? GROUP BY item_key HAVING SUM(amount) != 0`).all(botId).map(row => [row.k, row.n]))
   }
 
   getLedgerTotals () {

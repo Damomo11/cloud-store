@@ -35,6 +35,8 @@ test('a craft keeps its craft lease after unregister while ordinary work continu
   assert.equal(pool.hasInFlightCraft(), true)
   release()
   await first
+  assert.equal(secondStarted, false)
+  pool.register(worker)
   await second
   await ordinary
   assert.equal(secondStarted, true)
@@ -210,6 +212,7 @@ test('spawn recovery waits for its old craft promise to drain before recovering'
   const old = { botId: 'A', bot: { username: 'A' }, ready: true,
     runExclusive: async (username, type, fn) => fn(), handleCommandError: () => {} }
   pool.register(old)
+  pool.register({ ...old, botId: 'spare', bot: { username: 'spare' } })
   const craft = pool.enqueue({ type: 'craft', exclusive: true, run: async () => { started(); await draining } })
   await entered
   pool.unregister(old)

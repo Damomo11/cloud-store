@@ -136,6 +136,10 @@ class CloudStoreWebServer {
       if (req.method === 'GET' && url.pathname === '/api/admin/subscription/config') return this.sendJson(res, this.apiAdminSubscriptionConfig(session))
       if (req.method === 'GET' && url.pathname === '/api/admin/subscription/logs') return this.sendJson(res, this.apiAdminSubscriptionLogs(session, url))
       if (req.method === 'GET' && url.pathname === '/api/admin/subscription/payments') return this.sendJson(res, this.apiAdminSubscriptionPayments(session, url))
+      if (req.method === 'GET' && url.pathname === '/api/admin/bots/status') {
+        this.requireAdmin(session)
+        return this.sendJson(res, this.requireBotManager().fleet())
+      }
       if (req.method === 'GET' && url.pathname === '/api/admin/bots') return this.sendJson(res, this.apiAdminBots(session))
       if (req.method === 'GET' && url.pathname === '/api/admin/console-logs') {
         if (!this.requireAdminQuiet(session)) return this.sendJson(res, { ok: false, error: '只有管理员可以查看运行日志。' }, 403)

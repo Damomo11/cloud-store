@@ -276,3 +276,20 @@ test('a duplicate unregister cannot release a replacement connection cushion', (
   pool.unregister(old)
   assert.equal(pool.cushionLeaseRegistry.renew(lease), true)
 })
+
+test('four ready bots start three crafts and leave the fourth immediately available for normal pickup', async () => {
+  const pool = new BotTaskPool()
+  for (const name of ['a', 'b', 'c', 'd']) pool.register(createWorker(name))
+  const release = []
+  const crafts = Array.from({ length: 4 }, () => pool.enqueue({ type: 'craft', run: () => new Promise(resolve => release.push(resolve)) }))
+  assert.equal(release.length, 3)
+  assert.equal(pool.queue.length, 1)
+  let pickup = false
+  await pool.enqueue({ type: 'withdraw', run: () => { pickup = true } })
+  assert.equal(pickup, true)
+  release[0]()
+  await crafts[0]
+  assert.equal(release.length, 4)
+  release.slice(1).forEach(done => done())
+  await Promise.all(crafts)
+})

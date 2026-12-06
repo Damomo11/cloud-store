@@ -745,7 +745,7 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
     return best
   }
 
-  async function openCraftingWindow (table, check) {
+  async function openCraftingWindow (table, check, station = 'crafting_table') {
     if (bot.currentWindow) throw error('unexpected window before opening crafting table', true)
     if (typeof bot.activateBlock !== 'function') return null
     let resolveWindow
@@ -763,7 +763,7 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
         // before any crafting click. A menu still receiving its contents is
         // waited on rather than activated again.
         if (!openedWindow && !bot.currentWindow) {
-          validateArrival(table.position)
+          validateArrival(table.position, station)
           emitDebug('executor.window_open_attempt', { attempt,
             position: { x: table.position.x, y: table.position.y, z: table.position.z } })
           try { await bot.activateBlock(table) } catch (cause) {
@@ -784,7 +784,7 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
       bot.removeListener?.('windowOpen', onOpen)
     }
     if (!window) throw error('crafting table window did not open', true)
-    if (!window.type?.startsWith('minecraft:crafting')) throw error('opened window is not a crafting table', true)
+    if (window.type !== (station === 'stonecutter' ? 'minecraft:stonecutter' : 'minecraft:crafting')) throw error('unexpected workstation window: ' + window.type, true)
     return window
   }
 
@@ -1203,6 +1203,10 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
     const before = ensureBaseline(declared)
     // Planning preview only needs recipe candidates for expected outputs; the
     // concrete table block is discovered and validated at execution time.
+    if (step.recipeId?.startsWith('stonecutting/')) {
+      const output = catalog.fromPrismarineItem(new Item(declared.result.type, step.result.count * triggers, declared.result.metadata))
+      return { expectedConsumed: before, expectedProduced: [output] }
+    }
     const table = step.requiresTable ? { position: tableSearchOrigin() } : undefined
     const { expected } = selectRecipe(step, declared, table, bot.inventory.items())
     return {
@@ -1666,16 +1670,75 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
     throw error(`no reachable crafting table among ${candidates.length} candidate(s): ${lastError?.message || 'navigation failed'}`, true)
   }
 
-  function validateArrival (position) {
+  function validateArrival (position, station = 'crafting_table') {
     const block = bot.blockAt(position)
-    if (block?.name !== 'crafting_table' || !block.position || !['x', 'y', 'z'].every(axis => block.position[axis] === position[axis])) {
-      throw error('configured crafting table block is missing or changed')
+    if (block?.name !== station || !block.position || !['x', 'y', 'z'].every(axis => block.position[axis] === position[axis])) {
+      throw error(station + ' block is missing or changed')
     }
     const feet = bot.entity?.position
     if (!feet || !['x', 'y', 'z'].every(axis => Number.isFinite(feet[axis]))) throw error('cannot confirm crafting table arrival')
     const eye = new Vec3(feet.x, feet.y + Number(bot.entity.height || 1.8) * 0.9, feet.z)
-    if (eye.distanceTo(position.offset(0.5, 0.5, 0.5)) > 4.5) throw error('crafting table remains out of reach after navigation')
+    if (eye.distanceTo(position.offset(0.5, 0.5, 0.5)) > 4.5) throw error(station + ' remains out of reach after navigation')
     return block
+  }
+
+  async function cutStone (step, triggers, declared, operation, check) {
+    const click = createConfirmedWindowClicker(bot, catalog, config, emitDebug, { allowStonecutter: true, resyncInvalidatedConfirmation: true })
+    if (!click || declared.inputs.length !== 1 || step.inputs[0].count !== 1) throw error('切石机需要单一原料和服务器窗口确认。')
+    const input = step.inputs[0].names[0]
+    const output = catalog.fromPrismarineItem(new Item(declared.result.type, step.result.count, declared.result.metadata))
+    const key = item => catalog.fromPrismarineItem(item).itemKey
+    let window
+    let last
+    for (const pos of bot._stonecutter.positions(true)) {
+      check()
+      try {
+        await warehouse.gotoNear(pos.x, pos.y, pos.z)
+        check()
+        const block = validateArrival(pos, 'stonecutter')
+        window = await openCraftingWindow(block, check, 'stonecutter')
+        break
+      } catch (cause) {
+        check()
+        if (bot.currentWindow) throw cause
+        last = cause
+      }
+    }
+    if (!window) throw error('仓库附近没有可到达并打开的切石机。' + (last?.message || ''))
+    operation.window = window
+    if (!window || window.inventoryStart !== 2 || window.slots.length !== 38 || window.selectedItem || window.slots[0] || window.slots[1]) {
+      throw error('切石机初始槽位与预期不符。', true)
+    }
+    const { verifyCut } = require('./stonecutter')
+    let remaining = triggers
+    while (remaining > 0) {
+      check()
+      const source = window.slots.findIndex((item, slot) => slot >= 2 && item?.type === declared.inputs[0].type)
+      if (source < 0 || window.slots[source].count > remaining) throw error('切石原料与分批计划不符。', true)
+      const inputKey = key(window.slots[source])
+      const index = bot._stonecutter.index(input, step.result.name, step.result.count)
+      await click(window, source, 0, 0, check)
+      await click(window, 0, 0, 0, check)
+      bot._client.write('enchant_item', { windowId: window.id, enchantment: index })
+      await click(window, -1, 0, 0, check)
+      while (window.slots[0]) {
+        check()
+        const result = window.slots[1]
+        if (!result || key(result) !== output.itemKey || result.count !== step.result.count) throw error('服务器切石预览与目标不符。', true)
+        const before = window.slots.slice()
+        operation.craftStarted = true
+        await click(window, 1, 0, 1, check, (slots, carried) =>
+          verifyCut(before, slots, carried, inputKey, output.itemKey, step.result.count, key))
+        remaining -= before[0].count - (window.slots[0]?.count || 0)
+      }
+    }
+    if (!await click.close(window)) throw error('服务器尚未确认切石成品进入背包。', true)
+    operation.window = null
+    const after = snapshot()
+    if (!sameAmounts(after, [{ ...output, amount: step.result.count * triggers }], entry => entry.itemKey)) {
+      throw error('切石成品数量与库存证据不一致。', true)
+    }
+    return after
   }
 
   async function execute ({ step, triggers = 1, signal, deadline, operationId, stepId } = {}) {
@@ -1710,6 +1773,13 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
       // while turning fragmented stacks into whole-stack wave sources.
       const compacted = await measurePhase('compaction', () => compactInventoryStacks(bot.inventory, check))
       emitDebug('executor.compaction_summary', { moves: compacted.moves, changed: compacted.changed, skipped: Boolean(compacted.skipped) })
+      if (step.recipeId?.startsWith('stonecutting/')) {
+        operation.path = 'stonecutter'
+        const produced = await cutStone(step, triggers, declared, operation, check)
+        operation.status = 'complete'
+        operation.completedTriggers = triggers
+        return { before: operation.before, after: produced, consumed: operation.before, produced }
+      }
       let table
       if (step.requiresTable) {
         table = await measurePhase('table_navigation', () => resolveTable(check))

@@ -172,13 +172,19 @@ class CraftPlanner {
       this.handleLeaf(item, remaining, state, resolver);
       return;
     }
+    const compareMaterials = recipes.some(recipe => recipe.type === "stonecutting");
+    const costOf = trial => {
+      const cost = branchCostOf(state, trial);
+      if (compareMaterials) cost.splice(2, 0, [...trial.inventoryUses.values()].reduce((sum, n) => sum + n, 0));
+      return cost;
+    };
     let best = null;
     let bestCost = null;
     const direct = resolver.resolve(item);
     if (direct.reachable && direct.gap) {
       best = cloneState(state);
       this.handleLeaf(item, remaining, best, resolver);
-      bestCost = branchCostOf(state, best);
+      bestCost = costOf(best);
     }
     for (const recipe of recipes) {
       const portions = [remaining];
@@ -198,7 +204,7 @@ class CraftPlanner {
         const trial = cloneState(state);
         this.expandRecipe(item, portion, recipe, trial, resolver, depth, qty - remaining);
         if (portion < remaining) this.planItem(item, remaining - portion, trial, resolver, depth + 1);
-        const cost = branchCostOf(state, trial);
+        const cost = costOf(trial);
         if (bestCost === null || compareBranchCost(cost, bestCost) < 0) {
           bestCost = cost;
           best = trial;
@@ -217,7 +223,7 @@ class CraftPlanner {
         const trial = cloneState(state);
         if (!this.expandMixedRecipe(item, remaining, recipe, trial, resolver, depth)) continue;
         if (state.mixedWork.abandoned) continue;
-        const cost = branchCostOf(state, trial);
+        const cost = costOf(trial);
         if (bestCost === null || compareBranchCost(cost, bestCost) < 0) {
           bestCost = cost;
           best = trial;

@@ -15,7 +15,7 @@
  * transmute/smelting/blasting/campfire_cooking/smoking/stonecutting/
  * smithing_transform/special/decorated_pot 在 RecipeGraph 加载期被过滤，永不出现于此。
  */
-export type UsableRecipeType = "shaped" | "shapeless";
+export type UsableRecipeType = "shaped" | "shapeless" | "stonecutting";
 
 /** 配方产物：物品名 + 单次合成产出数量（如 planks×4、stick×4）。 */
 export interface RecipeResult {

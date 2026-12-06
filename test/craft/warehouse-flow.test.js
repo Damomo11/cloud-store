@@ -1629,3 +1629,46 @@ test('最终交货不能用外仓、无着账、他单预留或旧存量冒充�
   assert.equal(checks, 6)
   await assertOrdinaryPickup(f, result)
 })
+
+test('split order reserves disjoint inputs and releases all products before the original receiver returns', async t => {
+  const { CraftController } = require('../../src/craft/controller')
+  const { createGroup, dispatchGroups, reportGroups } = require('../../src/craft/groups')
+  const f = fixture()
+  t.after(() => f.db.close())
+  f.seed('alice', 'oak_planks', 66)
+  const c = new CraftController({ ...f, botId: 'worker' })
+  const owner = { uuid: 'alice', username: 'Alice', scope: 'personal' }
+  const target = { name: 'stick', quantity: 129 }
+  const original = planToCraftCommand({ item: target.name, quantity: target.quantity, available: c.availableStock(owner.uuid),
+    config: f.config, forceCraft: true })
+  const scheduled = []
+  const sent = []
+  const pool = { workers: new Set(Array.from({ length: 4 }, () => ({ ready: true }))), scheduledCraftParts: new Set() }
+  const s = { ...f, ready: true, botId: 'receiver', taskPool: pool, getCraftController: () => c, craftLedger: () => c.ledger,
+    msg: (_user, msg) => sent.push(msg), enqueueTask: (_user, _type, run) => new Promise(resolve => scheduled.push(() => run({
+      runCraftCommand: request => c.run({ actor: request.player, owner, item: target.name,
+        quantity: request.target.quantity, part: request.part })
+    }).then(resolve))) }
+  const group = createGroup(s, { owner, target, player: 'Alice' }, original)
+  assert.equal(group.count, 3)
+  assert.equal(c.availableStock('alice').oak_planks || 0, 0)
+  dispatchGroups(s)
+  dispatchGroups(s)
+  assert.equal(scheduled.length, 3)
+  await scheduled[0]()
+  reportGroups(s)
+  assert.equal(sent.length, 0)
+  assert.equal(c.availableStock('alice').stick || 0, 0)
+  await scheduled[1]()
+  s.ready = false
+  await scheduled[2]()
+  reportGroups({ ...s, botId: 'worker' })
+  assert.equal(c.availableStock('alice').stick, 132)
+  assert.equal(sent.length, 0)
+  reportGroups(s)
+  reportGroups(s)
+  assert.equal(sent.length, 1)
+  assert.match(sent[0], /合成完成.*129.*新增 132/)
+  const receipt = f.db.db.prepare('SELECT SUM(p.produced) AS producedAmount, g.deliverable AS availableAmount FROM craft_parts p JOIN craft_groups g ON p.group_id=g.id WHERE g.id=?').get(group.groupId)
+  await assertOrdinaryPickup(f, { target, ...receipt }, 132)
+})

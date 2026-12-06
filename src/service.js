@@ -64,7 +64,7 @@ async function recoverAndResumeCraft (service, controller, recovery = null) {
     // for another automatic attempt, rather than settling it as failed here.
     throw resumeError
   }
-  if (resumed?.status === 'complete' && operation?.actor) {
+  if (resumed?.status === 'complete' && operation?.actor && !operation.data?.groupPart) {
     const target = operation.target || {}
     const item = target.name || target.item || target.itemId || '目标物品'
     const name = service.catalog?.getDisplayName?.(item) || item
@@ -3190,7 +3190,14 @@ class CloudStoreService {
       craftDebugEnabled: () => this.craftDebugEnabled,
       notify: message => this.msg(username, message)
     }
+    const group = require('./craft/groups').createGroup(this, request, planned)
+    if (group) {
+      this.msg(username, '合成请求已提交：' + parsed.itemName + ' ×' + parsed.quantity + '，已拆为 ' + group.count + ' 个分单并预留原料，全部回仓后统一通知。')
+      require('./craft/groups').dispatchGroups(this)
+      return
+    }
     this.msg(username, '合成请求已提交：' + parsed.itemName + ' ×' + parsed.quantity + '；开工时重新核对库存。')
+    if (this.taskPool?.craftCapacity?.() === 0) this.msg(username, '合成正在排队，将保留一台空闲机器人处理日常存取。')
     await this.enqueueTask(username, 'craft', worker => worker.runCraftCommand(request))
   }
 
@@ -3337,7 +3344,8 @@ class CloudStoreService {
       this.debugCraft('service.controller_start', { target: command.target })
       const controller = this.getCraftController()
       let result = await controller.run({
-        actor: command.player, owner: command.owner, item: command.target.name, quantity: command.target.quantity
+        actor: command.player, owner: command.owner, item: command.target.name, quantity: command.target.quantity,
+        ...(command.part ? { part: command.part } : {})
       })
       if (result.status === 'resumable') result = await recoverAndResumeCraft(this, controller, result)
       this.debugCraft('service.command_complete', {
@@ -3465,6 +3473,7 @@ class CloudStoreService {
     let admin = ''
     try {
       if (this.config?.craft?.enabled === false || !this.bot._craftingExecutor) return
+      require('./craft/groups').dispatchGroups(this)
       if (!this.db.hasPendingCraft?.(this.botId)) {
         this.craftAutoRecoveryAttempts = 0
         this.craftAutoRecoveryLastError = ''
@@ -3510,7 +3519,7 @@ class CloudStoreService {
             ? `机器人 ${this.bot.username} 已自动恢复中断合成，物品已回仓${result.diffRegistered ? '，差异已登记库存异常' : ''}。`
             : null
         const target = recipient || admin
-        if (notice && target) this.msg(target, notice)
+        if (notice && target && !pendingOp?.data?.groupPart) this.msg(target, notice)
       }
       return result
     } catch (error) {
@@ -3518,7 +3527,7 @@ class CloudStoreService {
       const message = String(error?.message || error)
       console.error(`[craft:auto-recover] ${this.bot.username} will retry:`, message)
       const target = recipient || admin
-      if (!error?.silent && target && this.craftAutoRecoveryLastError !== message) {
+      if (!error?.silent && target && this.craftAutoRecoveryLastError !== message && !this.getCraftController().ledger?.pending?.(this.botId)?.[0]?.data?.groupPart) {
         this.craftAutoRecoveryLastError = message
         this.msg(target, `机器人 ${this.bot.username} 自动合成恢复暂未完成，将退避重试：${message}`)
       }
@@ -3848,6 +3857,10 @@ class CloudStoreService {
       if (privateSource) this.msg(username, '格式：!指令 要让机器人发送的内容')
       return
     }
+    if (this.active?.type?.startsWith('craft') || this.db?.hasPendingCraft?.(this.botId)) {
+      if (privateSource) this.msg(username, '机器人正在合成或等待恢复，暂时不允许改变位置或快捷栏。')
+      return
+    }
     if (this.active?.type === 'deposit' || this.active?.type === 'withdraw') {
       this.msg(username, `机器人正在为 ${this.active.username} 执行${this.active.type === 'deposit' ? '存货' : '取货'}任务，暂时不允许使用 !指令，以免打断返回 /home。`)
       return
@@ -3867,6 +3880,10 @@ class CloudStoreService {
     const slot = Number(String(text || '').replace(/^!切换(?:\s+)?/, '').trim())
     if (!Number.isInteger(slot) || slot < 1 || slot > 9) {
       if (privateSource) this.msg(username, '格式：切换 1～9，把机器人主手切到快捷栏第 n 格。')
+      return
+    }
+    if (this.active?.type?.startsWith('craft') || this.db?.hasPendingCraft?.(this.botId)) {
+      if (privateSource) this.msg(username, '机器人正在合成或等待恢复，暂时不允许改变位置或快捷栏。')
       return
     }
     if (this.active?.type === 'deposit' || this.active?.type === 'withdraw') {

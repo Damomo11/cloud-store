@@ -314,17 +314,23 @@ export class CraftPlanner {
     // 把叶子方案作为同级候选后，现有三级代价会自然选择更少采集、更少触发的路径；若该
     // 物品不可直接采集，其 unreachable 代价又会让可达配方正常胜出。
     let best: PlanState | null = null;
-    let bestCost: BranchCost | null = null;
+    let bestCost: readonly number[] | null = null;
+    const compareMaterials = recipes.some(recipe => recipe.type === "stonecutting");
+    const costOf = (trial: PlanState): readonly number[] => {
+      const cost = [...branchCostOf(state, trial)];
+      if (compareMaterials) cost.splice(2, 0, [...trial.inventoryUses.values()].reduce((sum, n) => sum + n, 0));
+      return cost;
+    };
     const direct = resolver.resolve(item);
     if (direct.reachable && direct.gap) {
       best = cloneState(state);
       this.handleLeaf(item, remaining, best, resolver);
-      bestCost = branchCostOf(state, best);
+      bestCost = costOf(best);
     }
     for (const recipe of recipes) {
       const trial = cloneState(state);
       this.expandRecipe(item, remaining, recipe, trial, resolver, depth, qty - remaining);
-      const cost = branchCostOf(state, trial);
+      const cost = costOf(trial);
       if (bestCost === null || compareBranchCost(cost, bestCost) < 0) {
         bestCost = cost;
         best = trial;
@@ -650,7 +656,7 @@ export function branchCostOf(base: PlanState | { leafTotal: number; unreachableT
 }
 
 /** 字典序比较：<0 表示 a 更优。 */
-export function compareBranchCost(a: BranchCost, b: BranchCost): number {
+export function compareBranchCost(a: readonly number[], b: readonly number[]): number {
   for (let i = 0; i < a.length; i++) {
     if (a[i] !== b[i]) return a[i] - b[i];
   }

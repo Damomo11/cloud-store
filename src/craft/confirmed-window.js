@@ -185,7 +185,9 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
     const allowedContainer = options.allowContainer &&
       (window.type?.match(/^minecraft:generic_9x[1-6]$/) || (quickBox && window.type === 'minecraft:shulker_box')) &&
       window.inventoryEnd - window.inventoryStart === 36 && window.slots.length === window.inventoryEnd
-    const allowed = window.type?.match(/^minecraft:(inventory|crafting)$/) ||
+    const stone = options.allowStonecutter && window.type === 'minecraft:stonecutter' &&
+      window.inventoryStart === 2 && window.inventoryEnd === 38 && window.slots.length === 38
+    const allowed = stone || window.type?.match(/^minecraft:(inventory|crafting)$/) ||
       (allowedContainer && (mode === 1 || (mode === 0 && [0, 1].includes(mouseButton)))) ||
       (options.allowPacking && window.type === 'minecraft:shulker_box' && mode === 1 &&
         window.inventoryStart === 27 && window.inventoryEnd === 63 && window.slots.length === 63)
@@ -228,6 +230,7 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
     const timeoutMs = Math.max(1, Number(config?.craft?.confirmTimeoutMs) || 5000)
     const ignoredRecipePreview = mode === 0 && slot !== 0 &&
       window.type?.match(/^minecraft:(inventory|crafting)$/)
+    const previewSlot = ignoredRecipePreview ? 0 : stone && mode === 0 ? 1 : -2
     debug('executor.window_confirmation_start', { windowId: window.id, slot, mouseButton, mode, timeoutMs })
     const startedAt = performance.now()
     let responseCount = 0
@@ -317,7 +320,7 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
         const matches = mode === 1
           ? accept(slots, carried)
           : equal(cursor, carried) && expected.every((value, index) =>
-            (ignoredRecipePreview && index === 0) || (toleratedSlot && toleratedSlot(index)) ||
+            index === previewSlot || (toleratedSlot && toleratedSlot(index)) ||
             slotEqual(value, slots[index], index))
         if (matches && (!offhand || !offhand.mismatch)) {
           confirmed = { slots, carried, stateId: packet.stateId,
@@ -338,7 +341,7 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
       // slot 0. The result slot remains strict for every other click and is
       // validated separately after the whole wave is staged.
       ...incrementalListeners(window, () => confirmed, invalidate,
-        ignoredRecipePreview ? new Set([0]) : new Set(), offhand, toleratedSlot)
+        previewSlot >= 0 ? new Set([previewSlot]) : new Set(), offhand, toleratedSlot)
     ]
     for (const [name, listener] of listeners) bot._client.on(name, listener)
     const expires = Date.now() + timeoutMs

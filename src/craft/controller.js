@@ -534,7 +534,9 @@ class CraftController {
       : this.db.listChestSlots().filter(row => Number(row.amount) > 0).map(row => ({
           ...this.db.getItemByKey(row.itemKey), itemKey: row.itemKey, amount: Number(row.amount)
         }))
-    return merge([...slots, ...this.inventory()])
+    const totals = merge([...slots, ...this.inventory()])
+    if (this.db.peerStorageMovements) Object.defineProperty(totals, 'peerMoves', { value: this.db.peerStorageMovements(this.botId) })
+    return totals
   }
 
   recoveryItemKeys (operation) {
@@ -545,19 +547,25 @@ class CraftController {
     })
   }
 
-  sameRecoveryTotals (operation, left, right) {
+  sameRecoveryTotals (operation, left, right, peers = right.peerMoves ?? operation.data.physicalPeerMoves) {
     const keys = this.recoveryItemKeys(operation)
-    return same(left.filter(item => keys.has(item.itemKey)), right.filter(item => keys.has(item.itemKey)))
+    const actual = new Map(left.map(item => [item.itemKey, item.amount]))
+    const expected = new Map(right.map(item => [item.itemKey, item.amount]))
+    for (const key of keys) {
+      const foreign = left.peerMoves && peers ? (left.peerMoves[key] || 0) - (peers[key] || 0) : 0
+      if ((actual.get(key) || 0) !== (expected.get(key) || 0) + foreign) return false
+    }
+    return true
   }
 
-  checkQuota (owner, plan) {
+  checkQuota (owner, plan, preparedAllocations = null) {
     const quota = this.quota?.(owner)
     if (this.quota && (!Number.isSafeInteger(quota?.quotaSlots) || quota.quotaSlots < 0)) throw new Error('仓库额度配置无效。')
     const Item = require('prismarine-item')(this.catalog.mcData)
     const amount = new Map(this.db.getOwnerBalances(owner.uuid).map(row => [row.itemKey, { ...row }]))
     // Simulate the same concrete reservations and item-key order used at runtime.
     // A final-only estimate misses peaks while some inputs still occupy slots.
-    const allocations = this.allocate(plan.inventoryUses, this.availableItems(owner.uuid))
+    const allocations = preparedAllocations || this.allocate(plan.inventoryUses, this.availableItems(owner.uuid))
     const reserved = new Map(merge(allocations).map(row => [row.itemKey, { ...row, withdrawMode: undefined }]))
     const loose = new Map(merge(allocations.filter(row => row.withdrawMode !== 'shulker_extract')).map(row => [row.itemKey, row.amount]))
     const checkSpace = () => {
@@ -782,9 +790,8 @@ class CraftController {
         })
         this.assertCleanInventory()
         this.debug('controller.preflight_complete', { inventory: this.summarizeItems(this.inventory()) })
-        const rows = this.availableItems(request.owner.uuid)
         const planningStartedAt = performance.now()
-        const planned = planToCraftCommand({ item: request.item, quantity: request.quantity, available: this.availableStock(request.owner.uuid), config: this.config, forceCraft: true, allowMixedPlanks: true, bot: this.bot })
+        const planned = request.part ? { ok: true, plan: request.part.command, command: request.part.command } : planToCraftCommand({ item: request.item, quantity: request.quantity, available: this.availableStock(request.owner.uuid), config: this.config, forceCraft: true, allowMixedPlanks: true, bot: this.bot })
         this.debug('controller.planning_complete', { elapsedMs: performance.now() - planningStartedAt, ok: planned.ok })
         if (!planned.ok) {
           this.debug('controller.plan_rejected', {
@@ -815,11 +822,11 @@ class CraftController {
             }))
           }))
         })
-        this.checkQuota(request.owner, planned.plan)
-        const allocations = this.allocate(planned.plan.inventoryUses, rows)
-        const id = `craft:${randomUUID()}`
-        let operation = this.ledger.begin({ id, botId: this.botId, owner: request.owner, actor: request.actor, target: planned.command.target, allocations,
-          data: { held: [], pending: null, physicalTotals: this.physicalTotals(), stepIndex: 0,
+        const allocations = request.part?.allocations || this.allocate(planned.plan.inventoryUses, this.availableItems(request.owner.uuid))
+        this.checkQuota(request.owner, planned.plan, allocations)
+        const id = request.part?.id || `craft:${randomUUID()}`
+        let operation = this.ledger.begin({ id, preReserved: Boolean(request.part), botId: this.botId, owner: request.owner, actor: request.actor, target: planned.command.target, allocations,
+          data: { ...(request.part ? { groupPart: true } : {}), held: [], pending: null, physicalTotals: this.physicalTotals(), stepIndex: 0,
             progress: { stepIndex: 0, nextTrigger: 0 }, plan: planned.command,
             boxReservations: this.ledger.boxReservations(allocations) } })
         this.debug('controller.operation_started', {
@@ -1059,6 +1066,7 @@ class CraftController {
         const resumeData = { ...operation.data }
         delete resumeData.recoveryIntent
         delete resumeData.recoveryBaseline
+        delete resumeData.recoveryPeerMoves
         delete resumeData.recoveryLedgerBaseline
         delete resumeData.recoveryPhase
         delete resumeData.recoveryReconciled
@@ -1457,7 +1465,7 @@ class CraftController {
     // 回库时东西是记在合成主人名下的，复核重读这个桶时也要带上主人，新出现的成品才会记到它名下。
     await this.warehouse.refreshUnconfirmedCraftReturn(chest, { cause: 'return', owner: operation.owner.uuid })
     check()
-    if (expectedTotals !== null && (this.hasInventoryResidue() || !same(this.physicalTotals(), expectedTotals))) {
+    if (expectedTotals !== null && (this.hasInventoryResidue() || !this.sameRecoveryTotals(operation, this.physicalTotals(), expectedTotals))) {
       throw Object.assign(new Error('合成回库复核未能确认背包已清空且实物总量一致。'), { uncertainTransfer: true })
     }
     const data = { ...operation.data }
@@ -1483,6 +1491,7 @@ class CraftController {
     this.db.assertNoPendingCraft(operation.id)
     const saved = operation.data.recoveryIntent
     const baseline = saved?.baseline || operation.data.recoveryBaseline || operation.data.physicalTotals
+    const peers = saved ? saved.peerMoves : operation.data.recoveryBaseline ? operation.data.recoveryPeerMoves : operation.data.physicalPeerMoves
     if (!baseline) throw new Error('恢复记录缺少实物基线，需要人工核对。')
     await this.assertSettledResidue(check)
     check()
@@ -1499,7 +1508,7 @@ class CraftController {
     if (!saved) {
       operation = this.ledger.checkpoint(operation.id, operation.phase, { ...operation.data, recoveryIntent: {
         phase: operation.data.recoveryPhase || operation.phase,
-        baseline, ledgerBaseline: this.recoveryLedgerBaseline(operation), pending: operation.data.pending || null, observed: this.inventory(),
+        baseline, peerMoves: peers, ledgerBaseline: this.recoveryLedgerBaseline(operation), pending: operation.data.pending || null, observed: this.inventory(),
         progress: operation.data.progress || null
       } })
     }
@@ -1507,7 +1516,7 @@ class CraftController {
     const depositBaseline = this.physicalTotals()
     operation = this.ledger.checkpoint(operation.id, 'storing', {
       ...operation.data, held: this.inventory(), pending: null, physicalTotals: depositBaseline,
-      recoveryBaseline: baseline, recoveryLedgerBaseline: this.recoveryLedgerBaseline(operation)
+      recoveryBaseline: baseline, recoveryPeerMoves: peers, recoveryLedgerBaseline: this.recoveryLedgerBaseline(operation)
     })
     this.debug('controller.recovery_return_start', { operationId: operation.id, items: this.summarizeItems(this.inventory()) })
     let deposited
@@ -1534,10 +1543,10 @@ class CraftController {
       operationId: operation.id,
       deposited: this.summarizeItems(deposited?.deposited || []),
       actual: this.summarizeItems(actual),
-      physicalTotalsConfirmed: same(actual, depositBaseline)
+      physicalTotalsConfirmed: this.sameRecoveryTotals(operation, actual, depositBaseline, depositBaseline.peerMoves)
     })
     const mismatch = message => Object.assign(new Error(message), { recoveryMismatch: true })
-    if (!same(actual, depositBaseline)) throw mismatch('合成回库实物总量校验失败。')
+    if (!this.sameRecoveryTotals(operation, actual, depositBaseline, depositBaseline.peerMoves)) throw mismatch('合成回库实物总量校验失败。')
     const pending = intent.pending
     let conversion = false
     let partialConversion = false
@@ -1561,7 +1570,7 @@ class CraftController {
             pending.expectedConsumed, triggers, done)
           if (!consumed || !produced) continue
           const expectedInventory = converted(pending.before, consumed, produced)
-          if (!this.sameRecoveryTotals(operation, actual, converted(baseline, consumed, produced)) || !same(intent.observed, expectedInventory)) continue
+          if (!this.sameRecoveryTotals(operation, actual, converted(baseline, consumed, produced), peers ?? null) || !same(intent.observed, expectedInventory)) continue
           const absoluteTrigger = pending.progressBefore.nextTrigger + done
           const step = operation.data.plan?.craftSteps?.[pending.progressBefore.stepIndex]
           const progress = step && absoluteTrigger >= step.times
@@ -1592,12 +1601,12 @@ class CraftController {
           expectedProduced: this.summarizeItems(pending.expectedProduced || [])
         })
       }
-      if (!stateProven && this.sameRecoveryTotals(operation, actual, baseline) && same(intent.observed, pending.before)) {
+      if (!stateProven && this.sameRecoveryTotals(operation, actual, baseline, peers ?? null) && same(intent.observed, pending.before)) {
         stateProven = true
         completedTriggers = 0
         provenProgress = pending.progressBefore || intent.progress || operation.data.progress || null
       }
-      if (!stateProven && this.sameRecoveryTotals(operation, actual, converted(baseline, pending.expectedConsumed, pending.expectedProduced)) &&
+      if (!stateProven && this.sameRecoveryTotals(operation, actual, converted(baseline, pending.expectedConsumed, pending.expectedProduced), peers ?? null) &&
         same(intent.observed, pending.expectedProduced)) {
         stateProven = true
         conversion = true
@@ -1616,7 +1625,7 @@ class CraftController {
         throw mismatch('无法确认中断合成的实际消耗和产出；已回库，需要同步核对。')
       }
       pending.recoveryProgress = provenProgress
-    } else if (!this.sameRecoveryTotals(operation, actual, baseline)) throw mismatch('中断取存的实物与记录不一致，需要同步核对。')
+    } else if (!this.sameRecoveryTotals(operation, actual, baseline, peers ?? null)) throw mismatch('中断取存的实物与记录不一致，需要同步核对。')
     check()
     const resumable = Array.isArray(operation.data.plan?.craftSteps) &&
       operation.data.progress && Number.isSafeInteger(operation.data.progress.stepIndex) &&

@@ -55,6 +55,7 @@ class BotTaskPool {
     this.config = config
     this.workers = new Set()
     this.queue = []
+    this.scheduledCraftParts = new Set()
     this.sequence = 0
     this.fused = false
     this.fuseDrain = null
@@ -253,6 +254,17 @@ class BotTaskPool {
     return [...this.inFlight.keys(), ...this.packingRecoveryLeases].some(other => other.botId === worker.botId)
   }
 
+  availableWorker (candidate) {
+    return candidate.ready && !candidate.connectionInvalidated && !candidate.active && !this.isWorkerDraining(candidate) &&
+      !candidate.deathContext && !candidate.recoveringFromDeath && !candidate.emergencyRescueActive &&
+      !candidate.db?.hasPendingCraft?.(candidate.botId)
+  }
+
+  craftCapacity () {
+    const idle = [...this.workers].filter(worker => this.availableWorker(worker))
+    return Math.max(0, Math.min(idle.length - 1, idle.filter(worker => worker.config?.craft?.enabled !== false).length))
+  }
+
   eligibleWorkerForTask (task) {
     // Craft recovery is bound to the bot that owns its physical inventory and
     // durable journal. Unlike ordinary private tasks, it must never fall back.
@@ -268,9 +280,7 @@ class BotTaskPool {
     // 合成记录时，退回任意空闲机器人，避免一条恢复循环把队列粘死
     // （2026-11-22 活塞恢复期间全站排队，空闲机器人空转 19 分钟）。
     const sticky = task.stickyWorker && this.workers.has(task.stickyWorker) ? task.stickyWorker : null
-    const available = candidate => candidate.ready && !candidate.connectionInvalidated && !candidate.active && !this.isWorkerDraining(candidate) &&
-      !candidate.deathContext && !candidate.recoveringFromDeath && !candidate.emergencyRescueActive &&
-      !candidate.db?.hasPendingCraft?.(candidate.botId)
+    const available = candidate => this.availableWorker(candidate) && (task.type !== 'craft' || candidate.config?.craft?.enabled !== false)
     if (sticky && available(sticky)) return sticky
     return [...this.workers].find(available) || null
   }
@@ -363,9 +373,11 @@ class BotTaskPool {
     if ([...this.inFlight.values()].some(task => task.exclusive)) return
     for (let index = 0; index < this.queue.length; index++) {
       const task = this.queue[index]
-      // Only one craft runs at a time, but its long execution must not hold
-      // the whole pool. Recovery/admin tasks can still request full exclusion.
-      if (task.type === 'craft' && this.hasInFlightCraft()) continue
+      // An encumbered bot can resume its own journal. Fresh work must leave
+      // one unencumbered, idle account for ordinary warehouse requests.
+      if (task.type === 'craft' && (task.resumeOperationId
+        ? this.hasInFlightCraft() && ![...this.workers].some(w => w.botId !== task.stickyWorker?.botId && this.availableWorker(w))
+        : this.craftCapacity() === 0)) continue
       const worker = this.eligibleWorkerForTask(task)
       // Pending exclusive requests do not starve ordinary tasks while waiting
       // for the pool to become idle. Once started, the guard above protects it.

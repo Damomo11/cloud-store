@@ -24,7 +24,8 @@ function planToCraftCommand ({ item, quantity, available, config, forceCraft = f
   // The 26.3 connection uses recipes from the 26.1 snapshot.
   const version = bot?.registry?.version?.minecraftVersion || config?.server?.version
   const recipeVersion = version === '26.3' ? '26.1' : version
-  const graph = getSharedGraph(recipeVersion)
+  const base = getSharedGraph(recipeVersion)
+  const graph = bot?._stonecutter?.graph(base) || base
   const cleanName = String(item).replace(/^minecraft:/, '')
   // forceCraft keeps planning when the target is already stocked: the planner
   // would otherwise satisfy the request from available stock and return zero
@@ -66,6 +67,7 @@ function planToCraftCommand ({ item, quantity, available, config, forceCraft = f
 }
 function attachCraftingExecutor (bot, { config, catalog, warehouse, debugCraft }) {
   const { createInventoryExecutor } = require('./inventory-executor')
+  bot._stonecutter = require('./stonecutter').attachStonecutter(bot, config, warehouse)
   bot._craftingExecutor = createInventoryExecutor(bot, catalog, config, warehouse, debugCraft)
   return bot._craftingExecutor
 }

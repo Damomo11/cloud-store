@@ -168,6 +168,7 @@ const states = new Map(accounts.map(account => [account.id, createBotState(accou
 const currentService = () => [...states.values()].find(state => state.service)?.service || null
 const botManager = {
   list: listManagedAccounts,
+  fleet: () => require('./botFleet').fleetStatus(db.listBotAccounts(), states, taskPool, db.activeCraftFleet()),
   add: addManagedAccount,
   setEnabled: setManagedAccountEnabled,
   remove: removeManagedAccount

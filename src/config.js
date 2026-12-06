@@ -169,6 +169,8 @@ const DEFAULT_CONFIG = {
     // Autodiscovery search radius (blocks) around home when table is unset
     // or unreachable. Only loaded chunks are scanned.
     tableSearchRadius: 64,
+    stonecutters: [], // 自动扫描仓库附近，也可登记两侧工作站坐标。
+    parallelThreshold: 128,
     // Timeout budget for one craft batch; a confirmed and stored batch resets it.
     timeoutMs: 1200000
   }

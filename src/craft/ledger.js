@@ -106,6 +106,17 @@ class CraftLedger {
         created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
         updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
       );
+      CREATE TABLE IF NOT EXISTS craft_groups (
+        id TEXT PRIMARY KEY, actor TEXT NOT NULL, receiver TEXT NOT NULL, owner_json TEXT NOT NULL,
+        item TEXT NOT NULL, quantity INTEGER NOT NULL, settled INTEGER NOT NULL DEFAULT 0, deliverable INTEGER NOT NULL DEFAULT 0, announced INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS craft_parts (
+        id TEXT PRIMARY KEY, group_id TEXT NOT NULL REFERENCES craft_groups(id),
+        command_json TEXT NOT NULL, allocations_json TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'queued',
+        produced INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT ''
+      );
+      CREATE INDEX IF NOT EXISTS idx_craft_parts_group ON craft_parts(group_id);
+      CREATE INDEX IF NOT EXISTS idx_craft_parts_queue ON craft_parts(state);
       CREATE TABLE IF NOT EXISTS craft_batches (
         operation_id TEXT NOT NULL,
         batch_key TEXT NOT NULL,
@@ -142,7 +153,7 @@ class CraftLedger {
     const validObject = data && typeof data === 'object' && !Array.isArray(data)
     if (strict && !validObject) throw new Error('craft operation data must be an object')
     const withLedger = !strict && validObject && Array.isArray(data.physicalTotals)
-      ? { ...data, physicalLedgerTotals: this.db.getLedgerTotals() }
+      ? { ...data, ...(data.physicalTotals.peerMoves ? { physicalPeerMoves: data.physicalTotals.peerMoves } : {}), physicalLedgerTotals: this.db.getLedgerTotals() }
       : data
     const source = validObject ? clone(strict ? data : compactCraftSnapshots(withLedger, this.db.db)) : {}
     const next = { ...defaults, ...source }
@@ -186,13 +197,17 @@ class CraftLedger {
     return this.transaction(() => {
       const data = this.normalizeData(input.data || input.plan, { plan: clone(input.plan || {}) })
       const existing = this.db.db.prepare('SELECT id FROM craft_operations WHERE id = ?').get(id)
+      if (existing && input.preReserved) throw new Error('合成分单已开工。')
       if (existing) return this.getCraftOperation(id)
       this.db.db.prepare(`
         INSERT INTO craft_operations
           (id, bot_id, owner_json, actor, target_json, state, phase, data_json, reservations_json)
         VALUES (?, ?, ?, ?, ?, 'running', 'ready', ?, ?)
       `).run(id, botId, JSON.stringify(owner), actor, JSON.stringify(target), JSON.stringify(data), JSON.stringify(allocations))
-      this.reserveRaw(id, owner.uuid, allocations)
+      if (input.preReserved) {
+        const claimed = this.db.db.prepare("UPDATE craft_parts SET state='running' WHERE id=? AND state='queued'").run(id)
+        if (!claimed.changes || !this.listCraftReservations(id).length) throw new Error('合成分单预留失效。')
+      } else this.reserveRaw(id, owner.uuid, allocations)
       return this.getCraftOperation(id)
     })
   }
@@ -572,6 +587,20 @@ class CraftLedger {
         `operation=${operation.id}`, key, operation.botId, String(context.botName || ''))
   }
 
+  deliverableStock (owner, key, id = '') {
+    const stock = this.db.db.prepare(`
+        SELECT COALESCE((SELECT SUM(MIN(s.amount, cs.amount)) FROM slot_ledger s
+          JOIN chests c ON c.chest_id = s.chest_id
+          JOIN chest_slots cs ON cs.chest_id = s.chest_id AND cs.slot = s.slot AND cs.item_key = s.item_key
+          WHERE s.owner_uuid = @owner AND s.item_key = @key
+          AND NOT EXISTS (SELECT 1 FROM slot_ledger_pending p WHERE p.chest_id = s.chest_id)), 0) AS located,
+          COALESCE((SELECT SUM(r.amount) FROM ${this.db.effectiveInventoryReservationsSql()} r
+            WHERE r.owner_uuid = @owner AND r.item_key = @key AND r.reservation_id != @id), 0) AS reserved
+      `)
+    const { located, reserved } = stock.get({ owner, key, id })
+    return Math.max(0, Math.min(located, this.db.getBalance(owner, key)) - reserved)
+  }
+
   completeDelivery (id) {
     return this.transaction(() => {
       const op = this.getCraftOperation(id)
@@ -591,30 +620,25 @@ class CraftLedger {
                SUM(sign * json_extract(item, '$.amount')) AS net
         FROM movements WHERE json_extract(item, '$.itemId') = ? GROUP BY itemKey
       `).all(id, id, itemId)
-      const stock = this.db.db.prepare(`
-        SELECT COALESCE((SELECT SUM(MIN(s.amount, cs.amount)) FROM slot_ledger s
-          JOIN chests c ON c.chest_id = s.chest_id
-          JOIN chest_slots cs ON cs.chest_id = s.chest_id AND cs.slot = s.slot AND cs.item_key = s.item_key
-          WHERE s.owner_uuid = @owner AND s.item_key = @key
-          AND NOT EXISTS (SELECT 1 FROM slot_ledger_pending p WHERE p.chest_id = s.chest_id)), 0) AS located,
-          COALESCE((SELECT SUM(r.amount) FROM ${this.db.effectiveInventoryReservationsSql()} r
-            WHERE r.owner_uuid = @owner AND r.item_key = @key AND r.reservation_id != @id), 0) AS reserved
-      `)
+      const saved = []
       let producedAmount = 0
       let availableAmount = 0
       let deliverable = 0
       for (const { itemKey, net } of rows) {
         producedAmount += net
         if (net <= 0) continue
-        const { located, reserved } = stock.get({ owner: op.owner.uuid, key: itemKey, id })
-        const available = Math.max(0, Math.min(located, this.db.getBalance(op.owner.uuid, itemKey)) - reserved)
+        const available = this.deliverableStock(op.owner.uuid, itemKey, id)
         availableAmount += available
-        deliverable += Math.min(net, available)
+        const accounted = Math.min(net, available)
+        deliverable += accounted
+        if (accounted > 0) saved.push({ ownerUuid: op.owner.uuid, itemKey, amount: accounted })
       }
       if (Math.min(producedAmount, deliverable) < op.target.quantity) {
         throw new Error(`合成成品尚未达到交货数量：请求 ${op.target.quantity}，本单净产出 ${producedAmount}，已定位且可交付 ${deliverable}。`)
       }
       this.finishCraftOperation(id, 'completed')
+      const part = this.db.db.prepare("UPDATE craft_parts SET state='completed', produced=? WHERE id=? AND state='running'").run(producedAmount, id)
+      if (part.changes) this.db.reserveInventory(id, saved)
       return { status: 'complete', operationId: id, target: op.target, producedAmount, availableAmount }
     })
   }
@@ -631,6 +655,7 @@ class CraftLedger {
       this.db.db.prepare('DELETE FROM inventory_reservations WHERE reservation_id = ?').run(operationId)
       this.db.db.prepare('UPDATE craft_operations SET state = ?, phase = ?, message = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
         .run(state, state, String(message || ''), operationId)
+      if (state === 'failed') this.db.db.prepare("UPDATE craft_parts SET state='failed', message=? WHERE id=?").run(message, operationId)
       this.db.addTransaction('craft', state === 'completed' ? 'ok' : 'failed', operation.owner.uuid,
         operation.owner.username || operation.owner.uuid, [], `operation=${operationId}; ${message || ''}`)
       return this.getCraftOperation(operationId)
@@ -652,6 +677,7 @@ class CraftLedger {
       this.db.releaseInventoryReservation?.(operationId)
       this.db.db.prepare(`UPDATE craft_operations SET state = ?, phase = ?, message = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`)
         .run('failed', 'failed', String(message || ''), operationId)
+      this.db.db.prepare("UPDATE craft_parts SET state='failed', message=? WHERE id=?").run(message, operationId)
       this.db.addTransaction('craft', 'failed', operation.owner.uuid,
         operation.owner.username || operation.owner.uuid, [], `operation=${operationId}; ${message || ''}`)
       return this.getCraftOperation(operationId)
