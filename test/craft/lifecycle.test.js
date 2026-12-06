@@ -4,7 +4,7 @@ const assert = require('node:assert/strict')
 const { BotTaskPool } = require('../../src/taskPool')
 const Service = require('../../src/service')
 
-test('a craft task keeps its global lease until its promise drains, including worker unregister', async () => {
+test('a craft keeps its craft lease after unregister while ordinary work continues', async () => {
   const pool = new BotTaskPool()
   let release
   let started
@@ -21,18 +21,22 @@ test('a craft task keeps its global lease until its promise drains, including wo
   const other = { ...worker, bot: { username: 'B' } }
   pool.register(worker)
   pool.register(other)
-  const first = pool.enqueue({ username: 'Alice', type: 'craft', exclusive: true, run: async () => { started(); await pending } })
+  const first = pool.enqueue({ username: 'Alice', type: 'craft', run: async () => { started(); await pending } })
   await entered
   worker.active = null
   pool.unregister(worker)
   let secondStarted = false
-  const second = pool.enqueue({ username: 'Alice', type: 'withdraw', run: async () => { secondStarted = true } })
+  const second = pool.enqueue({ username: 'Alice', type: 'craft', run: async () => { secondStarted = true } })
+  let ordinaryStarted = false
+  const ordinary = pool.enqueue({ username: 'Bob', type: 'withdraw', run: async () => { ordinaryStarted = true } })
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(secondStarted, false)
+  assert.equal(ordinaryStarted, true)
   assert.equal(pool.hasInFlightCraft(), true)
   release()
   await first
   await second
+  await ordinary
   assert.equal(secondStarted, true)
   assert.equal(pool.hasInFlightCraft(), false)
 })

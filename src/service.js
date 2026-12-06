@@ -724,7 +724,9 @@ class CloudStoreService {
       traceEvent(inputTrace, 'input', 'command_rejected_duplicate', { decision: '重复命令，在去重窗口内忽略' })
       return
     }
-    if (this.taskPool && !botGameCommand && !this.taskPool.acceptIncoming(username, normalizedCommand)) {
+    const dedupeScope = context.channel === 'private' || this.isPrivateSource(source)
+      ? `private:${this.botId}` : 'public'
+    if (this.taskPool && !botGameCommand && !this.taskPool.acceptIncoming(username, normalizedCommand, dedupeScope)) {
       traceEvent(inputTrace, 'input', 'command_rejected_busy', { decision: '机器人正忙或重复消息被拦截，命令未受理' })
       return
     }
@@ -1794,7 +1796,7 @@ class CloudStoreService {
       const packingRecovery = type !== 'packing' && type !== 'packing_recovery' && pendingPacking
         ? await this.recoverOwnPacking() : null
       if (active.cancelled || active.dead || this.connectionInvalidated) throw new Error('机器人生命周期已变化，任务已取消。')
-      // The task pool already owns this craft's exclusive lease. Recover directly
+      // The task pool already owns this craft's execution lease. Recover directly
       // before invoking the task; the preflight active context keeps death and
       // disconnect cancellation visible while that recovery is awaiting I/O.
       if (type === 'craft' && this.db.hasPendingCraft?.(this.botId)) {
@@ -3005,7 +3007,8 @@ class CloudStoreService {
 
   // Synthesis (ported from olela bot, 2026-11-02): craft an item using only what the
   // warehouse already holds. No collection chain — the planner rejects orders whose
-  // inputs are missing from storage. Runs as an exclusive task so only one bot crafts.
+  // inputs are missing from storage. The pool serializes crafts while allowing
+  // other bots to keep handling ordinary storage tasks.
   // This is the internal entry point; the web panel and the mods are untouched.
   craftLedger () {
     if (!this._craftLedger) {
@@ -3155,7 +3158,7 @@ class CloudStoreService {
       notify: message => this.msg(username, message)
     }
     this.msg(username, '合成请求已提交：' + parsed.itemName + ' ×' + parsed.quantity + '；开工时重新核对库存。')
-    await this.enqueueTask(username, 'craft', worker => worker.runCraftCommand(request), { exclusive: true })
+    await this.enqueueTask(username, 'craft', worker => worker.runCraftCommand(request))
   }
 
   // Mirrors parseWithdraw's name/quantity grammar so !合成 accepts the same

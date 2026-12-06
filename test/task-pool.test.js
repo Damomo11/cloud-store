@@ -22,6 +22,60 @@ function createWorker (username) {
   }
 }
 
+test('crafts serialize while deposits and withdrawals run on other bots', async t => {
+  const pool = new BotTaskPool()
+  for (const name of ['A', 'B', 'C']) pool.register(createWorker(name))
+  let finishDeposit, finishCraft
+  t.after(() => { finishDeposit?.(); finishCraft?.() })
+  const events = []
+  const deposit = pool.enqueue({ type: 'deposit', run: () => new Promise(resolve => {
+    events.push('deposit'); finishDeposit = resolve
+  }) })
+  const craft = pool.enqueue({ type: 'craft', run: () => new Promise(resolve => {
+    events.push('craft'); finishCraft = resolve
+  }) })
+  const nextCraft = pool.enqueue({ type: 'craft', run: () => events.push('next-craft') })
+  const withdraw = pool.enqueue({ type: 'withdraw', run: () => events.push('withdraw') })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(events, ['deposit', 'craft', 'withdraw'])
+  finishCraft()
+  await Promise.all([craft, nextCraft, withdraw])
+  assert.deepEqual(events, ['deposit', 'craft', 'withdraw', 'next-craft'])
+  finishDeposit()
+  await deposit
+})
+
+test('public broadcast claims survive delayed bots and private-command pruning', t => {
+  let now = 100000
+  t.mock.method(Date, 'now', () => now)
+  const pool = new BotTaskPool()
+  assert.equal(pool.acceptIncoming('Alice', '!合成 指南针1728', 'public'), true)
+  now += 3203
+  assert.equal(pool.acceptIncoming('alice', '!合成 指南针1728', 'public'), false)
+  assert.equal(pool.acceptIncoming('Alice', '!合成 指南针64', 'public'), true)
+  now = 107000
+  assert.equal(pool.acceptIncoming('Bob', '!取 石头1', 'private:b'), true)
+  now = 108000
+  assert.equal(pool.acceptIncoming('Alice', '!合成 指南针1728', 'public'), false)
+  now = 110000
+  assert.equal(pool.acceptIncoming('Alice', '!合成 指南针1728', 'public'), true)
+})
+
+test('private retries keep their short window and public dedupe is configurable', t => {
+  let now = 100000
+  t.mock.method(Date, 'now', () => now)
+  const pool = new BotTaskPool({ timing: { commandDedupeMs: 1500, publicCommandDedupeMs: 20000 } })
+  assert.equal(pool.acceptIncoming('Alice', '!取 石头1', 'public'), true)
+  assert.equal(pool.acceptIncoming('Alice', '!取 石头1', 'private:a'), true)
+  assert.equal(pool.acceptIncoming('Alice', '!取 石头1', 'private:a'), false)
+  now += 1600
+  assert.equal(pool.acceptIncoming('Alice', '!取 石头1', 'private:a'), true)
+  now = 115000
+  assert.equal(pool.acceptIncoming('Alice', '!取 石头1', 'public'), false)
+  now = 120000
+  assert.equal(pool.acceptIncoming('Alice', '!取 石头1', 'public'), true)
+})
+
 test('two idle bots claim two queued tasks concurrently', async () => {
   const pool = new BotTaskPool()
   const first = createWorker('bot-1')

@@ -73,6 +73,7 @@ const DEFAULT_CONFIG = {
     pathTimeoutMs: 15000,
     pathNoProgressMs: 4000,
     commandDedupeMs: 1500,
+    publicCommandDedupeMs: 10000,
     teleportRequestTimeoutMs: 15000,
     teleportDetectRadius: 8,
     reconnectDelayMs: 10000,

@@ -9,7 +9,7 @@ const ItemCatalog = require('../../src/itemCatalog')
 const { DEFAULT_CONFIG } = require('../../src/config')
 
 // Synthesis port (from olela bot, 2026-11-02): command-level tests.
-// These exercise parse -> availability -> plan -> exclusive enqueue with an
+// These exercise parse -> availability -> plan -> craft enqueue with an
 // in-memory bot stub; no mineflayer connection is created.
 
 function createFixture () {
@@ -216,7 +216,7 @@ test('handleCraft enqueues 3x3 recipes even without a configured table (autodisc
   }
 })
 
-test('handleCraft enqueues one exclusive craft task with a valid plan', async () => {
+test('handleCraft enqueues one craft without locking other bots out of ordinary work', async () => {
   const fixture = createFixture()
   try {
     giveStock(fixture, 'uuid-alice', 'minecraft:oak_planks', 16)
@@ -224,7 +224,7 @@ test('handleCraft enqueues one exclusive craft task with a valid plan', async ()
     assert.equal(fixture.tasks.length, 1)
     const task = fixture.tasks[0]
     assert.equal(task.type, 'craft')
-    assert.equal(task.exclusive, true)
+    assert.equal(task.exclusive, false)
     assert.equal(task.username, 'Alice')
   } finally {
     fixture.close()
