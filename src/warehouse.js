@@ -1804,11 +1804,16 @@ class Warehouse {
     }
   }
 
+  createContainerGeometryCache () {
+    return containerApproach.createGeometryCache(this)
+  }
+
   containerRouteResolver (budget = { remaining: 20000 }) {
     const cache = new Map()
+    const geometryCache = this.createContainerGeometryCache()
     return (chest, { fromPosition } = {}) => {
       const key = `${chest.chestId || `${chest.x},${chest.y},${chest.z}`}|${fromPosition?.x},${fromPosition?.y},${fromPosition?.z}`
-      if (!cache.has(key)) cache.set(key, this.resolveContainerApproach(chest, { fromPosition, budget }))
+      if (!cache.has(key)) cache.set(key, this.resolveContainerApproach(chest, { fromPosition, budget, geometryCache }))
       return cache.get(key)
     }
   }
@@ -5462,9 +5467,21 @@ class Warehouse {
 
   async gotoContainerApproach (chest, { excluded, usePlanned, onSelected }) {
     const origin = this.bot.entity.position
+    const planned = usePlanned ? chest.approach : null
+    const alreadyAtPlannedFeet = planned?.status === 'ready' && planned.position && !this.bot.vehicle &&
+      !containerApproach.navigationActive(this) &&
+      Math.hypot(origin.x - planned.position.x, origin.y - planned.position.y, origin.z - planned.position.z) <= 0.001
+    if (alreadyAtPlannedFeet) {
+      const arrived = containerApproach.resolveContainerApproach(this, chest, { fromPosition: origin, currentOnly: true })
+      if (arrived.status === 'ready') {
+        onSelected(arrived)
+        this.traceContainerApproach(chest, arrived, origin)
+        return arrived
+      }
+    }
     // A route's chosen feet/click descriptor wins while still valid. Never swap
     // it for a barrel center or a generic GoalNear during execution.
-    let approach = containerApproach.validateContainerApproach(this, chest, usePlanned ? chest.approach : null, { fromPosition: origin })
+    let approach = containerApproach.validateContainerApproach(this, chest, planned, { fromPosition: origin })
     if (approach.status !== 'ready') approach = this.resolveContainerApproach(chest, { fromPosition: origin, excluded })
     else this.traceContainerApproach(chest, approach, origin)
     if (approach.status !== 'ready') throw this.containerApproachError(approach)

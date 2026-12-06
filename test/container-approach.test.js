@@ -6,7 +6,14 @@ const Vec3 = require('vec3')
 const { RaycastIterator } = require('prismarine-world').iterators
 const Warehouse = require('../src/warehouse')
 const { DEFAULT_CONFIG } = require('../src/config')
-const { validateContainerApproach, normalCandidates, cylinderCandidates } = require('../src/containerApproach')
+const {
+  validateContainerApproach,
+  normalCandidates,
+  cylinderCandidates,
+  createGeometryCache,
+  context,
+  standingAt
+} = require('../src/containerApproach')
 
 function fixture ({ origin = new Vec3(12.5, 64, 0.5), cylinder = null, floor = true } = {}) {
   const blocks = new Map()
@@ -17,12 +24,14 @@ function fixture ({ origin = new Vec3(12.5, 64, 0.5), cylinder = null, floor = t
     config.warehouse.layoutMode = 'cylinder'
     config.warehouse.cylinder = cylinder
   }
+  let blockReads = 0
   const bot = {
     entity: { position: origin, eyeHeight: 1.62, onGround: true },
     heldItem: null,
     currentWindow: null,
     vehicle: null,
     blockAt (position) {
+      blockReads++
       const p = position.floored()
       const key = p.toString()
       if (unknown.has(key)) return null
@@ -69,7 +78,7 @@ function fixture ({ origin = new Vec3(12.5, 64, 0.5), cylinder = null, floor = t
   }
   const block = put('barrel', 0, 64, 0)
   const chest = { x: 0, y: 64, z: 0, blockName: 'barrel', chestId: '0,64,0' }
-  return { warehouse, bot, config, chest, block, put, unknown, blocks, pathGoals, opens, traces, get raycasts () { return raycasts } }
+  return { warehouse, bot, config, chest, block, put, unknown, blocks, pathGoals, opens, traces, get raycasts () { return raycasts }, get blockReads () { return blockReads } }
 }
 
 test('resolver chooses nearest valid centered feet within click reach, not barrel center or legacy adjacent ring', () => {
@@ -252,6 +261,23 @@ test('cylinder candidates obey configured tunnel, explicit origin and interactio
   assert.equal(cylinderCandidates(f.warehouse, f.chest, origin)[0].x, -5)
 })
 
+test('shared geometry cache reuses block reads only until explicitly cleared', () => {
+  const f = fixture({ origin: new Vec3(3.5, 64, 0.5) })
+  const geometryCache = createGeometryCache(f.warehouse)
+  const first = context(f.warehouse, { remaining: 100 }, geometryCache)
+  assert.equal(standingAt(first, f.bot.entity.position).status, 'ready')
+  const reads = f.blockReads
+  const second = context(f.warehouse, { remaining: 100 }, geometryCache)
+  assert.equal(standingAt(second, f.bot.entity.position).status, 'ready')
+  assert.equal(f.blockReads, reads)
+
+  f.put('air', 3, 63, 0, [])
+  geometryCache.blocks.clear()
+  const refreshed = context(f.warehouse, { remaining: 100 }, geometryCache)
+  assert.equal(standingAt(refreshed, f.bot.entity.position).status, 'unreachable')
+  assert.ok(f.blockReads > reads)
+})
+
 test('shared geometry budget is decremented and exhaustion never produces a center fallback', () => {
   const f = fixture()
   const budget = { remaining: 2 }
@@ -271,6 +297,43 @@ test('shared geometry budget is decremented and exhaustion never produces a cent
   const generationBudget = { remaining: 3 }
   assert.equal(generation.warehouse.resolveContainerApproach(generation.chest, { budget: generationBudget }).reason, 'budget_exhausted')
   assert.equal(generationBudget.remaining, 0)
+})
+
+test('same planned feet skip redundant navigation preparation but validate and open each barrel', async () => {
+  const f = fixture({ origin: new Vec3(2.5, 64, 0.5) })
+  const first = f.warehouse.resolveContainerApproach(f.chest)
+  const secondBlock = f.put('barrel', 1, 64, 0)
+  const secondChest = { x: 1, y: 64, z: 0, blockName: 'barrel', chestId: '1,64,0' }
+  const second = f.warehouse.resolveContainerApproach(secondChest)
+  assert.deepEqual(first.position, second.position)
+
+  let validations = 0
+  const originalValidate = require('../src/containerApproach').validateContainerApproach
+  require('../src/containerApproach').validateContainerApproach = (...args) => {
+    validations++
+    return originalValidate(...args)
+  }
+  try {
+    await f.warehouse.openContainerAt({ ...f.chest, approach: first })
+    await f.warehouse.openContainerAt({ ...secondChest, approach: second })
+    assert.equal(f.pathGoals.length, 0)
+    assert.equal(f.opens.length, 2)
+    assert.equal(validations, 4, 'already-at-feet fast path avoids two redundant validations per barrel')
+    assert.equal(f.opens[0].block.position.toString(), f.block.position.toString())
+    assert.equal(f.opens[1].block.position.toString(), secondBlock.position.toString())
+  } finally {
+    require('../src/containerApproach').validateContainerApproach = originalValidate
+  }
+})
+
+test('same planned feet are rechecked and replan if standing space changed', async () => {
+  const f = fixture({ origin: new Vec3(2.5, 64, 0.5) })
+  const approach = f.warehouse.resolveContainerApproach(f.chest)
+  f.put('stone', 2, 65, 0)
+  await f.warehouse.openContainerAt({ ...f.chest, approach })
+  assert.equal(f.pathGoals.length, 1)
+  assert.notDeepEqual(f.bot.entity.position, approach.position)
+  assert.equal(f.opens.length, 1)
 })
 
 test('planned descriptor controls movement and exactly the target face/cursor passed to opening', async () => {
