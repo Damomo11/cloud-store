@@ -1,4 +1,5 @@
 const fs = require('node:fs')
+const { randomUUID } = require('node:crypto')
 const path = require('node:path')
 
 const DEFAULT_CONFIG = {
@@ -319,8 +320,15 @@ function autoUpdateConfigFile (configPath, config, originalText) {
   if (!added.length && !staleUpgrades.length) return { changed: false, added }
 
   const backupPath = backupPathForConfig(configPath)
-  fs.writeFileSync(backupPath, originalText, 'utf8')
-  fs.writeFileSync(configPath, formatConfigFile(config), 'utf8')
+  const mode = fs.statSync(configPath).mode & 0o777
+  fs.writeFileSync(backupPath, originalText, { mode, encoding: 'utf8' })
+  const tempPath = `${configPath}.${randomUUID()}.tmp`
+  try {
+    fs.writeFileSync(tempPath, formatConfigFile(config), { flag: 'wx', mode, encoding: 'utf8' })
+    fs.renameSync(tempPath, configPath)
+  } finally {
+    fs.rmSync(tempPath, { force: true })
+  }
   if (staleUpgrades.length) {
     console.log(`[config] upgraded stale servux defaults: ${staleUpgrades.join(', ')}`)
   }

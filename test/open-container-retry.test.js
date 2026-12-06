@@ -1,3 +1,4 @@
+const { barrelOnFloor } = require('./helpers/container-terrain')
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const Vec3 = require('vec3')
@@ -6,7 +7,7 @@ const { DEFAULT_CONFIG } = require('../src/config')
 
 function createRetryWarehouse ({ succeedOnCall = Infinity, failMessage = null, timeoutMs = 50, attempts, timeouts, lingeringWindowOnCall = 0 } = {}) {
   const bot = {
-    entity: { position: new Vec3(0.5, 64, 0.5) },
+    entity: { position: new Vec3(1.5, 64, 0.5) },
     heldItem: null,
     currentWindow: null
   }
@@ -31,7 +32,7 @@ function createRetryWarehouse ({ succeedOnCall = Infinity, failMessage = null, t
   }
 
   const block = { name: 'barrel', position: new Vec3(0, 64, 0) }
-  bot.blockAt = pos => (pos.x === 0 && pos.y === 64 && pos.z === 0) ? block : null
+  bot.blockAt = barrelOnFloor(block.position)
 
   const config = structuredClone(DEFAULT_CONFIG)
   config.debug = false

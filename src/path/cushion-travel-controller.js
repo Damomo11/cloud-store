@@ -922,6 +922,14 @@ class CushionTravelController {
   }
 
   async cleanup (state) {
+    try {
+      await this.releaseRouteResources(state)
+    } finally {
+      if (this.active === state) this.active = null
+    }
+  }
+
+  async releaseRouteResources (state) {
     let cleanupError = null
     this.reconcilePendingMount(state)
     const vehicle = this.bot.vehicle
@@ -993,7 +1001,6 @@ class CushionTravelController {
       ? state.currentLease
       : null
 
-    if (this.active === state) this.active = null
     if (cleanupError) this.debugError(state, 'cleanup_error', cleanupError)
     else this.debug(state, 'cleanup_complete', {
       leaseCount: state.leases.size,

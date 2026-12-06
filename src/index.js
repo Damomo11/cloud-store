@@ -241,9 +241,14 @@ function setManagedAccountEnabled (id, enabled) {
   state.account = account
   state.desiredEnabled = Boolean(enabled)
   if (enabled) {
-    state.status = 'starting'
+    clearTimeout(state.drainTimer)
+    state.drainTimer = null
     state.lastError = ''
     if (!state.bot) launchBot(state)
+    else if (state.service && !state.service.connectionInvalidated) {
+      state.status = 'online'
+      taskPool.register(state.service)
+    }
   } else {
     drainBot(state)
   }
@@ -262,17 +267,21 @@ function removeManagedAccount (id) {
 }
 
 function drainBot (state) {
+  if (state.desiredEnabled && !state.removeAfterStop) return
   if (state.reconnectTimer) clearTimeout(state.reconnectTimer)
   state.reconnectTimer = null
   if (state.service) taskPool.unregister(state.service)
   taskPool.cancelQueuedCraftRecovery(String(state.account.botName || state.account.username || '').toLowerCase())
-  if (state.service?.active) {
+  if (state.service && (state.service.active || taskPool.isWorkerDraining(state.service))) {
     state.status = 'draining'
     if (!state.drainTimer) {
-      state.drainTimer = setTimeout(() => {
+      const drainingBot = state.bot
+      const timer = setTimeout(() => {
+        if (state.drainTimer !== timer) return
         state.drainTimer = null
-        drainBot(state)
+        if (state.bot === drainingBot) drainBot(state)
       }, 500)
+      state.drainTimer = timer
     }
     return
   }

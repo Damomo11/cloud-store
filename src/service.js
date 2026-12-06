@@ -6263,7 +6263,7 @@ class CloudStoreService {
     const radius = this.config.timing.teleportDetectRadius || 8
 
     if (options.notify !== false) {
-      this.msg(username, '已向你发送传送请求，请在15秒内接受。')
+      this.msg(username, `已向你发送传送请求，请在${timeoutMs / 1000}秒内接受。`)
     }
     this.bot.chat(commandTemplate.replace('{player}', username))
 
@@ -6291,7 +6291,7 @@ class CloudStoreService {
     // 会把机器人传送到不合适的时机。超时即补发撤回；插件可能已过期/语法不通用
     // 导致撤回静默失败，故下方提示仍保留兜底告诫。
     this.bot.chat((this.config.commands.tpacancel || '/tpa cancel').replace('{player}', username))
-    this.msg(username, '15秒内没有检测到你在附近，本次操作已取消，传送请求已撤回；若之后仍看到该请求，请不要再接受。')
+    this.msg(username, `${timeoutMs / 1000}秒内没有检测到你在附近，本次操作已取消，传送请求已撤回。若之后仍看到该请求，请不要再接受。`)
     return false
   }
 

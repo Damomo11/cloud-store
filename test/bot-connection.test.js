@@ -140,3 +140,63 @@ test('1.21.11 window items repairs the extra bee NBT int-array prefix before dec
 
   assert.deepEqual(decodedBuffer, Buffer.from('12000a08001150617065722e537061776e526561736f6e00', 'hex'))
 })
+
+test('忙时反复停用和启用只保留当前意图，旧定时器不能关闭当前连接或替代连接', () => {
+  const vm = require('node:vm')
+  const source = fs.readFileSync(require.resolve('../src/index'), 'utf8')
+  const functions = source.slice(source.indexOf('function setManagedAccountEnabled ('), source.indexOf('function launchBot ('))
+  const service = { botId: 'bot-a', active: { type: 'withdraw' } }
+  const state = { account: { id: 'a', botName: 'Bot-A' }, bot: createBot(), desiredEnabled: true, service }
+  const workers = new Set([service])
+  let draining = true
+  const tasks = { register: s => workers.add(s), unregister: s => workers.delete(s), cancelQueuedCraftRecovery () {}, isWorkerDraining: () => draining }
+  const context = { states: new Map([['a', state]]), db: { setBotAccountEnabled: (id, enabled) => ({ ...state.account, enabled }) },
+    taskPool: tasks, clearTimeout () {}, setTimeout: fn => fn, releaseBotConnection, launchBot: () => assert.fail('重复连接') }
+  vm.runInNewContext(functions, context)
+  context.setManagedAccountEnabled('a', false)
+  const stale = state.drainTimer
+  assert.equal(state.status, 'draining')
+  assert.equal(workers.size, 0)
+  context.setManagedAccountEnabled('a', true)
+  assert.equal(state.status, 'online')
+  assert.equal(workers.size, 1)
+  context.setManagedAccountEnabled('a', false)
+  const current = state.drainTimer
+  stale()
+  assert.equal(state.drainTimer, current)
+  service.active = null
+  current()
+  assert.equal(state.status, 'draining')
+  draining = false
+  const oldTimer = state.drainTimer
+  state.bot = createBot()
+  oldTimer()
+  assert.ok(state.bot)
+  context.setManagedAccountEnabled('a', false)
+  assert.equal(state.bot, null)
+})
+
+test('首只 Bot、同版本后登录及重连均绑定协商字典，旧连接的回调不改变当前目录', () => {
+  const vm = require('node:vm')
+  const source = fs.readFileSync(require.resolve('../src/index'), 'utf8')
+  const hook = source.match(/bot\.once\('login', \(\) => \{\n    if \(state\.bot !== bot\) return[\s\S]*?\n  \}\)/)[0]
+  const shared = { currentCatalogVersion: '1.21.11', db: {}, console: { log () {} }, createCatalogForVersion: version => ({ version }) }
+  shared.attachCatalog = catalog => { shared.db.catalog = catalog }
+  const connect = (version, stale = false) => {
+    const received = []
+    const bind = { setCatalog: c => received.push(c) }
+    const bot = new EventEmitter()
+    Object.assign(bot, { registry: { version: { minecraftVersion: version } }, _craftingExecutor: bind })
+    Object.assign(shared, { bot, state: { bot: stale ? {} : bot }, warehouse: bind, service: bind })
+    vm.runInNewContext(hook, shared)
+    bot.emit('login')
+    return received
+  }
+  for (let i = 0; i < 3; i++) {
+    const received = connect('26.3')
+    assert.equal(received.length, 3)
+    assert.ok(received.every(c => c === shared.db.catalog && c.version === '26.3'))
+  }
+  assert.deepEqual(connect('1.21.11', true), [])
+  assert.equal(shared.db.catalog.version, '26.3')
+})

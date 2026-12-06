@@ -1154,3 +1154,21 @@ test('an expired mount lease fails safely and dismounts before route success', a
   assert.equal(f.bot.vehicle, null)
   assert.equal(f.registry.leases.size, 0)
 })
+
+test('释放坐垫租约出现异常仍然清除当前路线，未释放的租约留给恢复', async () => {
+  const f = createControllerFixture()
+  const release = f.registry.release.bind(f.registry)
+  let cleaning = false
+  const debug = f.controller.debug.bind(f.controller)
+  f.controller.debug = (state, event, fields) => {
+    if (event === 'cleanup_start') cleaning = true
+    return debug(state, event, fields)
+  }
+  f.registry.release = lease => {
+    if (cleaning) throw new Error('释放租约失败')
+    return release(lease)
+  }
+  await assert.rejects(f.controller.approach({ target: { x: 14, y: 64, z: 0 }, maxHops: 1 }), /释放租约失败/)
+  assert.equal(f.controller.active, null)
+  assert.equal(f.registry.leases.size, 1)
+})

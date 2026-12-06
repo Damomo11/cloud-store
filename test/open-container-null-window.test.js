@@ -1,3 +1,4 @@
+const { barrelOnFloor } = require('./helpers/container-terrain')
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const Warehouse = require('../src/warehouse')
@@ -16,7 +17,7 @@ function createWarehouse (openContainerImpl) {
   const bot = {
     username: 'BotA',
     entity: { position: { x: 1.5, y: 2, z: 4.5, distanceTo: () => 2 } },
-    blockAt: pos => (pos.x === 1 && pos.y === 2 && pos.z === 3) ? block : null,
+    blockAt: barrelOnFloor(block.position),
     currentWindow: null,
     openContainer: async (...args) => {
       openCalls.push(1)

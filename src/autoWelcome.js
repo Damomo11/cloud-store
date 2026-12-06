@@ -55,9 +55,8 @@ function collectClickCommands (component, out = []) {
       out.push({ action, command })
     }
   }
-  const extra = normalized.extra ?? normalized.with
-  if (Array.isArray(extra)) {
-    for (const item of extra) collectClickCommands(item, out)
+  for (const children of [normalized.extra, normalized.with]) {
+    if (Array.isArray(children)) for (const item of children) collectClickCommands(item, out)
   }
   return out
 }

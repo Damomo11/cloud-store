@@ -201,3 +201,9 @@ test('按钮命令正则：匹配玩家名与 UUID 参数，拒绝近似前缀',
   assert.equal(WELCOME_COMMAND_PATTERN.test('/tsl bindwelcome99 z'), false)
   assert.equal(WELCOME_COMMAND_PATTERN.test('/tsl unbindwelcome w'), false)
 })
+
+test('翻译参数与 extra 并存时仍能识别嵌套欢迎按钮', () => {
+  const button = { click_event: { action: 'run_command', command: '/tsl bindwelcome PlayerA' } }
+  assert.deepEqual(collectClickCommands({ extra: [{ text: '提示' }], with: [button] }),
+    [{ action: 'run_command', command: '/tsl bindwelcome PlayerA' }])
+})

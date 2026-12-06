@@ -1,5 +1,6 @@
 'use strict'
 
+const { barrelOnFloor } = require('../helpers/container-terrain')
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const Warehouse = require('../../src/warehouse')
@@ -365,6 +366,9 @@ test('warehouse reports whether a cushion route still needs cleanup', () => {
 
 test('cylinder container navigation enters cushion mode at the cylinder stand', async () => {
   const f = createFixture()
+  const Vec3 = require('vec3')
+  f.bot.entity.position = new Vec3(0.5, 64, 0.5)
+  f.bot.blockAt = barrelOnFloor({ x: 10, y: 64, z: 2 })
   f.config.warehouse.layoutMode = 'cylinder'
   f.config.warehouse.cylinder = {
     axis: 'x',
@@ -377,6 +381,7 @@ test('cylinder container navigation enters cushion mode at the cylinder stand', 
   f.warehouse.cushionTravel = {
     approach: async options => {
       calls.push(options)
+      f.bot.entity.position = options.target
       return { outcome: 'arrived', dismounted: true }
     },
     abort: () => {}
@@ -385,7 +390,7 @@ test('cylinder container navigation enters cushion mode at the cylinder stand', 
   await f.warehouse.gotoForContainer({ x: 10, y: 64, z: 2 })
 
   assert.deepEqual(calls, [{
-    target: { x: 10, y: 64, z: 0 },
+    target: new Vec3(10.5, 64, 0.5),
     maxHops: f.config.travel.cushion.maxHops,
     arrivalRadius: 2
   }])
@@ -394,6 +399,9 @@ test('cylinder container navigation enters cushion mode at the cylinder stand', 
 
 test('cylinder container navigation keeps direct pathing when cushion mode is disabled', async () => {
   const f = createFixture()
+  const Vec3 = require('vec3')
+  f.bot.entity.position = new Vec3(0.5, 64, 0.5)
+  f.bot.blockAt = barrelOnFloor({ x: 10, y: 64, z: 2 })
   f.config.warehouse.layoutMode = 'cylinder'
   f.config.warehouse.cylinder = {
     axis: 'x',
@@ -407,6 +415,11 @@ test('cylinder container navigation keeps direct pathing when cushion mode is di
     abort: () => {}
   }
 
+  f.warehouse.gotoWithMovements = async goal => {
+    f.pathCalls.push({ x: goal.x, y: goal.y, z: goal.z })
+    f.bot.entity.position = new Vec3(goal.x + 0.5, goal.y, goal.z + 0.5)
+  }
+
   await f.warehouse.gotoForContainer({ x: 10, y: 64, z: 2 })
 
   assert.deepEqual(calls, [])
@@ -415,6 +428,9 @@ test('cylinder container navigation keeps direct pathing when cushion mode is di
 
 test('cylinder navigation stops instead of retrying another stand while still mounted', async () => {
   const f = createFixture()
+  const Vec3 = require('vec3')
+  f.bot.entity.position = new Vec3(0.5, 64, 0.5)
+  f.bot.blockAt = barrelOnFloor({ x: 10, y: 64, z: 2 })
   f.config.warehouse.layoutMode = 'cylinder'
   f.config.warehouse.cylinder = {
     axis: 'x',

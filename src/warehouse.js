@@ -4842,17 +4842,32 @@ class Warehouse {
       maxInFlight: Number(settings.maxInFlight ?? 100),
       requestTimeoutMs: Number(settings.requestTimeoutMs ?? 5000)
     })
+    const signal = this.connectionAbortController.signal
+    const cancel = () => client.destroy()
+    signal.addEventListener('abort', cancel, { once: true })
+    try {
+      this.assertConnectionHealthy()
+      const result = await this.scanServuxBlocks(client, blocks)
+      this.assertConnectionHealthy()
+      return result
+    } finally {
+      signal.removeEventListener('abort', cancel)
+      client.destroy()
+    }
+  }
+
+  async scanServuxBlocks (client, blocks) {
     let usable = false
     try {
       usable = await client.handshake()
     } catch (error) {
       this.debug(`servux handshake error: ${error.message}`)
     }
+    this.assertConnectionHealthy()
     if (!usable) {
       this.trace('sync', 'sync_servux_unavailable', {
         decision: '服务器未响应 servux:litematics 握手，本次同步回退逐桶开箱'
       })
-      client.destroy()
       return null
     }
 
@@ -4860,6 +4875,7 @@ class Warehouse {
     const missedBlocks = []
     this.servuxShulkerSampleSeen = false // 每次同步抓一条潜影盒样本
     const { map: results } = await client.queryBlocks(blocks.map(block => block.position))
+    this.assertConnectionHealthy()
     // 首轮失败的桶原地重试一次（间隔 600ms），偶发丢包/区块未就绪大多能补回来
     const firstMissed = new Map() // key -> { block, reason }（首轮漏读）
     for (const block of blocks) {
@@ -4921,7 +4937,6 @@ class Warehouse {
         items: snapshot.slots.reduce((sum, item) => sum + item.amount, 0)
       })
     }
-    client.destroy()
     if (missedBlocks.length) {
       // 漏读桶坐标+原因直接打到控制台，排查服务器侧区块/布局问题不用再翻链路日志
       console.error(`[warehouse] servux 漏读 ${missedBlocks.length} 个桶（已保留旧记录）: ${missedBlocks.map(entry => `${this.describeChest(this.blockToChest(entry.block))}[${entry.reason}]`).join(' | ')}`)
@@ -4952,6 +4967,7 @@ class Warehouse {
       if (!usable) return { samples: [], note: 'servux 握手不可用（bot 断线或服务器未响应 servux:litematics）' }
       const blocks = chests.map(c => ({ position: new Vec3(c.x, c.y, c.z), name: c.blockName }))
       const { map: results } = await client.queryBlocks(blocks.map(block => block.position))
+    this.assertConnectionHealthy()
       const samples = []
       for (const chest of chests) {
         const outcome = results.get(`${chest.x},${chest.y},${chest.z}`)

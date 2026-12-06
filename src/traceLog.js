@@ -10,6 +10,7 @@ const state = {
   directory: path.resolve(process.cwd(), 'logs'),
   retentionDays: 14,
   dirEnsured: false,
+  lastPrunedFile: '',
   warned: false
 }
 
@@ -21,7 +22,10 @@ function configureTraceLog (options = {}) {
   const retention = Number(options?.retentionDays)
   if (Number.isFinite(retention) && retention > 0) state.retentionDays = Math.floor(retention)
   state.dirEnsured = false
-  if (state.enabled) pruneOldTraceFiles()
+  if (state.enabled) {
+    pruneOldTraceFiles()
+    state.lastPrunedFile = traceFileFor()
+  }
 }
 
 function isTraceEnabled () {
@@ -93,14 +97,19 @@ function traceEvent (trace, phase, event, data = {}) {
     elapsed: Math.max(0, Date.now() - (trace.startedAt || Date.now())),
     ...data
   }
+  const file = traceFileFor()
   try {
     ensureDirectory()
-    fs.appendFileSync(traceFileFor(), `${JSON.stringify(entry)}\n`, 'utf8')
+    if (file !== state.lastPrunedFile) {
+      pruneOldTraceFiles()
+      state.lastPrunedFile = file
+    }
+    fs.appendFileSync(file, `${JSON.stringify(entry)}\n`, 'utf8')
   } catch (error) {
     try {
       state.dirEnsured = false
       ensureDirectory()
-      fs.appendFileSync(traceFileFor(), `${JSON.stringify(entry)}\n`, 'utf8')
+      fs.appendFileSync(file, `${JSON.stringify(entry)}\n`, 'utf8')
     } catch (retryError) {
       warnOnce(retryError?.message || retryError)
     }

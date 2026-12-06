@@ -99,7 +99,7 @@ test('sticky task runs on its pinned worker even when another idle worker exists
   assert.deepEqual(executedOn, [workerB])
 })
 
-test('sticky task waits for its busy worker without blocking other tasks', async () => {
+test('private task uses an idle worker when its preferred worker is busy', async () => {
   const pool = new BotTaskPool({})
   const workerA = createPoolWorker('BotA')
   const workerB = createPoolWorker('BotB')
@@ -121,11 +121,11 @@ test('sticky task waits for its busy worker without blocking other tasks', async
   })
   await tick()
 
-  assert.deepEqual(events, ['other@BotA'])
+  assert.deepEqual(events, ['second@BotA', 'other@BotA'])
 
   releaseFirst()
   await Promise.all([firstDone, secondDone, otherDone])
-  assert.deepEqual(events, ['other@BotA', 'second@BotB'])
+  assert.deepEqual(events, ['second@BotA', 'other@BotA'])
 })
 
 test('sticky task falls back to any idle worker after its pinned worker goes offline', async () => {
@@ -138,10 +138,10 @@ test('sticky task falls back to any idle worker after its pinned worker goes off
   let releaseFirst
   const firstGate = new Promise(resolve => { releaseFirst = resolve })
   const firstDone = pool.enqueue({ username: 'User', type: 'withdraw', stickyWorker: workerB, run: () => firstGate })
+  const events = []
   const secondDone = pool.enqueue({
     username: 'User', type: 'withdraw', stickyWorker: workerB, run: worker => events.push(worker)
   })
-  const events = []
   await tick()
 
   pool.unregister(workerB)

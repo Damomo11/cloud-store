@@ -155,6 +155,7 @@ class ServuxClient {
 
   destroy () {
     this.destroyed = true
+    this.handshakeWaiter?.(false)
     if (this.payloadHandler) {
       this.client.removeListener('custom_payload', this.payloadHandler)
       this.payloadHandler = null
@@ -178,9 +179,10 @@ class ServuxClient {
   async handshake () {
     if (this.destroyed) return false
     if (this.available !== null) return this.available
+    if (this.handshakePromise) return this.handshakePromise
     this.attach()
     const timeoutMs = this.options.handshakeTimeoutMs
-    const outcome = await new Promise(resolve => {
+    this.handshakePromise = new Promise(resolve => {
       let settled = false
       const finish = value => {
         if (settled) return
@@ -207,7 +209,7 @@ class ServuxClient {
         finish(false)
       }
     })
-    return outcome
+    return this.handshakePromise
   }
 
   handlePayload (packet) {
@@ -272,6 +274,7 @@ class ServuxClient {
   // 发包节奏：每 tick（50ms）最多 perTick 个；在途（已发未回）达到 maxInFlight 就暂停
   // 发包等回包腾位置；每个请求最多等 requestTimeoutMs，超时按失败处理。
   async queryBlocks (positions) {
+    if (this.destroyed) throw new Error('Servux 扫描已结束。')
     this.attach()
     const map = new Map()
     const list = []

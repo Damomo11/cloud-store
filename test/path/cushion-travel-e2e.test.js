@@ -1,5 +1,6 @@
 'use strict'
 
+const { barrelOnFloor } = require('../helpers/container-terrain')
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const { EventEmitter } = require('node:events')
@@ -87,8 +88,9 @@ test('Warehouse cushion travel completes real hops, residual pathing, safe openi
   assert.equal(firstRoute.fallbackPath, true)
 
   let opened = null
-  const chest = { x: 14, y: 65, z: 0 }
-  bot.blockAt = () => ({ name: 'barrel', position: { ...chest } })
+  const chest = { x: 15, y: 65, z: 0 }
+  bot.blockAt = barrelOnFloor(chest)
+  bot.entity.position = new (require('vec3'))(14, 65, 0)
   warehouse.openContainerBlock = async () => {
     opened = {
       vehicleAtOpen: bot.vehicle,
