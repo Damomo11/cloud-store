@@ -823,3 +823,87 @@ test('close still waits for a clean menu and keeps answering with a boolean', as
   const clean = rereadFixture({})
   assert.equal(await clean.click.close(clean.bot.inventory), true)
 })
+
+test('confirmed click swaps instead of expecting a merge when raw components differ', async () => {
+  const player = windows.createWindow(0, 'minecraft:inventory', 'Inventory')
+  const ceString = new Item(registry.itemsByName.string.id, 2)
+  ceString.components = [{ type: 'custom_data', data: { 'craftengine:network_data': [1, 2, 3] } }]
+  const plainString = new Item(registry.itemsByName.string.id, 3)
+  player.updateSlot(9, ceString)
+  player.selectedItem = plainString
+  const client = new EventEmitter()
+  client.write = (name, packet) => {
+    if (name !== 'window_click') return
+    // Vanilla/Paper swaps mismatched-component items instead of stacking.
+    const prevSlot = player.slots[packet.slot]
+    const prevCursor = player.selectedItem
+    player.updateSlot(packet.slot, prevCursor)
+    player.selectedItem = prevSlot
+    client.emit('window_items', {
+      windowId: 0,
+      stateId: 1,
+      items: player.slots.map(v => Item.toNotch(v)),
+      carriedItem: Item.toNotch(player.selectedItem)
+    })
+  }
+  const bot = { registry, supportFeature: registry.supportFeature, inventory: player, _client: client, currentWindow: null }
+  const catalog = new ItemCatalog('1.21.11', {}, { serverEnchantmentsFile: '/missing-test-mappings.json' })
+  const click = createConfirmedWindowClicker(bot, catalog, { craft: { confirmTimeoutMs: 50 } })
+
+  await click(player, 9, 0, 0, () => {})
+  assert.equal(player.slots[9].count, 3)
+  assert.equal(player.selectedItem.count, 2)
+})
+
+test('compaction skips merging same-itemKey stacks with differing raw components', async () => {
+  const player = windows.createWindow(0, 'minecraft:inventory', 'Inventory')
+  const ceString = new Item(registry.itemsByName.string.id, 40)
+  ceString.components = [{ type: 'custom_data', data: { 'craftengine:network_data': [1, 2, 3] } }]
+  const plainString = new Item(registry.itemsByName.string.id, 1)
+  player.updateSlot(9, ceString)
+  player.updateSlot(10, plainString)
+  const stick = new Item(registry.itemsByName.stick.id, 2)
+  const stick2 = new Item(registry.itemsByName.stick.id, 3)
+  player.updateSlot(11, stick)
+  player.updateSlot(12, stick2)
+  const client = new EventEmitter()
+  let clickCount = 0
+  client.write = (name, packet) => {
+    if (name !== 'window_click') return
+    clickCount++
+    player.acceptClick({ ...packet, item: player.slots[packet.slot] })
+    client.emit('window_items', {
+      windowId: 0,
+      stateId: clickCount,
+      items: player.slots.map(v => Item.toNotch(v)),
+      carriedItem: Item.toNotch(player.selectedItem)
+    })
+  }
+  const bot = {
+    registry,
+    supportFeature: registry.supportFeature,
+    inventory: player,
+    _client: client,
+    currentWindow: null,
+    moveSlotItem: async () => {}
+  }
+  const catalog = new ItemCatalog('1.21.11', {}, { serverEnchantmentsFile: '/missing-test-mappings.json' })
+  const executor = createInventoryExecutor(bot, catalog, { craft: { confirmTimeoutMs: 50 } }, {})
+  // Only the two identical stick stacks should compact; the mismatched string stacks must stay in slots 9 and 10.
+  await assert.rejects(
+    executor.execute({
+      step: {
+        requiresTable: false,
+        result: { name: 'bow', count: 1 },
+        inputs: [{ names: ['stick'], count: 5 }, { names: ['string'], count: 41 }]
+      },
+      triggers: 1
+    }),
+    () => true
+  )
+  assert.ok(clickCount >= 2, 'compaction executed server-confirmed clicks for identical stick stacks')
+  assert.equal(player.slots[9].count, 40)
+  assert.equal(player.slots[10].count, 1)
+  assert.equal(player.slots[11], null)
+  assert.equal(player.slots[12].count, 5)
+})

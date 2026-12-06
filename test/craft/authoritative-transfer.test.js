@@ -681,3 +681,83 @@ test('a cancelled craft return closes the just opened barrel without reopening i
     assert.equal(f.bot.currentWindow, null)
   } finally { f.close() }
 })
+
+test('withdrawDestinationSlot avoids merging same-itemKey stacks with mismatched raw components', async () => {
+  const f = fixture({ modern: true })
+  try {
+    const Item = require('prismarine-item')(f.catalog.mcData)
+    const windows = require('prismarine-windows')(f.catalog.mcData.version.minecraftVersion)
+    const plainString = new Item(f.catalog.mcData.itemsByName.string.id, 1)
+    const ceString = new Item(f.catalog.mcData.itemsByName.string.id, 40)
+    ceString.components = [
+      { type: 'block_state', data: { east: 'true' } },
+      { type: 'custom_data', data: { 'craftengine:network_data': [51, 62, 53] } }
+    ]
+    const sameCeString = new Item(f.catalog.mcData.itemsByName.string.id, 4)
+    sameCeString.components = structuredClone(ceString.components)
+
+    assert.equal(f.catalog.fromPrismarineItem(plainString).itemKey, f.catalog.fromPrismarineItem(ceString).itemKey)
+
+    const container = windows.createWindow(12, 'minecraft:generic_9x3', 'Barrel')
+    container.updateSlot(container.inventoryStart, ceString)
+    // Backpack slot has CraftEngine string (40); taking plain string (1) must pick empty slot 28, not merge into slot 27.
+    assert.equal(f.warehouse.withdrawDestinationSlot(container, plainString, 1), container.inventoryStart + 1)
+    // Taking an identical CraftEngine string (4) CAN merge into slot 27.
+    assert.equal(f.warehouse.withdrawDestinationSlot(container, sameCeString, 4), container.inventoryStart)
+  } finally { f.close() }
+})
+
+test('confirmed craft withdrawal places mismatched-component strings in an empty slot instead of timing out', async () => {
+  const f = fixture({ withdraw: true, modern: true })
+  try {
+    const Item = require('prismarine-item')(f.catalog.mcData)
+    const windows = require('prismarine-windows')(f.catalog.mcData.version.minecraftVersion)
+    const ceString = new Item(f.catalog.mcData.itemsByName.string.id, 40)
+    ceString.components = [
+      { type: 'block_state', data: { east: 'true' } },
+      { type: 'custom_data', data: { 'craftengine:network_data': [51, 62, 53] } }
+    ]
+    const plainString = new Item(f.catalog.mcData.itemsByName.string.id, 10)
+    const key = f.catalog.fromPrismarineItem(plainString).itemKey
+
+    const container = windows.createWindow(15, 'minecraft:generic_9x3', 'Barrel')
+    container.updateSlot(4, plainString)
+    container.updateSlot(container.inventoryStart, ceString)
+    f.bot.inventory.updateSlot(9, new Item(ceString.type, ceString.count, ceString.metadata, ceString.nbt))
+    f.bot.inventory.slots[9].components = structuredClone(ceString.components)
+    f.bot.currentWindow = container
+    f.bot.registry = f.catalog.mcData
+    f.bot.supportFeature = name => f.catalog.mcData.supportFeature(name)
+
+    const { canStackPhysically } = require('../../src/utils')
+    f.bot._client.removeAllListeners('window_click')
+    f.bot._client.write = (name, packet) => {
+      if (name !== 'window_click') return
+      const cur = container.selectedItem
+      const target = container.slots[packet.slot]
+      // Simulate real MC server refusal to merge mismatched components (left-click swaps instead of stacking).
+      if (packet.mouseButton === 0 && packet.mode === 0 && cur && target && !canStackPhysically(cur, target, f.catalog)) {
+        container.selectedItem = target
+        container.updateSlot(packet.slot, cur)
+      } else {
+        container.acceptClick({ ...packet, item: target })
+      }
+      f.bot._client.emit('window_items', {
+        windowId: container.id,
+        stateId: 10,
+        items: container.slots.map(v => Item.toNotch(v)),
+        carriedItem: Item.toNotch(container.selectedItem)
+      })
+    }
+
+    // Restore real tryWithdrawExactFrom (fixture({ withdraw: true }) stubs it out).
+    const Warehouse = require('../../src/warehouse')
+    const moved = await Warehouse.prototype.tryWithdrawExactFrom.call(f.warehouse, container, key, 1, [4], {
+      requireServerEvidence: true
+    })
+    assert.equal(moved, 1)
+    assert.equal(container.slots[container.inventoryStart].count, 40)
+    assert.equal(container.slots[container.inventoryStart + 1].count, 1)
+    assert.equal(container.slots[4].count, 9)
+  } finally { f.close() }
+})
