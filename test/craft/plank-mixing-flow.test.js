@@ -100,6 +100,7 @@ function fixture (t) {
       const result = boxed.length
         ? await Warehouse.prototype.withdrawCraftBatchAllocationsLocked.call(warehouse, boxed, options)
         : { withdrawn: [], missing: [] }
+      const takes = []
       for (const allocation of loose) {
         const source = stored.get(allocation.itemKey)
         const count = Math.min(allocation.amount, source?.count || 0)
@@ -108,11 +109,12 @@ function fixture (t) {
           continue
         }
         source.count -= count
+        takes.push({ slot: slotOf.get(allocation.itemKey), ownerUuid: allocation.ownerUuid, itemKey: allocation.itemKey, amount: count })
         inventory.push(make(source.name, count))
         result.withdrawn.push({ ...db.getItemByKey(allocation.itemKey), amount: count })
         withdrawn.push({ ...db.getItemByKey(allocation.itemKey), amount: count })
       }
-      if (loose.length) refresh({ cause: 'craft', takeKeys: loose.map(allocation => allocation.itemKey) })
+      if (takes.length) refresh({ cause: 'craft', takes })
       return result
     },
     // 只模拟搬运：从当前预留的源盒取出原料，余盒和取出的散料按原预留转入本订单。
@@ -134,7 +136,9 @@ function fixture (t) {
       source.count--
       if (!source.count) stored.delete(sourceKey)
       addToStored(remainingItem, 1)
-      refresh({ cause: 'shulker', owner: request.ownerUuid, takeKeys: [sourceKey] })
+      refresh({ cause: 'shulker', owner: request.ownerUuid, takes: [
+        { slot: slotOf.get(sourceKey), ownerUuid: request.ownerUuid, itemKey: sourceKey, amount: 1 }
+      ] })
       inventory.push(make(name, request.amount))
       extracted.push({ sourceKey, remainingKey: remaining.itemKey, itemId: db.getItemByKey(request.itemKey).itemId,
         amount: request.amount, allowSourceFallback: request.allowSourceFallback, context: db.transactionContext?.getStore?.() })

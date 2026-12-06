@@ -17,25 +17,24 @@ function fixture (t) {
   const user = { uuid: 'alice', username: 'Alice' }
   db.createPersonalWarehouse(user.uuid, user.username, { username: 'Test' })
   const service = new Service({ username: 'Bot', players: {}, inventory: { items: () => [] }, chat: () => {} }, db, catalog, {}, config)
-  const slots = []
-  db.upsertChest({ chestId: 'source', x: 0, y: 64, z: 0, blockName: 'barrel' })
-  const locate = row => {
-    const slot = slots.length
-    slots.push(row)
-    db.db.prepare('INSERT INTO chest_slots (chest_id,slot,item_key,amount) VALUES (?,?,?,?)')
-      .run('source', slot, row.itemKey, row.amount)
+  let nextBarrel = 0
+  const locate = (row, owner) => {
+    const x = nextBarrel++
+    const chestId = `${x},64,0`
+    db.upsertChest({ chestId, x, y: 64, z: 0, blockName: 'barrel' })
+    db.replaceChestSlots(chestId, [{ ...row, slot: 0 }], { owner })
   }
   const box = (key, contents, { located = false, owner = user.uuid } = {}) => {
     const row = { itemKey: key, itemId: 'minecraft:shulker_box', displayName: '潜影盒', nbtJson: '', metaJson: '{}', amount: 1 }
-    db.addBalanceItems(owner, [row])
+    if (located) locate(row, owner)
+    else db.addBalanceItems(owner, [row])
     db.db.prepare('INSERT INTO shulker_contents (shulker_item_key,contained_item_key,contained_item_id,amount,slot_count) VALUES (?,?,?,?,1)')
       .run(key, target.itemKey, target.itemId, contents)
-    if (located) locate(row)
     return row
   }
   const seed = (name, amount) => {
     const row = catalog.fromItemIdAmount(`minecraft:${name}`, amount)
-    db.addBalanceItems(user.uuid, [row]); locate(row)
+    locate(row, user.uuid)
   }
   const preview = amount => service.previewWithdrawShortage(user, user.uuid, [{ itemKey: target.itemKey, amount }])
   return { db, service, user, target, box, seed, preview }
@@ -103,8 +102,9 @@ test('located boxes belonging to another owner cannot replace an unlocated owned
 test('a zero-count source slot does not make an unlocated box available', t => {
   const f = fixture(t)
   f.box('missing-box', 64)
+  f.db.upsertChest({ chestId: '0,64,0', x: 0, y: 64, z: 0, blockName: 'barrel' })
   f.db.db.prepare('INSERT INTO chest_slots (chest_id,slot,item_key,amount) VALUES (?,?,?,0)')
-    .run('source', 0, 'missing-box')
+    .run('0,64,0', 0, 'missing-box')
   assert.deepEqual(f.preview(62).allocations, [])
 })
 

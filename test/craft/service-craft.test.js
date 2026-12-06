@@ -84,20 +84,19 @@ function giveBoxStock (fixture, ownerUuid, itemId, count, { located = true, key 
     metaJson: `{"${key}":true}`,
     amount: 1
   }
-  fixture.db.addBalanceItems(ownerUuid, [box])
+  if (located) {
+    const chestId = '0,64,0'
+    fixture.db.upsertChest({ chestId, x: 0, y: 64, z: 0, blockName: 'barrel' })
+    fixture.db.replaceChestSlots(chestId, [{ ...box, slot: 0 }], { owner: ownerUuid })
+  } else {
+    fixture.db.addBalanceItems(ownerUuid, [box])
+  }
   fixture.db.upsertItem(content)
   fixture.db.db.prepare(`
     INSERT OR REPLACE INTO shulker_contents
       (shulker_item_key, contained_item_key, contained_item_id, amount, slot_count)
     VALUES (?, ?, ?, ?, 1)
   `).run(box.itemKey, content.itemKey, content.itemId, content.amount)
-  if (located) {
-    fixture.db.upsertChest({ chestId: 'box-source', x: 0, y: 64, z: 0, blockName: 'barrel' })
-    fixture.db.db.prepare(`
-      INSERT OR REPLACE INTO chest_slots (chest_id, slot, item_key, amount)
-      VALUES ('box-source', 0, ?, 1)
-    `).run(box.itemKey)
-  }
   return { box, content }
 }
 

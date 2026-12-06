@@ -40,7 +40,8 @@ function fixture (t) {
       : `${boxIndex++},64,0`
     const [x, y, z] = chestId.split(',').map(Number)
     db.upsertChest({ chestId, x, y, z, blockName: 'barrel' })
-    db.replaceChestSlots(chestId, [{ ...row, slot: 0 }], { cause: 'deposit', owner, takeKeys: replacing ? [replacing.itemKey] : [] })
+    const takes = replacing ? [{ slot: 0, ownerUuid: owner, itemKey: replacing.itemKey, amount: 1 }] : []
+    db.replaceChestSlots(chestId, [{ ...row, slot: 0 }], { cause: 'deposit', owner, takes })
     return row
   }
   const box = (owner, contents, color) => land(owner, shell(contents, color))
@@ -171,8 +172,7 @@ test('shortage preview includes boxed chains but excludes shells already assigne
 test('pickup preview counts a shared mixed source box once and leaves the other box available', t => {
   const f = fixture(t)
   const source = f.box('alice', { prismarine_shard: 512, ink_sac: 64 })
-  f.db.addBalanceItems('alice', [{ ...source, amount: 1 }])
-  f.db.db.prepare('UPDATE chest_slots SET amount = 2 WHERE item_key = ?').run(source.itemKey)
+  f.land('alice', source)
   const Service = require('../../src/service')
   f.craftAvailableRows = ownerUuid => f.db.getCraftAvailableRows(ownerUuid)
   f.buildShortageCraftStock = Service.prototype.buildShortageCraftStock
