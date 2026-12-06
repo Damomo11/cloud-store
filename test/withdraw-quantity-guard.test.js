@@ -22,6 +22,8 @@ function createFixture (withdrawAmounts) {
   let teleportCalls = 0
   let teleportResult = true
   const depositCalls = []
+  const depositOptions = []
+  const recoveryTasks = []
   const dropRequests = []
   const balanceChanges = []
   const upsertedItems = []
@@ -45,7 +47,7 @@ function createFixture (withdrawAmounts) {
     getRecoveryTask: () => null,
     reserveInventory: () => {},
     releaseInventoryReservation: () => {},
-    saveRecoveryTask: () => {},
+    saveRecoveryTask: task => recoveryTasks.push(structuredClone(task)),
     clearRecoveryTask: () => {},
     transaction: fn => fn(),
     getItemByKey: itemKey => itemKey === item.itemKey
@@ -78,8 +80,9 @@ function createFixture (withdrawAmounts) {
       return { withdrawn: amount > 0 ? [{ ...item, amount }] : [], missing: [] }
     },
     depositInventoryForOwner: async () => ({ deposited: [], leftover: [] }),
-    depositInventoryWithoutBalance: async type => {
+    depositInventoryWithoutBalance: async (type, message, options) => {
       depositCalls.push(type)
+      depositOptions.push(options)
       const deposited = catalog.aggregatePrismarineItems(inventory)
       inventory = []
       return { deposited, leftover: [] }
@@ -119,6 +122,8 @@ function createFixture (withdrawAmounts) {
     service,
     allocation,
     depositCalls,
+    depositOptions,
+    recoveryTasks,
     dropRequests,
     balanceChanges,
     upsertedItems,
@@ -130,6 +135,19 @@ function createFixture (withdrawAmounts) {
     getTeleportCalls: () => teleportCalls
   }
 }
+
+test('quantity guard return preserves the batch owner map', async () => {
+  const fixture = createFixture([64, 10])
+  const owner = { uuid: 'vault-1', username: 'Vault', scope: 'custom', vaultName: '测试仓库' }
+
+  await fixture.service.handleWithdraw('Alice', '', owner, [{
+    itemId: 'minecraft:stone', displayName: '石头', amount: 10
+  }])
+
+  const returned = fixture.depositOptions.find(options => options?.ownersByKey)
+  assert.equal(returned.ownersByKey.get(fixture.allocation.itemKey), 'vault-1')
+  assert.equal(fixture.recoveryTasks[0].ownersByKey[0][1], 'vault-1')
+})
 
 test('over-withdrawn loose stack is returned and only the requested amount is delivered', async () => {
   const fixture = createFixture([64, 10])
@@ -146,11 +164,7 @@ test('over-withdrawn loose stack is returned and only the requested amount is de
   assert.equal(fixture.depositCalls.filter(type => type === 'withdraw_overage_return').length, 1)
   assert.equal(fixture.dropRequests.length, 1)
   assert.equal(fixture.dropRequests[0].requested[0].amount, 10)
-  assert.deepEqual(fixture.balanceChanges, [{
-    ownerUuid: 'vault-1',
-    itemKey: fixture.allocation.itemKey,
-    amount: -10
-  }])
+  assert.deepEqual(fixture.balanceChanges, [])
   assert.equal(fixture.upsertedItems[0].nbtJson, 'null')
   assert.equal(fixture.upsertedItems[0].metaJson, '{"components":null,"metadata":null}')
 })
@@ -170,7 +184,7 @@ test('uncertain transfer returns the whole batch before retrying without double 
   assert.equal(f.depositCalls.filter(type => type === 'withdraw_overage_return').length, 1)
   assert.equal(f.dropRequests.length, 1)
   assert.equal(f.dropRequests[0].requested[0].amount, 10)
-  assert.deepEqual(f.balanceChanges.map(entry => entry.amount), [-10])
+  assert.deepEqual(f.balanceChanges, [])
 })
 
 test('repeated uncertain batches are returned and aborted before any delivery', async () => {
@@ -301,4 +315,102 @@ test('repeated over-withdraw aborts before teleporting or delivering items', asy
   assert.equal(fixture.dropRequests.length, 0)
   assert.equal(fixture.depositCalls.filter(type => type === 'withdraw_overage_return').length, 2)
   assert.deepEqual(fixture.balanceChanges, [])
+})
+
+test('ambiguous same-key owner batches fail before moving physical items', async () => {
+  const f = createFixture([10])
+  await assert.rejects(f.service.withdrawBatchWithQuantityGuard([
+    f.allocation,
+    { ...f.allocation, ownerUuid: 'another-owner' }
+  ]), /多个取货归属/)
+  assert.equal(f.getWithdrawCalls(), 0)
+  assert.deepEqual(f.depositCalls, [])
+  assert.throws(() => f.service.saveRecoveryTask('withdraw', 'Alice', { uuid: 'fallback' }, 'Alice', '', [
+    f.allocation, { ...f.allocation, ownerUuid: 'another-owner' }
+  ]), /多个取货归属/)
+})
+
+test('post-delivery leftovers return to source owners before combined deposit overwrites recovery', async () => {
+  const f = createFixture([10])
+  const owner = { uuid: 'uuid-alice', username: 'Alice', scope: 'personal' }
+  let residualOptions
+  f.service.dropWithdrawItemsToPlayer = async () => []
+  f.service.warehouse.depositInventoryForOwner = async (ownerUuid, username, options) => {
+    residualOptions = options
+    return f.service.warehouse.depositInventoryWithoutBalance('test_return', '', options)
+  }
+  const result = await f.service.runWithdrawBatches({
+    username: 'Alice', storageOwner: owner, deliveryTarget: 'Alice', deliveryToOther: false,
+    deliveryMode: 'drop', batches: [[f.allocation]], continueWithDeposit: true,
+    msgActor: () => {}, msgTarget: () => {}, trace: null
+  })
+  assert.equal(residualOptions.ownersByKey.get(f.allocation.itemKey), 'vault-1')
+  assert.equal(result.stayedWithPlayerForDeposit, false)
+  assert.ok(f.recoveryTasks.every(task => task.ownersByKey[0][1] === 'vault-1'))
+})
+
+test('disconnect recovery preserves distinct owners and keeps the durable record on partial return', async () => {
+  const f = createFixture([10])
+  await f.service.warehouse.withdrawAllocations()
+  const task = {
+    type: 'withdraw', actorUsername: 'Alice', targetUsername: 'Alice', ownerUuid: 'uuid-alice',
+    ownerUsername: 'Alice', phase: 'withdraw_return_home', deductionKey: 'batch-1', items: [],
+    ownersByKey: [[f.allocation.itemKey, 'vault-1'], ['dirt-key', 'uuid-alice']]
+  }
+  f.service.db.getRecoveryTask = () => task
+  let cleared = false
+  f.service.db.clearRecoveryTask = () => { cleared = true }
+  let returnedOptions
+  f.service.warehouse.depositInventoryWithoutBalance = async (type, message, options) => {
+    returnedOptions = options
+    return { deposited: [], leftover: [{ ...f.allocation }] }
+  }
+  await assert.rejects(f.service.recoverPersistedTaskOnSpawn(), /保留归属/)
+  assert.equal(returnedOptions.ownersByKey.get(f.allocation.itemKey), 'vault-1')
+  assert.equal(returnedOptions.ownersByKey.get('dirt-key'), 'uuid-alice')
+  assert.equal(cleared, false)
+  assert.deepEqual(f.recoveryTasks.at(-1).ownersByKey, task.ownersByKey)
+})
+
+test('residual recovery records delivered items before deposits and retains source owners', async () => {
+  const f = createFixture([10])
+  await f.service.warehouse.withdrawAllocations()
+  const task = {
+    type: 'withdraw', actorUsername: 'Alice', targetUsername: 'Alice', ownerUuid: 'uuid-alice',
+    ownerUsername: 'Alice', phase: 'withdraw_dropping', deductionKey: 'batch-1',
+    items: [{ ...f.allocation, amount: 12 }], ownersByKey: [[f.allocation.itemKey, 'vault-1']]
+  }
+  f.service.db.getRecoveryTask = () => task
+  const events = []
+  f.service.recordWithdrawDeduction = (owner, delivered) => events.push(['record', delivered[0].amount])
+  const deposit = f.service.warehouse.depositInventoryWithoutBalance
+  f.service.warehouse.depositInventoryWithoutBalance = async (...args) => {
+    assert.deepEqual(f.recoveryTasks.at(-1).items, [])
+    events.push(['deposit', args[2].ownersByKey.get(f.allocation.itemKey)])
+    return deposit(...args)
+  }
+  await f.service.flushResidual()
+  assert.deepEqual(events, [['record', 2], ['deposit', 'vault-1']])
+})
+
+test('death recovery returns remaining items to persisted source owners', async () => {
+  const f = createFixture([10])
+  await f.service.warehouse.withdrawAllocations()
+  f.service.deathContext = { type: 'withdraw', username: 'Alice', owner: { uuid: 'uuid-alice', username: 'Alice' } }
+  f.service.db.getRecoveryTask = () => ({
+    type: 'withdraw', ownerUuid: 'uuid-alice', ownerUsername: 'Alice', actorUsername: 'Alice',
+    phase: 'withdraw_from_chests', items: [], ownersByKey: [[f.allocation.itemKey, 'vault-1']]
+  })
+  await f.service.handleRespawn()
+  assert.equal(f.depositOptions[0].ownersByKey.get(f.allocation.itemKey), 'vault-1')
+  assert.equal(f.recoveryTasks[0].ownersByKey[0][1], 'vault-1')
+})
+
+test('repack recovery maps new physical box keys to the repack owner', () => {
+  const f = createFixture([10])
+  const owners = f.service.withdrawOwnersByKey([], { uuid: 'uuid-alice' }, [[f.allocation.itemKey, 'vault-1']], {
+    ownerUuid: 'vault-1', oldBoxItemKey: 'old-box', newBoxItem: { itemKey: 'new-box' }, extractedItems: [f.allocation]
+  })
+  assert.equal(owners.get('new-box'), 'vault-1')
+  assert.equal(owners.get('old-box'), 'vault-1')
 })

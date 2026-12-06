@@ -173,8 +173,11 @@ test('batch confirmation keeps snapshots compact and remains idempotent after re
   const confirmed = f.ledger.confirm(operation.id, 'batch-1', consumed, produced, data)
   assert.deepEqual(confirmed.data.physicalTotals.find(row => row.itemKey === output.itemKey), qty(output, 4))
   assert.deepEqual(confirmed.data.held, after)
-  assert.equal(f.db.getBalance(owner.uuid, plain.itemKey), 6)
-  assert.equal(f.db.getBalance(owner.uuid, output.itemKey), 4)
+  // The slot ledger changes owner balances on confirmed physical transfers.
+  // A conversion journal alone must not debit or credit warehouse slots.
+  assert.equal(f.db.getBalance(owner.uuid, plain.itemKey), 8)
+  assert.equal(f.db.getBalance(owner.uuid, output.itemKey), 0)
+  assert.equal(f.ledger.listCraftReservations(operation.id).find(row => row.itemKey === output.itemKey).amount, 4)
   assert.equal(f.db.db.prepare('SELECT count(*) AS n FROM craft_batches WHERE operation_id = ?').get(operation.id).n, 1)
 })
 
@@ -197,7 +200,9 @@ test('confirmed source-box changes keep compact snapshots and exact recovery ide
   const operation = f.ledger.get('craft:snapshot')
   assert.deepEqual(operation.data.physicalTotals.find(row => row.itemKey === remaining.itemKey), qty(remaining, 1))
   assert.deepEqual(operation.data.boxReservations, [{ itemKey: remaining.itemKey, amount: 1 }])
-  assert.equal(f.db.getBalance(owner.uuid, plain.itemKey), 12)
-  assert.equal(f.db.getBalance(owner.uuid, box.itemKey), 0)
+  // Extracted inputs are held by the bot until a confirmed return updates slots.
+  assert.equal(f.db.getBalance(owner.uuid, plain.itemKey), 8)
+  assert.equal(f.ledger.listCraftReservations('craft:snapshot').find(row => row.itemKey === plain.itemKey).amount, 4)
+  assert.equal(f.db.getBalance(owner.uuid, box.itemKey), 1, 'journal-only source rebasing must not pretend a physical slot transfer occurred')
   assert.equal(f.ledger.listCraftReservations('craft:snapshot').find(row => row.itemKey === remaining.itemKey).amount, 1)
 })

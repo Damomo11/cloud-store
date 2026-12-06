@@ -9,10 +9,9 @@ const { planToCraftCommand } = require('../../src/craft')
 const { DEFAULT_CONFIG } = require('../../src/config')
 const { attachRecoverySnapshots } = require('./recovery-snapshot-fixture')
 
-// 自动恢复回归（2026-11-05 生产事故）：合成失败留下 recovery_required 记录后，
-// 唯一会自动恢复的路径是 bot 掉线重连/重启（start 钩子），bot 存活期间全库被
-// assertNoPendingCraft 锁住，取货/回存停摆约 19 分钟，靠一次偶发的掉线重连才解开。
-// run() 现在在失败落恢复记录后立即自愈；主动取消（死亡/断线）仍留给 service 钩子。
+// Online errors recover their physical evidence immediately and keep a proven
+// original cursor for continuation. Lifecycle cancellation belongs to the
+// service hooks; failed recovery is retried by the live service watchdog.
 
 function fixture () {
   const config = structuredClone(DEFAULT_CONFIG)
@@ -23,11 +22,12 @@ function fixture () {
   let inventory = []
   let deposits = 0
   const stored = new Map()
+  const owners = {}
   const chest = { chestId: '0,64,0', x: 0, y: 64, z: 0, blockName: 'barrel' }
   db.upsertChest(chest)
   function refresh () {
     db.replaceChestSlots(chest.chestId, [...stored.values()].filter(item => item.count > 0)
-      .map((item, slot) => ({ ...catalog.fromPrismarineItem(item), slot })))
+      .map((item, slot) => ({ ...catalog.fromPrismarineItem(item), slot })), { owner: 'alice', ownerByKey: owners })
   }
   const bot = new (require('node:events').EventEmitter)()
   bot._client = new (require('node:events').EventEmitter)()
@@ -69,7 +69,7 @@ function fixture () {
   function seed (owner, name, count) {
     const item = make(name, count)
     const row = catalog.fromPrismarineItem(item)
-    db.addBalanceItems(owner, [row])
+    owners[row.itemKey] = owner
     if (!stored.has(row.itemKey)) stored.set(row.itemKey, make(name, 0))
     stored.get(row.itemKey).count += count
     refresh()
@@ -132,9 +132,10 @@ test('automatic recovery returns held materials without reacquiring its own ware
       return deposit(options)
     }
     const plank = f.seed('alice', 'oak_planks', 2)
-    await assert.rejects(f.controller.run(f.request()), /missing ingredient/)
+    const recovered = await f.controller.run(f.request())
+    assert.equal(recovered.status, 'resumable')
     assert.equal(nestedRequests, 0)
-    assert.equal(f.controller.ledger.pending('bot-a').length, 0)
+    assert.equal(f.controller.ledger.pending('bot-a').length, 1)
     assert.equal(f.db.getBalance('alice', plank.itemKey), 2)
     assert.equal(f.bot.inventory.items().length, 0)
     assert.equal(held, false)
@@ -248,7 +249,7 @@ test('resumed target barrel reconciliation survives a cancellation race', async 
   } finally { f.close() }
 })
 
-test('ordinary partial failure keeps pending evidence until recovery settles a failed return', async () => {
+test('ordinary partial failure keeps its original cursor after recovery retries a failed return', async () => {
   const f = fixture()
   try {
     const plank = f.seed('alice', 'oak_planks', 4)
@@ -275,9 +276,10 @@ test('ordinary partial failure keeps pending evidence until recovery settles a f
       return deposit(...args)
     }
 
-    await assert.rejects(f.controller.run({ ...f.request(), quantity: 8 }), /partial craft failure/)
+    const recovered = await f.controller.run({ ...f.request(), quantity: 8 })
+    assert.equal(recovered.status, 'resumable')
 
-    assert.equal(f.controller.ledger.pending('bot-a').length, 0, 'recovery must reconcile the failed partial batch')
+    assert.equal(f.controller.ledger.pending('bot-a').length, 1, 'keep the reconciled partial batch available for continuation')
     const failed = f.controller.ledger.get(operationId)
     assert.equal(f.db.getBalance('alice', plank.itemKey), 2)
     assert.equal(f.db.getBalance('alice', catalog.fromPrismarineItem(f.make('stick', 1)).itemKey), 4)
@@ -289,11 +291,12 @@ test('a natural craft failure left in recovery_required is auto-recovered immedi
   const f = fixture()
   try {
     const plank = f.seed('alice', 'oak_planks', 2)
-    // executor 抛自然错误（无 partial 证据）→ 内层 catch 只能 markRecovery；
-    // run() 外层必须立即 recover：把中断背包存回仓库、对账清零恢复记录、
-    // 原错误照常上抛，而不是锁着全库等掉线重连/人工。
-    await assert.rejects(f.controller.run(f.request()), /missing ingredient/)
-    assert.equal(f.controller.ledger.pending('bot-a').length, 0, 'journal must be reconciled, not left pending')
+    // Return inputs and prove the original cursor so the service can continue
+    // the same order instead of ending it and asking for another command.
+    const recovered = await f.controller.run(f.request())
+    assert.equal(recovered.status, 'resumable')
+    assert.equal(f.controller.ledger.get(recovered.operationId).phase, 'ready')
+    assert.equal(f.controller.ledger.pending('bot-a').length, 1, 'retain the order for automatic continuation')
     assert.equal(f.deposits(), 1, 'recovery must park the backpack into the warehouse')
     assert.equal(f.db.getBalance('alice', plank.itemKey), 2, 'unconsumed inputs stay owned by alice')
     assert.equal(f.stored.get(plank.itemKey).count, 2, 'inputs are physically back in the barrel')
@@ -325,8 +328,8 @@ test('a failed auto-recovery keeps the journal and surfaces both errors', async 
   const f = fixture()
   try {
     f.seed('alice', 'oak_planks', 2)
-    // 仓库没有可用容器：自动恢复自身失败，必须保留记录供人工核对，
-    // 并把两条错误都带给调用方。
+    // With no available container, preserve the journal for the next automatic
+    // attempt and surface both errors without discarding ownership.
     f.db.listChests = () => []
     await assert.rejects(f.controller.run(f.request()), /missing ingredient；自动恢复未完成/)
     assert.equal(f.controller.ledger.pending('bot-a').length, 1, 'journal stays pending for manual audit')

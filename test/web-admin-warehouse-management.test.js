@@ -172,3 +172,61 @@ test('admin inventory applies owner filter before limiting rows', () => {
   assert.equal(result.stats.itemTypes, 1)
   assert.equal(result.stats.totalAmount, 24978)
 })
+
+test('admin adjustment reports and logs actual balance movement without suggesting unbacked refunds', () => {
+  let balance = 64
+  const transactions = []
+  const server = new CloudStoreWebServer({
+    getItemByKey: () => ({ itemKey: 'stone', displayName: '石头' }),
+    getBalance: () => balance,
+    adjustBalance: () => { balance = 0 },
+    transaction: fn => fn(),
+    ownerLabel: uuid => uuid,
+    addTransaction: (...args) => transactions.push(args)
+  }, { web: {} }, () => null)
+  server.requireAdmin = () => ({ username: 'admin' })
+  server.resolveAdminItemKey = key => key
+
+  const result = server.apiAdminAdjust({}, { ownerUuid: 'Alice', itemKey: 'stone', action: 'subtract', amount: 1 })
+  assert.equal(transactions[0][4][0].amount, 64)
+  assert.match(transactions[0][5], /actual=64/)
+  assert.match(result.message, /64 -> 0/)
+  assert.doesNotMatch(result.message, /增加|退还/)
+})
+
+test('admin transfers use the engine actual result in logs and response', () => {
+  const transactions = []
+  const server = new CloudStoreWebServer({
+    getItemByKey: () => ({ itemKey: 'stone', displayName: '石头' }),
+    getBalance: () => 64,
+    transferBalance: () => ({ total: 64 }),
+    transaction: fn => fn(),
+    ownerLabel: uuid => uuid,
+    addTransaction: (...args) => transactions.push(args)
+  }, { web: {} }, () => null)
+  server.requireAdmin = () => ({ username: 'admin' })
+  server.resolveAdminItemKey = key => key
+  server.resolveAdminOwnerArgument = uuid => uuid
+  const result = server.apiAdminTransfer({}, { fromOwnerUuid: 'Alice', toOwnerUuid: 'Bob', itemKey: 'stone', amount: 1 })
+  assert.ok(transactions.every(args => args[4][0].amount === 64))
+  assert.match(result.message, /x64/)
+})
+
+test('same-owner mismatch resolution closes without inventing a transfer', () => {
+  const transactions = []
+  const updates = []
+  const row = { id: 1, kind: 'extra', status: 'open', ownerUuid: 'Alice', itemKey: 'stone', displayName: '石头', amount: 10 }
+  const server = new CloudStoreWebServer({
+    db: { prepare: sql => sql.includes('SELECT') ? { get: () => row } : { run: (...args) => updates.push(args) } },
+    getItemByKey: () => row,
+    upsertItem: () => {},
+    transaction: fn => fn(),
+    ownerLabel: uuid => uuid,
+    addTransaction: (...args) => transactions.push(args)
+  }, { web: {} }, () => null)
+  server.resolveAdminOwnerArgument = uuid => uuid
+  const message = server.resolveMismatchRow({ username: 'admin' }, 1, 'Alice')
+  assert.deepEqual(transactions, [])
+  assert.match(message, /无需转账/)
+  assert.match(updates[0][2], /无需转账/)
+})

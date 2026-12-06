@@ -96,7 +96,8 @@ class PackingController {
           try { return this.storage.decoder.contents(JSON.parse(row.metaJson), JSON.parse(row.nbtJson)).length === 0 } catch { return false }
         })
         plan = planPacking({ ownerUuid: owner.uuid, items, boxItemKey, availableItems, emptyBoxes, catalog: this.catalog })
-        for (const row of plan.allocations) if (!this.db.listSlotsForItemKey(row.itemKey).some(slot => Number.isInteger(slot.slot))) throw new Error('Packing requires registered exact loose item locations')
+        // 格子账下格子有主人：装盒只能用这位主人自己格子里的原料和盒子。
+        for (const row of plan.allocations) if (!this.db.listSlotsForItemKey(row.itemKey, owner.uuid).some(slot => Number.isInteger(slot.slot))) throw new Error('Packing requires registered exact loose item locations')
         id = 'packing:' + randomUUID()
         op = this.ledger.begin({ id, botId: this.botId, owner, actor, plan })
       })
@@ -104,16 +105,20 @@ class PackingController {
         const check = this.check(lease)
         check()
         const sources = new Set()
-        for (const row of [...batch.inputs, batch.box]) {
-          let needed = row.amount
-          const groups = this.warehouse.groupSlotsForWithdrawal(this.db.listSlotsForItemKey(row.itemKey).filter(slot => Number.isInteger(slot.slot)))
-          for (const group of groups) {
-            sources.add(group.chestId)
-            needed -= group.recordedAmount
-            if (needed <= 0) break
+        const jobs = [...batch.inputs, batch.box].map(row => ({ allocation: row, itemInfo: row, remaining: row.amount, claimAmount: 0 }))
+        // Only baseline the optimized prefix that covers this batch's own stock.
+        for (const stop of this.warehouse.planWithdrawRoute(jobs)) {
+          let useful = false
+          for (const [job, serve] of stop.serves) {
+            const amount = Math.min(job.remaining, serve.own)
+            if (amount <= 0) continue
+            job.remaining -= amount
+            useful = true
           }
-          if (needed > 0) throw new Error('Packing batch lacks enough registered source stock')
+          if (useful) sources.add(stop.chestId)
+          if (jobs.every(job => job.remaining === 0)) break
         }
+        if (jobs.some(job => job.remaining > 0)) throw new Error('Packing batch lacks enough registered source stock')
         const chests = []
         for (const chestId of sources) {
           const recorded = this.db.listChestSlots().filter(row => row.chestId === chestId && Number.isInteger(row.slot))
@@ -164,6 +169,8 @@ class PackingController {
     const finish = status => this.result(this.ledger.finish(op.id, status, 'Packing recovery'))
     if (op.phase === 'ready') {
       if ((await this.storage.player(check)).length) throw new Error('Untouched packing journal has unexplained player inventory')
+      await this.warehouse.reconcilePendingSlotLedger?.()
+      check()
       return finish(this.allNormalBatches(op) ? 'completed' : 'failed')
     }
     if (op.phase === 'withdrawing' || op.phase === 'withdrawn') {
@@ -182,9 +189,16 @@ class PackingController {
     } else if (!['packing', 'returning', 'stored'].includes(op.phase)) throw new Error('Unknown packing recovery phase')
     const wasStored = op.phase === 'stored'
     if (!wasStored) {
+      // Validate named receipts before replaying contextual pending snapshots.
+      if (op.data.returnIntent) await this.storage.observeReturn(op, check)
+      await this.warehouse.reconcilePendingSlotLedger?.()
+      check()
       op = this.ledger.checkpoint(op.id, op.phase, { ...op.data, normalBatch: false })
       op = await this.storage.store(op, this.ledger, check)
-    } else if ((await this.storage.player(check)).length) throw new Error('Stored packing recovery requires clean authoritative inventory')
+    } else {
+      if ((await this.storage.player(check)).length) throw new Error('Stored packing recovery requires clean authoritative inventory')
+      await this.warehouse.reconcilePendingSlotLedger?.()
+    }
     check()
     if (!op.data.product) return finish('failed')
     const normal = wasStored && op.data.normalBatch === true

@@ -9,7 +9,7 @@ const ItemCatalog = require('../../src/itemCatalog')
 const { DEFAULT_CONFIG } = require('../../src/config')
 
 // Synthesis port (from olela bot, 2026-11-02): command-level tests.
-// These exercise parse -> availability -> plan -> exclusive enqueue with an
+// These exercise parse -> availability -> plan -> craft enqueue with an
 // in-memory bot stub; no mineflayer connection is created.
 
 function createFixture () {
@@ -46,6 +46,7 @@ function createFixture () {
     sent,
     tasks,
     close () {
+      clearTimeout(service.craftAutoRecoveryTimer)
       db.close()
       fs.rmSync(directory, { recursive: true, force: true })
     }
@@ -216,7 +217,7 @@ test('handleCraft enqueues 3x3 recipes even without a configured table (autodisc
   }
 })
 
-test('handleCraft enqueues one exclusive craft task with a valid plan', async () => {
+test('handleCraft enqueues one craft without locking other bots out of ordinary work', async () => {
   const fixture = createFixture()
   try {
     giveStock(fixture, 'uuid-alice', 'minecraft:oak_planks', 16)
@@ -224,7 +225,7 @@ test('handleCraft enqueues one exclusive craft task with a valid plan', async ()
     assert.equal(fixture.tasks.length, 1)
     const task = fixture.tasks[0]
     assert.equal(task.type, 'craft')
-    assert.equal(task.exclusive, true)
+    assert.equal(task.exclusive, false)
     assert.equal(task.username, 'Alice')
   } finally {
     fixture.close()
@@ -364,6 +365,7 @@ test('scheduleCraftAutoRecovery recovers a pending journal and notifies admins',
     // craft_recovery task manually like taskPool.dispatch would; the
     // admin notice fires after the task resolves.
     fixture.db.hasPendingCraft = () => true
+    fixture.service.ready = true
     fixture.service.scheduleCraftAutoRecovery()
     await new Promise(resolve => setTimeout(resolve, 5500))
     assert.equal(fixture.tasks.length, 1)

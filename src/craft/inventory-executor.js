@@ -1070,7 +1070,7 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
     return { window, collectResultResidual }
   }
 
-  async function prepareInputs (check = () => {}) {
+  async function prepareInputs (check = () => {}, unconfirmedMessage = '合成取料后未能确认窗口、光标及合成格已清空。') {
     check()
     if (!bot.currentWindow && !bot.inventory.selectedItem && !bot.inventory.slots?.slice(0, 5).some(Boolean)) return
     emitDebug('executor.inputs_residue', {
@@ -1082,9 +1082,67 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
     // the shell. Reuse the authoritative close probe; never clear local slots
     // or park a cursor until the server proves the actual player-menu state.
     if (!confirmedClick || !await confirmedClick.close(bot.currentWindow || bot.inventory)) {
-      throw error('合成取料后未能确认窗口、光标及合成格已清空。', true)
+      throw error(unconfirmedMessage, true)
     }
     check()
+  }
+
+  // 收进背包的落点（背包格 9–44）：先找同物品且整堆放得下的堆，再找空格；allowPartial
+  // 时也接受只放得下一部分的同物品堆，余量留在光标上继续找下一个落点。
+  function backpackTarget (item, allowPartial = false) {
+    const key = catalog.fromPrismarineItem(item).itemKey
+    let empty = -1
+    let partial = -1
+    for (let slot = 9; slot < 45; slot++) {
+      const value = bot.inventory.slots[slot]
+      if (!value) { if (empty < 0) empty = slot; continue }
+      if (value.count >= value.stackSize || catalog.fromPrismarineItem(value).itemKey !== key) continue
+      if (value.count + item.count <= value.stackSize) return slot
+      if (partial < 0) partial = slot
+    }
+    return empty >= 0 ? empty : allowPartial ? partial : -1
+  }
+
+  // 非背包区域全清理：打开的窗口、光标和 2×2 合成格。先让服务器重发完整玩家菜单（有容器
+  // 窗口时先关窗），此后只搬服务器确认存在的物品：用确认点击收进背包，不点结果格、不丢弃。
+  // 物品栏界面本身不关：原版在它关闭时把合成格和光标上的物品退回背包，放不下的丢在地上，
+  // 而这里要的是先看清服务器上有什么、背包放不放得下。背包放不下时不取，留给调用方先回存
+  // 背包再重来。
+  async function collectNonBackpackResidue (check = () => {}) {
+    check()
+    if (active) throw error('inventory executor is busy')
+    if (!confirmedClick) throw error('当前连接协议不支持服务端确认点击，无法自动清理窗口、光标或合成格残留。', true)
+    const collected = new Map()
+    const menu = await confirmedClick.reread(bot.currentWindow || bot.inventory)
+    check()
+    if (!menu.responded) throw error('向服务器重读背包菜单未获确认，窗口、光标及合成格保持原样；请稍后重试或人工核对。', true)
+    const outside = () => ({
+      cursor: itemSummary(bot.inventory.selectedItem),
+      grid: (bot.inventory.slots?.slice(0, 5) || []).map(itemSummary)
+    })
+    emitDebug('executor.residue_collect_start', outside())
+    let blocked = false
+    for (let moves = 0; ; moves++) {
+      if (moves >= 40) throw error('窗口、光标或合成格残留收取多次仍未清空，需要人工核对。', true)
+      // 光标上的物品先放下；合成格按 1–4 的顺序取。第 0 格是结果格，永远不点。
+      const cursor = bot.inventory.selectedItem
+      const gridSlot = cursor ? 0 : [1, 2, 3, 4].find(slot => bot.inventory.slots[slot]) || 0
+      const item = cursor || (gridSlot ? bot.inventory.slots[gridSlot] : null)
+      if (!item) break
+      const target = backpackTarget(item, Boolean(cursor))
+      if (target < 0) { blocked = true; break }
+      if (!cursor) await confirmedClick(bot.inventory, gridSlot, 0, 0, check)
+      await confirmedClick(bot.inventory, target, 0, 0, check)
+      const normalized = catalog.fromPrismarineItem(item)
+      const amount = item.count - (bot.inventory.selectedItem?.count || 0)
+      collected.set(normalized.itemKey, { ...normalized, amount: (collected.get(normalized.itemKey)?.amount || 0) + amount })
+    }
+    const result = bot.inventory.slots?.[0]
+    if (!blocked && result) {
+      throw error(`合成输出格仍显示 ${catalog.fromPrismarineItem(result).displayName || result.name}×${result.count}，不能点击领取，需要人工核对。`, true)
+    }
+    emitDebug('executor.residue_collect_complete', { ...outside(), collected: amountSummary([...collected.values()]), blocked })
+    return { collected: [...collected.values()], blocked }
   }
 
   // Read-only intent used by the controller's durable pre-mutation journal.
@@ -1727,7 +1785,8 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
     }
   }
 
-  return { execute, preview, prepareInputs, cancel, compactInventoryStacks, setCatalog, isBusy: () => active !== null }
+  return { execute, preview, prepareInputs, collectNonBackpackResidue, supportsConfirmedClicks: () => Boolean(confirmedClick),
+    cancel, compactInventoryStacks, setCatalog, isBusy: () => active !== null }
 }
 
 module.exports = { createInventoryExecutor }

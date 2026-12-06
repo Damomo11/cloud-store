@@ -51,6 +51,29 @@ function createService ({ admin = true } = {}) {
   return { service, sent, commandLogs, replies, taskPool }
 }
 
+test('a public command delivered to two bots 3.2 seconds apart creates one request', async t => {
+  let now = 100000
+  t.mock.method(Date, 'now', () => now)
+  const pool = new BotTaskPool()
+  const first = createService()
+  const second = createService()
+  first.service.taskPool = second.service.taskPool = pool
+  second.service.botId = 'botb'
+  let requests = 0
+  first.service.handleChat = second.service.handleChat = async () => { requests++ }
+  first.service.handleIncoming('Admin', '!合成 指南针1728', 'chat', { channel: 'public' })
+  now += 3203
+  second.service.handleIncoming('Admin', '!合成 指南针1728', 'messagestr', { channel: 'public' })
+  assert.equal(requests, 1)
+  assert.equal(first.commandLogs.length, 1)
+  assert.equal(second.commandLogs.length, 0)
+  second.service.handleIncoming('Admin', '!合成 指南针64', 'chat', { channel: 'public' })
+  assert.equal(requests, 2)
+  now += 10000
+  second.service.handleIncoming('Admin', '!合成 指南针1728', 'chat', { channel: 'public' })
+  assert.equal(requests, 3)
+})
+
 test('admin bot game command bypasses shared task dedupe', async () => {
   const fixture = createService()
   fixture.service.handleIncoming('Admin', '!指令 /say hello', 'chat', { channel: 'public' })

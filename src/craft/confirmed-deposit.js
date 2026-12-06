@@ -27,6 +27,7 @@ function createConfirmedDepositor (warehouse, check = () => {}, container, emitD
     check()
     activeWindow = window
     const key = catalog.fromPrismarineItem(item).itemKey
+    if (options.ownerFor && !warehouse.canDepositForOwner(window, key, options.chestId, options.ownerFor(key))) return 0
     const free = warehouse.containerFreeSpaceFor(window, key, item)
     if (free <= 0) return 0
     const slot = item.windowSlot

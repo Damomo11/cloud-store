@@ -21,9 +21,8 @@ function fixture (filename = ':memory:') {
   const db = new StoreDb(filename, config)
   const ledger = new CraftLedger(db)
   const owner = { uuid: 'alice', username: 'Alice', scope: 'personal', vaultName: '' }
-  const chest = { chestId: 'source', x: 0, y: 64, z: 0, blockName: 'barrel' }
+  const chest = { chestId: '0,64,0', x: 0, y: 64, z: 0, blockName: 'barrel' }
   db.upsertChest(chest)
-  let nextSlot = 0
 
   function item (name, amount = 0, key = `minecraft:${name}|plain`) {
     const data = catalog.mcData.itemsByName[name]
@@ -38,6 +37,24 @@ function fixture (filename = ':memory:') {
     }
   }
 
+  // 格子账下余额跟着实物走：桶里的东西登记在主人名下的格子，取走和放回都从这里记账。
+  // 每次按桶里现有的记录改写，重开数据库后也能接着用。
+  function store (changes, context = {}) {
+    const slots = new Map(db.listChestSlots().filter(row => row.chestId === chest.chestId)
+      .map(row => [row.itemKey, { ...db.getItemByKey(row.itemKey), amount: row.amount, slot: row.slot }]))
+    for (const item of changes) {
+      if (!slots.has(item.itemKey)) {
+        const used = new Set([...slots.values()].filter(row => row.amount > 0).map(row => row.slot))
+        let slot = 0
+        while (used.has(slot)) slot++
+        slots.set(item.itemKey, { ...db.getItemByKey(item.itemKey), ...item, slot })
+      }
+      slots.get(item.itemKey).amount = Number(item.amount || 0)
+    }
+    return db.replaceChestSlots(chest.chestId, [...slots.values()].filter(row => row.amount > 0),
+      { cause: 'deposit', owner: owner.uuid, ...context })
+  }
+
   function addBox (boxKey, contents, { boxes = 1, located = true } = {}) {
     const box = {
       itemKey: boxKey,
@@ -47,7 +64,8 @@ function fixture (filename = ':memory:') {
       metaJson: '{}',
       amount: boxes
     }
-    db.addBalanceItems(owner.uuid, [box])
+    if (located) store([box])
+    else db.addBalanceItems(owner.uuid, [box])
     for (const content of contents) {
       db.upsertItem({ ...content, amount: undefined })
       db.db.prepare(`
@@ -56,17 +74,11 @@ function fixture (filename = ':memory:') {
         VALUES (?, ?, ?, ?, 1)
       `).run(boxKey, content.itemKey, content.itemId, content.amount)
     }
-    if (located) {
-      db.db.prepare(`
-        INSERT INTO chest_slots (chest_id, slot, item_key, amount)
-        VALUES (?, ?, ?, ?)
-      `).run(chest.chestId, nextSlot++, boxKey, boxes)
-    }
     return box
   }
 
   return {
-    config, catalog, Item, db, ledger, owner, chest, addBox, item,
+    config, catalog, Item, db, ledger, owner, chest, addBox, item, store,
     close () { db.close() }
   }
 }
@@ -227,16 +239,14 @@ test('confirmed extraction atomically moves a craft reservation to the changed b
       '',
       { reservationId: 'craft:atomic-box', sourceBox: true }
     )
+    // 余盒放回原格是实物搬运，记到主人名下；旧盒离格由本次拆盒自己解释。
+    f.store([{ ...changed, amount: 1 }], { takeKeys: ['box|planks'] })
     f.db.upsertItem({ ...planks, amount: undefined })
     f.db.db.prepare(`
       INSERT OR REPLACE INTO shulker_contents
         (shulker_item_key, contained_item_key, contained_item_id, amount, slot_count)
       VALUES (?, ?, ?, ?, 1)
     `).run(changed.itemKey, planks.itemKey, planks.itemId, 6)
-    f.db.db.prepare(`
-      INSERT OR REPLACE INTO chest_slots (chest_id, slot, item_key, amount)
-      VALUES (?, 0, ?, 1)
-    `).run(f.chest.chestId, changed.itemKey)
 
     const operation = f.ledger.get('craft:atomic-box')
     assert.deepEqual(operation.data.boxReservations, [{ itemKey: changed.itemKey, amount: 1 }])
@@ -617,14 +627,9 @@ test('a persisted craft resume uses recovered reserved material without re-extra
       '',
       { reservationId: 'craft:resume-box', sourceBox: true }
     )
-    f.db.db.prepare(`
-      INSERT OR REPLACE INTO chest_slots (chest_id, slot, item_key, amount)
-      VALUES (?, 0, ?, 1)
-    `).run(f.chest.chestId, changed.itemKey)
-    f.db.db.prepare(`
-      INSERT OR REPLACE INTO chest_slots (chest_id, slot, item_key, amount)
-      VALUES (?, 1, ?, 2)
-    `).run(f.chest.chestId, planks.itemKey)
+    // 余盒放回原格、拆出的原料回库暂存，都是实物搬运，记到主人名下。
+    f.store([{ ...changed, amount: 1 }], { takeKeys: ['box|planks'] })
+    f.store([{ ...planks, amount: 2 }])
     const interrupted = f.ledger.get('craft:resume-box')
     f.ledger.checkpoint(interrupted.id, 'ready', {
       ...interrupted.data,
@@ -650,19 +655,16 @@ test('a persisted craft resume uses recovered reserved material without re-extra
         assert.equal(allocations.some(row => row.withdrawMode === 'shulker_extract'), false)
         const loose = allocations.find(row => row.itemKey === planks.itemKey)
         assert.equal(loose.amount, 2)
-        f.db.db.prepare('DELETE FROM chest_slots WHERE chest_id = ? AND slot = 1').run(f.chest.chestId)
+        f.store([{ ...planks, amount: 0 }], { cause: 'craft', takeKeys: [planks.itemKey] })
         inventory = [new f.Item(f.catalog.mcData.itemsByName.oak_planks.id, 2)]
         return {
           withdrawn: [{ ...planks, amount: 2 }],
           missing: []
         }
       },
-      depositAllPossible: async () => {
+      depositAllPossible: async options => {
         const deposited = f.catalog.aggregatePrismarineItems(inventory)
-        f.db.db.prepare(`
-          INSERT OR REPLACE INTO chest_slots (chest_id, slot, item_key, amount)
-          VALUES (?, 1, ?, 4)
-        `).run(f.chest.chestId, stick.itemKey)
+        f.store([{ ...stick, amount: 4 }], { cause: 'return' })
         inventory = []
         return { deposited, stopReason: '' }
       },
@@ -720,7 +722,6 @@ test('controller plans and completes a recipe from material available only insid
       }
     })
     const sourceKeys = []
-    let storedBoxKey = 'box|planks'
     const warehouse = {
       withWarehouseLock: fn => fn(),
       goHomeIfAway: async () => {},
@@ -745,30 +746,18 @@ test('controller plans and completes a recipe from material available only insid
           '',
           { reservationId: options.operationId, sourceBox: true }
         )
-        storedBoxKey = changed.itemKey
-        f.db.db.prepare(`
-          INSERT OR REPLACE INTO chest_slots (chest_id, slot, item_key, amount)
-          VALUES (?, 0, ?, 1)
-        `).run(f.chest.chestId, changed.itemKey)
+        // 拆空的盒子放回原格是实物搬运，记到主人名下；拆出的原料在机器人手上，没有余额。
+        f.store([changed], { takeKeys: [source.sourceShulkerItemKey] })
         inventory = [new f.Item(f.catalog.mcData.itemsByName.oak_planks.id, source.amount)]
         return {
           withdrawn: [{ ...planks, amount: source.amount }],
           missing: []
         }
       },
-      depositAllPossible: async () => {
+      depositAllPossible: async options => {
         const deposited = f.catalog.aggregatePrismarineItems(inventory)
-        f.db.db.prepare(`
-          INSERT OR REPLACE INTO chest_slots (chest_id, slot, item_key, amount)
-          VALUES (?, 0, ?, 1)
-        `).run(f.chest.chestId, storedBoxKey)
-        inventory.forEach((value, index) => {
-          const row = f.catalog.fromPrismarineItem(value)
-          f.db.db.prepare(`
-            INSERT OR REPLACE INTO chest_slots (chest_id, slot, item_key, amount)
-            VALUES (?, ?, ?, ?)
-          `).run(f.chest.chestId, index + 1, row.itemKey, row.amount)
-        })
+        // 回库落地的东西记在合成主人名下。
+        f.store(inventory.map(value => ({ ...f.catalog.fromPrismarineItem(value), amount: value.count })), { cause: 'return' })
         inventory = []
         return { deposited, stopReason: '' }
       }

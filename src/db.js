@@ -11,6 +11,16 @@ const { compactCraftSnapshots } = require('./craft/snapshots')
 // 目录编码；晚于它的是 26.x 编码。迁移按行时代各用对应目录翻译成全名字符串。
 const VIA263_DEPLOY_UTC = '2026-11-17 10:37:29'
 
+// 木桶 id（"x,y,z"）→ 格子账用的整数坐标；不是这个格式就返回 null。
+function parseChestId (chestId) {
+  const parts = String(chestId || '').split(',')
+  if (parts.length !== 3 || parts.some(part => !/^-?\d+$/.test(part))) return null
+  const [x, y, z] = parts.map(Number)
+  return [x, y, z].every(Number.isSafeInteger) ? { x, y, z } : null
+}
+
+const { sameSlotName } = require('./itemUpdateIdentity')
+
 class StoreDb {
   constructor (dbPath, config) {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true })
@@ -21,7 +31,12 @@ class StoreDb {
     this.catalogMigrationDeferred = false
     this.offlineIdentityMergeDeferred = false
     this.transactionContext = new AsyncLocalStorage()
-    this.init()
+    try {
+      this.init()
+    } catch (error) {
+      this.db.close()
+      throw error
+    }
   }
 
   init () {
@@ -454,6 +469,102 @@ class StoreDb {
         created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
       );
 
+      -- 格子级账本（新格式）。一行 = 某个木桶格里归一个主人所有的物品，x/y/z 是木桶方块在世界里的坐标。
+      -- 一格只有一个主人，空格不记行；chest_id 由坐标算出，和 chests / chest_slots 同格式。
+      CREATE TABLE IF NOT EXISTS slot_ledger (
+        x INTEGER NOT NULL,
+        y INTEGER NOT NULL,
+        z INTEGER NOT NULL,
+        slot INTEGER NOT NULL,
+        owner_uuid TEXT NOT NULL,
+        item_key TEXT NOT NULL,
+        amount INTEGER NOT NULL CHECK (amount > 0),
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        chest_id TEXT GENERATED ALWAYS AS (x || ',' || y || ',' || z) VIRTUAL,
+        PRIMARY KEY (x, y, z, slot),
+        FOREIGN KEY (item_key) REFERENCES items(item_key)
+      );
+
+      -- 格子级账本的「临时账」：还定不了主人的格子先放这里，确认后再转入 slot_ledger。
+      -- reason：empty = 空槽位；disputed = 这种物品账本上有多个主人，分不清是谁的；
+      --        unowned = 实物有、账本上没人记。candidate_json = 候选主人及其账面数量。
+      CREATE TABLE IF NOT EXISTS slot_ledger_temp (
+        x INTEGER NOT NULL,
+        y INTEGER NOT NULL,
+        z INTEGER NOT NULL,
+        slot INTEGER NOT NULL,
+        item_key TEXT NOT NULL DEFAULT '',
+        amount INTEGER NOT NULL DEFAULT 0 CHECK (amount >= 0),
+        reason TEXT NOT NULL CHECK (reason IN ('empty', 'disputed', 'unowned')),
+        candidate_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        chest_id TEXT GENERATED ALWAYS AS (x || ',' || y || ',' || z) VIRTUAL,
+        PRIMARY KEY (x, y, z, slot)
+      );
+
+      -- 无着账：账上有、但不指着某个格子（管理员手工加减的数量、还没落到具体格子的账）。
+      -- balances 从这里起不再是手写的账，而是「格子账 + 无着账」的自动汇总：
+      -- 下面的触发器在格子账/无着账每次变动时同步加减 balances，读账本的旧代码不用改。
+      CREATE TABLE IF NOT EXISTS slot_ledger_unlocated (
+        owner_uuid TEXT NOT NULL,
+        item_key TEXT NOT NULL,
+        amount INTEGER NOT NULL CHECK (amount > 0),
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (owner_uuid, item_key),
+        FOREIGN KEY (item_key) REFERENCES items(item_key)
+      );
+
+      CREATE TRIGGER IF NOT EXISTS trg_slot_ledger_ins AFTER INSERT ON slot_ledger BEGIN
+        INSERT INTO balances (owner_uuid, item_key, amount)
+        VALUES (NEW.owner_uuid, NEW.item_key, NEW.amount)
+        ON CONFLICT(owner_uuid, item_key) DO UPDATE SET amount = amount + excluded.amount;
+      END;
+      CREATE TRIGGER IF NOT EXISTS trg_slot_ledger_del AFTER DELETE ON slot_ledger BEGIN
+        UPDATE balances SET amount = amount - OLD.amount
+        WHERE owner_uuid = OLD.owner_uuid AND item_key = OLD.item_key;
+        DELETE FROM balances WHERE owner_uuid = OLD.owner_uuid AND item_key = OLD.item_key AND amount <= 0;
+      END;
+      CREATE TRIGGER IF NOT EXISTS trg_slot_ledger_upd AFTER UPDATE OF owner_uuid, item_key, amount ON slot_ledger BEGIN
+        UPDATE balances SET amount = amount - OLD.amount
+        WHERE owner_uuid = OLD.owner_uuid AND item_key = OLD.item_key;
+        DELETE FROM balances WHERE owner_uuid = OLD.owner_uuid AND item_key = OLD.item_key AND amount <= 0;
+        INSERT INTO balances (owner_uuid, item_key, amount)
+        VALUES (NEW.owner_uuid, NEW.item_key, NEW.amount)
+        ON CONFLICT(owner_uuid, item_key) DO UPDATE SET amount = amount + excluded.amount;
+      END;
+      CREATE TRIGGER IF NOT EXISTS trg_slot_ledger_unlocated_ins AFTER INSERT ON slot_ledger_unlocated BEGIN
+        INSERT INTO balances (owner_uuid, item_key, amount)
+        VALUES (NEW.owner_uuid, NEW.item_key, NEW.amount)
+        ON CONFLICT(owner_uuid, item_key) DO UPDATE SET amount = amount + excluded.amount;
+      END;
+      CREATE TRIGGER IF NOT EXISTS trg_slot_ledger_unlocated_del AFTER DELETE ON slot_ledger_unlocated BEGIN
+        UPDATE balances SET amount = amount - OLD.amount
+        WHERE owner_uuid = OLD.owner_uuid AND item_key = OLD.item_key;
+        DELETE FROM balances WHERE owner_uuid = OLD.owner_uuid AND item_key = OLD.item_key AND amount <= 0;
+      END;
+      CREATE TRIGGER IF NOT EXISTS trg_slot_ledger_unlocated_upd AFTER UPDATE ON slot_ledger_unlocated BEGIN
+        UPDATE balances SET amount = amount - OLD.amount
+        WHERE owner_uuid = OLD.owner_uuid AND item_key = OLD.item_key;
+        DELETE FROM balances WHERE owner_uuid = OLD.owner_uuid AND item_key = OLD.item_key AND amount <= 0;
+        INSERT INTO balances (owner_uuid, item_key, amount)
+        VALUES (NEW.owner_uuid, NEW.item_key, NEW.amount)
+        ON CONFLICT(owner_uuid, item_key) DO UPDATE SET amount = amount + excluded.amount;
+      END;
+
+      -- 未确认的实物操作先落盘；只有可靠整桶回读后才显式清除，重启不能丢掉证据。
+      CREATE TABLE IF NOT EXISTS slot_ledger_pending (
+        chest_id TEXT NOT NULL,
+        bot_id TEXT NOT NULL DEFAULT '',
+        context_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (chest_id, bot_id)
+      );
+      CREATE TABLE IF NOT EXISTS slot_ledger_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        cutover_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+
       CREATE INDEX IF NOT EXISTS idx_items_item_id ON items(item_id);
       CREATE INDEX IF NOT EXISTS idx_balances_item_key ON balances(item_key);
       CREATE INDEX IF NOT EXISTS idx_chest_slots_item_key ON chest_slots(item_key);
@@ -476,6 +587,9 @@ class StoreDb {
       CREATE INDEX IF NOT EXISTS idx_subscription_orders_payer ON subscription_orders(payer_uuid, created_at_ms DESC);
       CREATE INDEX IF NOT EXISTS idx_subscription_orders_owner ON subscription_orders(owner_uuid, created_at_ms DESC);
       CREATE INDEX IF NOT EXISTS idx_unrecognized_payment_created ON unrecognized_payment_logs(created_at_ms DESC);
+      CREATE INDEX IF NOT EXISTS idx_slot_ledger_owner_item ON slot_ledger(owner_uuid, item_key);
+      CREATE INDEX IF NOT EXISTS idx_slot_ledger_chest_slot ON slot_ledger(chest_id, slot);
+      CREATE INDEX IF NOT EXISTS idx_slot_ledger_item ON slot_ledger(item_key);
     `)
 
     this.ensureColumn('items', 'display_name_manual', 'INTEGER NOT NULL DEFAULT 0')
@@ -486,6 +600,7 @@ class StoreDb {
     this.ensureColumn('active_recovery_tasks', 'items_json', "TEXT NOT NULL DEFAULT '[]'")
     this.ensureColumn('active_recovery_tasks', 'deduction_key', "TEXT NOT NULL DEFAULT ''")
     this.ensureColumn('bot_recovery_tasks', 'deduction_key', "TEXT NOT NULL DEFAULT ''")
+    this.ensureColumn('bot_recovery_tasks', 'owners_by_key_json', "TEXT NOT NULL DEFAULT '[]'")
     this.ensureColumn('shulker_repack_recovery', 'reservation_context_json', "TEXT NOT NULL DEFAULT '{}'")
     this.transaction(() => {
       const mismatchAdjustmentAdded = !this.db.prepare('PRAGMA table_info(inventory_mismatches)').all().some(column => column.name === 'balance_adjusted')
@@ -519,6 +634,9 @@ class StoreDb {
       : 'DELETE FROM inventory_reservations').run().changes
     if (staleReservations) console.log(`Released ${staleReservations} stale inventory reservation(s) from the previous process`)
 
+    // 人工分配好的格子账是切换依据；旧 balances 和缓存 chest_slots 都不能反向改写归属。
+    this.ensureSlotLedgerReady()
+
     for (const username of this.config.admins || []) {
       this.addAdmin(username)
     }
@@ -540,7 +658,7 @@ class StoreDb {
     this.catalog = catalog
     // A durable craft journal refers to exact itemKeys. Do not migrate those
     // identities underneath an interrupted operation during process startup.
-    if (this.hasPendingCraft() || this.hasPendingPacking()) {
+    if (this.hasPendingCraft() || this.hasPendingPacking() || this.hasPendingSlotLedger()) {
       this.catalogMigrationDeferred = true
       return { deferred: true }
     }
@@ -612,7 +730,7 @@ class StoreDb {
   }
 
   runDeferredMigrations () {
-    if (this.hasPendingCraft() || this.hasPendingPacking()) {
+    if (this.hasPendingCraft() || this.hasPendingPacking() || this.hasPendingSlotLedger()) {
       return { deferred: this.catalogMigrationDeferred || this.offlineIdentityMergeDeferred }
     }
     const result = {}
@@ -687,14 +805,9 @@ class StoreDb {
     this.transaction(() => {
       this.db.prepare('DELETE FROM shulker_contents').run()
 
-      const insertBalance = this.db.prepare(`
-        INSERT INTO balances (owner_uuid, item_key, amount)
-        VALUES (?, ?, ?)
-        ON CONFLICT(owner_uuid, item_key) DO UPDATE SET
-          amount = balances.amount + excluded.amount
-      `)
       const oldBalances = this.db.prepare('SELECT owner_uuid AS ownerUuid, amount FROM balances WHERE item_key = ?')
-      const deleteOldBalances = this.db.prepare('DELETE FROM balances WHERE item_key = ?')
+      // 账面是格子账的汇总：格子账和无着账换了物品键，balances 由触发器自动跟着并账。
+      const updateLedgerKeys = this.db.prepare('UPDATE slot_ledger SET item_key = ? WHERE item_key = ?')
       const updateSlots = this.db.prepare('UPDATE chest_slots SET item_key = ? WHERE item_key = ?')
       const updatePendingRepack = this.db.prepare('UPDATE shulker_repack_recovery SET old_box_item_key = ? WHERE old_box_item_key = ?')
       const oldAccountedResiduals = this.db.prepare('SELECT bot_id AS botId, amount FROM accounted_residuals WHERE item_key = ?')
@@ -745,11 +858,9 @@ class StoreDb {
       for (const move of moves) {
         this.upsertItem(move.canonical, { indexShulker: false })
 
-        for (const balance of oldBalances.all(move.old.itemKey)) {
-          insertBalance.run(balance.ownerUuid, move.canonical.itemKey, balance.amount)
-          mergedBalances++
-        }
-        deleteOldBalances.run(move.old.itemKey)
+        for (const balance of oldBalances.all(move.old.itemKey)) mergedBalances++
+        updateLedgerKeys.run(move.canonical.itemKey, move.old.itemKey)
+        this.moveUnlocatedItemKey(move.old.itemKey, move.canonical.itemKey)
         updateSlots.run(move.canonical.itemKey, move.old.itemKey)
         updatePendingRepack.run(move.canonical.itemKey, move.old.itemKey)
         for (const residual of oldAccountedResiduals.all(move.old.itemKey)) {
@@ -797,10 +908,10 @@ class StoreDb {
     this.db.prepare(`
       INSERT INTO bot_recovery_tasks (
         bot_id, type, actor_username, owner_uuid, owner_username, owner_scope,
-        vault_name, target_username, phase, deduction_key, items_json, updated_at
+        vault_name, target_username, phase, deduction_key, items_json, owners_by_key_json, updated_at
       )
       VALUES (@botId, @type, @actorUsername, @ownerUuid, @ownerUsername, @ownerScope,
-        @vaultName, @targetUsername, @phase, @deductionKey, @itemsJson, CURRENT_TIMESTAMP)
+        @vaultName, @targetUsername, @phase, @deductionKey, @itemsJson, @ownersByKeyJson, CURRENT_TIMESTAMP)
       ON CONFLICT(bot_id) DO UPDATE SET
         type = excluded.type,
         actor_username = excluded.actor_username,
@@ -812,6 +923,7 @@ class StoreDb {
         phase = excluded.phase,
         deduction_key = excluded.deduction_key,
         items_json = excluded.items_json,
+        owners_by_key_json = excluded.owners_by_key_json,
         updated_at = CURRENT_TIMESTAMP
     `).run({
       botId: String(botId || 'legacy'),
@@ -824,7 +936,8 @@ class StoreDb {
       targetUsername: String(task.targetUsername || ''),
       phase: String(task.phase || ''),
       deductionKey: String(task.deductionKey || ''),
-      itemsJson: JSON.stringify(Array.isArray(task.items) ? task.items : [])
+      itemsJson: JSON.stringify(Array.isArray(task.items) ? task.items : []),
+      ownersByKeyJson: JSON.stringify(task.ownersByKey instanceof Map ? [...task.ownersByKey] : (Array.isArray(task.ownersByKey) ? task.ownersByKey : []))
     })
   }
 
@@ -833,7 +946,8 @@ class StoreDb {
       SELECT type, actor_username AS actorUsername, owner_uuid AS ownerUuid,
              owner_username AS ownerUsername, owner_scope AS ownerScope,
              vault_name AS vaultName, target_username AS targetUsername,
-             phase, deduction_key AS deductionKey, items_json AS itemsJson, created_at AS createdAt, updated_at AS updatedAt
+             phase, deduction_key AS deductionKey, items_json AS itemsJson, owners_by_key_json AS ownersByKeyJson,
+             created_at AS createdAt, updated_at AS updatedAt
       FROM bot_recovery_tasks
       WHERE bot_id = ?
     `).get(String(botId || 'legacy'))
@@ -842,6 +956,10 @@ class StoreDb {
       row.items = JSON.parse(row.itemsJson || '[]')
     } catch {
       row.items = []
+    }
+    row.ownersByKey = JSON.parse(row.ownersByKeyJson || '[]')
+    if (!Array.isArray(row.ownersByKey) || row.ownersByKey.some(entry => !Array.isArray(entry) || entry.length !== 2 || !entry[0] || !entry[1])) {
+      throw new Error('恢复记录的物品归属损坏，请管理员核对。')
     }
     return row
   }
@@ -1137,6 +1255,39 @@ class StoreDb {
     })
   }
 
+  // 逻辑预留仍含机器人手上的物品；它们已从格子余额扣过，不能再扣一次可用库存。
+  // 生成查询而非永久 view，兼容 craft/packing 延迟建表；只认已持久化的 held/转化证据。
+  effectiveInventoryReservationsSql () {
+    const terms = []
+    const joins = []
+    const hasTable = name => this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name)
+    const heldSum = (data, source) => `COALESCE((SELECT SUM(CASE
+      WHEN json_type(h.value, '$.amount') = 'integer' AND json_extract(h.value, '$.amount') > 0
+      THEN json_extract(h.value, '$.amount') ELSE 0 END)
+      FROM json_each(${data}, '${source}') h WHERE json_extract(h.value, '$.itemKey') = r0.item_key), 0)`
+    if (hasTable('craft_operations')) {
+      joins.push("LEFT JOIN craft_operations ec ON ec.id = r0.reservation_id AND ec.state NOT IN ('completed', 'complete', 'failed') AND json_valid(ec.data_json) AND json_valid(ec.owner_json) AND json_extract(ec.owner_json, '$.uuid') = r0.owner_uuid")
+      // During a return, held may still be the pre-deposit backpack while the
+      // physical slots have already been credited and await verification.
+      // Keep the full reservation until the journal confirms the return.
+      terms.push(`CASE WHEN ec.phase = 'storing' OR json_extract(ec.data_json, '$.returning') = 1
+        OR json_extract(ec.data_json, '$.recoveryPhase') = 'storing'
+        OR json_extract(ec.data_json, '$.recoveryIntent.phase') = 'storing' THEN 0
+        ELSE ${heldSum("COALESCE(ec.data_json, '{}')", '$.held')} END`)
+    }
+    if (hasTable('packing_operations')) {
+      joins.push("LEFT JOIN packing_operations ep ON ep.id = r0.reservation_id AND ep.state NOT IN ('completed', 'failed') AND json_valid(ep.data_json) AND json_valid(ep.owner_json) AND json_extract(ep.owner_json, '$.uuid') = r0.owner_uuid")
+      const data = "COALESCE(ep.data_json, '{}')"
+      terms.push(`CASE WHEN json_type(${data}, '$.storedProof') = 'object' THEN 0
+        WHEN json_type(${data}, '$.product') = 'object' OR COALESCE(json_array_length(${data}, '$.packedInputs'), 0) > 0
+        THEN ${heldSum(data, '$.withdrawalProof.withdrawn')}
+        ELSE ${heldSum(data, '$.held')} END`)
+    }
+    return `(SELECT r0.reservation_id, r0.owner_uuid, r0.item_key,
+      MAX(0, r0.amount - (${terms.length ? terms.join(' + ') : '0'})) AS amount
+      FROM inventory_reservations r0 ${joins.join(' ')})`
+  }
+
   reserveInventory (reservationId, items) {
     const grouped = new Map()
     for (const item of items || []) {
@@ -1155,7 +1306,7 @@ class StoreDb {
         const row = this.db.prepare(`
           SELECT b.amount - COALESCE(SUM(r.amount), 0) AS available
           FROM balances b
-          LEFT JOIN inventory_reservations r
+          LEFT JOIN ${this.effectiveInventoryReservationsSql()} r
             ON r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key
           WHERE b.owner_uuid = ? AND b.item_key = ?
           GROUP BY b.owner_uuid, b.item_key
@@ -1181,7 +1332,7 @@ class StoreDb {
       : this.db.prepare('SELECT 1 FROM inventory_reservations WHERE reservation_id = ? LIMIT 1').get(id))
   }
 
-  adjustInventoryReservation (reservationId, ownerUuid, itemKey, delta) {
+  adjustInventoryReservation (reservationId, ownerUuid, itemKey, delta, { inInventory = false } = {}) {
     const id = String(reservationId || '')
     const owner = String(ownerUuid || '')
     const key = String(itemKey || '')
@@ -1189,11 +1340,21 @@ class StoreDb {
     if (!id || !owner || !key || !Number.isSafeInteger(change) || change === 0) {
       throw new Error('invalid inventory reservation adjustment')
     }
+    if (inInventory) {
+      const operation = id.startsWith('craft:') && this.db.prepare(`
+        SELECT owner_json AS ownerJson FROM craft_operations
+        WHERE id = ? AND state NOT IN ('completed', 'complete', 'failed')
+      `).get(id)
+      if (!operation || JSON.parse(operation.ownerJson).uuid !== owner) {
+        throw new Error('held craft reservation requires its active owner operation')
+      }
+    }
     const row = this.db.prepare(`
       SELECT amount FROM inventory_reservations
       WHERE reservation_id = ? AND owner_uuid = ? AND item_key = ?
     `).get(id, owner, key)
     const next = Number(row?.amount || 0) + change
+    if (!Number.isSafeInteger(next)) throw new Error('inventory reservation amount exceeds safe integer range')
     if (next < 0) throw new Error(`inventory reservation would become negative: ${key}`)
     if (next === 0) {
       this.db.prepare(`
@@ -1202,11 +1363,11 @@ class StoreDb {
       `).run(id, owner, key)
       return 0
     }
-    if (change > 0) {
+    if (change > 0 && !inInventory) {
       const available = this.db.prepare(`
         SELECT b.amount - COALESCE(SUM(r.amount), 0) AS available
         FROM balances b
-        LEFT JOIN inventory_reservations r
+        LEFT JOIN ${this.effectiveInventoryReservationsSql()} r
           ON r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key
         WHERE b.owner_uuid = ? AND b.item_key = ?
         GROUP BY b.owner_uuid, b.item_key
@@ -1319,8 +1480,9 @@ class StoreDb {
   }
 
   consumeInventoryReservation (reservationId, ownerUuid, items) {
+    // 格子账下预留只是「别被别的任务重复规划」的标记：东西取出那一刻账本已经跟着实物扣了，
+    // 消耗预留只需要释放，不再动账面。
     this.transaction(() => {
-      for (const item of items || []) this.adjustBalance(ownerUuid, item.itemKey, -Number(item.amount || 0))
       this.releaseInventoryReservation(reservationId)
     })
   }
@@ -1909,7 +2071,7 @@ class StoreDb {
   autoMergeOfflineIdentities ({ throwOnError = false } = {}) {
     // A durable craft operation owns exact owner/item-key rows until it
     // finishes. Startup identity migration must wait for that journal too.
-    if (this.hasPendingCraft() || this.hasPendingPacking()) {
+    if (this.hasPendingCraft() || this.hasPendingPacking() || this.hasPendingSlotLedger()) {
       this.offlineIdentityMergeDeferred = true
       return []
     }
@@ -1962,17 +2124,11 @@ class StoreDb {
     return this.transaction(() => {
       const before = { primary: countRows(primary), secondary: countRows(secondary) }
 
-      // 1. 账本：secondary 的余额并入 primary，同种物品数量相加。
+      // 1. 账本：secondary 的格子账和无着账并入 primary（格子只换主人；无着账同种物品数量相加）。
       for (const row of this.db.prepare('SELECT item_key AS itemKey, amount FROM balances WHERE owner_uuid = ?').all(secondary)) {
-        const current = this.getBalance(primary, row.itemKey)
-        this.db.prepare(`
-          INSERT INTO balances (owner_uuid, item_key, amount)
-          VALUES (?, ?, ?)
-          ON CONFLICT(owner_uuid, item_key) DO UPDATE SET amount = excluded.amount
-        `).run(primary, row.itemKey, current + row.amount)
         if (row.amount > 0) mergedItems.push({ itemKey: row.itemKey, amount: row.amount })
       }
-      this.db.prepare('DELETE FROM balances WHERE owner_uuid = ?').run(secondary)
+      this.moveOwnerLedger(secondary, primary)
 
       // 2. 两个都创建了个人仓库时留 primary 的（旧数据历史更久）。
       if (this.hasPersonalWarehouse(primary) && this.hasPersonalWarehouse(secondary)) {
@@ -2705,8 +2861,8 @@ class StoreDb {
     const items = this.getOwnerBalances(ownerUuid)
     const totalAmount = items.reduce((sum, item) => sum + Number(item.amount || 0), 0)
     this.transaction(() => {
-      for (const item of items) this.adjustBalance(this.momoOwner, item.itemKey, Number(item.amount || 0))
-      this.db.prepare('DELETE FROM balances WHERE owner_uuid = ?').run(ownerUuid)
+      // 格子账下是整批换主：格子只改主人、无着账并入 momo，balances 由触发器自动跟着变。
+      this.moveOwnerLedger(ownerUuid, this.momoOwner)
       const message = `admin=${adminUsername}; deletedOwner=${ownerUuid}; warehouseType=${warehouseType}`
       this.addTransaction('warehouse_delete_transfer_out', 'ok', ownerUuid, ownerUsername, items, `${message}; to=${this.momoOwner}`)
       this.addTransaction('warehouse_delete_transfer_in', 'ok', this.momoOwner, 'momo', items, `${message}; from=${ownerUuid}`)
@@ -2762,7 +2918,7 @@ class StoreDb {
         SELECT ?, ?, creator_uuid, creator_username, created_at FROM custom_warehouses WHERE name_lower = ?
       `).run(nextLower, nextName, warehouse.nameLower)
       this.db.prepare('UPDATE custom_warehouse_members SET warehouse_name_lower = ? WHERE warehouse_name_lower = ?').run(nextLower, warehouse.nameLower)
-      this.db.prepare('UPDATE balances SET owner_uuid = ? WHERE owner_uuid = ?').run(newOwner, oldOwner)
+      this.moveOwnerLedger(oldOwner, newOwner)
       this.db.prepare('UPDATE player_quotas SET owner_uuid = ? WHERE owner_uuid = ?').run(newOwner, oldOwner)
       this.db.prepare('UPDATE warehouse_feature_settings SET owner_uuid = ? WHERE owner_uuid = ?').run(newOwner, oldOwner)
       this.db.prepare('UPDATE warehouse_subscriptions SET owner_uuid = ? WHERE owner_uuid = ?').run(newOwner, oldOwner)
@@ -2894,100 +3050,40 @@ class StoreDb {
         )
         if (!result.changes) continue
         applied = true
-        for (const item of items) {
-          const stored = this.getItemByKey(item.itemKey)
-          const complete = { ...stored, ...item, itemId: item.itemId || stored?.itemId, displayName: item.displayName || stored?.displayName, nbtJson: item.nbtJson ?? stored?.nbtJson, metaJson: item.metaJson ?? stored?.metaJson }
-          if (!complete.itemId || !complete.displayName || complete.nbtJson === undefined || complete.metaJson === undefined) {
-            throw new Error(`扣账物品记录不完整：${item.itemKey}`)
-          }
-          this.upsertItem(complete)
-          // 扣减按当前余额钳制：极端场景（如 Web 管理扣减与任务预留撞车）下
-          // 账面可能不足以覆盖交付。物品已经交付给玩家，回滚整个扣账事务只会
-          // 让"有交付无扣账"无迹可查——按现有余额扣减，缺额登记异常留痕。
-          const amount = Number(item.amount || 0)
-          const balance = this.getBalance(ownerUuid, item.itemKey)
-          const deducted = Math.min(balance, amount)
-          if (deducted < amount) {
-            console.warn(`[withdraw-deduction] 账面余额不足：owner=${ownerUuid} item=${item.itemKey} 需扣=${amount} 实有=${balance}`)
-            this.addInventoryMismatch(
-              'missing',
-              ownerUuid,
-              username,
-              complete,
-              amount - deducted,
-              `取货扣账时账面余额不足：需扣 ${amount}，实有 ${balance}，已按 ${deducted} 扣减；缺额留痕待管理员复核。`
-            )
-          }
-          if (deducted > 0) this.adjustBalance(ownerUuid, item.itemKey, -deducted)
-        }
+        // 格子账下账目在东西取出那一刻就已跟着实物扣掉了，这里只留取货流水（幂等键防重复记）。
       }
       return { applied }
     })
   }
 
-  // 取货任务确认的缺失（现场搜桶/换桶重试后仍未取到的部分）当场修账：
-  // 归属精确到该任务的 owner，比 !同步 的按比例估算更可靠。扣减按余额钳制，
-  // 写 sync_deduct 流水与 missing 异常留痕（同 owner+item 已有 open 异常时不重复登记）。
+  // 现场报告不等于账本已经扣掉：只有可靠整桶回读的格子差额能记录 balance_adjusted。
   deductConfirmedMissing (ownerUuid, username, items, notePrefix = '取货时确认缺失') {
     if (!ownerUuid || !Array.isArray(items) || !items.length) return []
-    const results = []
-    this.db.transaction(() => {
+    return this.transaction(() => {
+      const results = []
       for (const item of items) {
         const amount = Number(item.amount || 0)
-        if (amount <= 0) continue
-        const stored = this.getItemByKey(item.itemKey)
-        const complete = { ...stored, ...item }
+        if (!Number.isSafeInteger(amount) || amount <= 0) continue
+        const complete = { ...this.getItemByKey(item.itemKey), ...item }
         if (!complete.itemId || !complete.displayName) continue
-        const balance = this.getBalance(ownerUuid, item.itemKey)
-        const deducted = Math.min(balance, amount)
-        if (deducted > 0) {
-          this.adjustBalance(ownerUuid, item.itemKey, -deducted)
-          this.addTransaction(
-            'sync_deduct',
-            'ok',
-            ownerUuid,
-            username,
-            [{ ...complete, amount: deducted }],
-            `${notePrefix}; requested=${amount}; deducted=${deducted}`
-          )
-        }
-        if (typeof this.hasOpenInventoryMismatch !== 'function' ||
-            !this.hasOpenInventoryMismatch(ownerUuid, item.itemKey)) {
-          this.addInventoryMismatch(
-            'missing',
-            ownerUuid,
-            username,
-            complete,
-            amount,
-            `${notePrefix}：账面需修正 ${amount}，已自动扣除 ${deducted}${deducted < amount ? `（账面仅剩 ${deducted}）` : ''}；账本已与实物同步，留痕待管理员复核。`,
-            deducted
-          )
-        }
-        results.push({ itemKey: item.itemKey, requested: amount, deducted })
+        const covered = Number(this.db.prepare(`SELECT COALESCE(SUM(amount), 0) AS amount FROM inventory_mismatches
+          WHERE status = 'open' AND kind = 'missing' AND owner_uuid = ? AND item_key = ?`).get(ownerUuid, item.itemKey).amount)
+        if (covered < amount) this.accumulateInventoryMismatch(
+          'missing', ownerUuid, username, complete, amount - covered,
+          `${notePrefix}：现场未找到 x${amount}，本次报告未额外扣账；已定位部分以可靠整桶回读为准，剩余待管理员复核。`, 0
+        )
+        results.push({ itemKey: item.itemKey, requested: amount, deducted: 0 })
       }
-    })()
-    return results
+      return results
+    })
   }
 
   // 取货时发现目标木桶实物多于记录：多出部分归属未知，与 !同步 的 extra 语义
   // 一致——划入 momo 并登记 extra 异常，供管理员在 Web 页转移给正确归属。
   creditExtraToMomo (item, amount, note = '') {
-    const extra = Number(amount || 0)
-    if (extra <= 0 || !item?.itemKey) return null
-    return this.db.transaction(() => {
-      this.upsertItem(item)
-      this.adjustBalance(this.momoOwner, item.itemKey, extra)
-      this.addTransaction('sync', 'ok', this.momoOwner, 'momo', [{ ...item, amount: extra }], note || `barrel_extra; key=${item.itemKey}; amount=${extra}`)
-      this.addInventoryMismatch(
-        'extra',
-        this.momoOwner,
-        'momo',
-        item,
-        extra,
-        `取货时发现目标木桶实物比记录多 ${extra} 个，已划入 momo；请在 Web 管理页库存异常中转移给正确归属。`
-      )
-      return { itemKey: item.itemKey, amount: extra }
-    })()
+    // 格子账下不需要再划：实物比格子账多的那一刻，引擎刷新桶记录时已经把多出来的记到
+    // 格子主人名下（格子原本空着就兜底给 momo 并登记异常）。保留空实现兼容旧调用。
+    return null
   }
 
   addTransaction (type, status, playerUuid, username, items, message = '') {
@@ -3192,6 +3288,7 @@ class StoreDb {
   // 会改写恢复记录引用的 item_key/身份结构，属于低频高危操作，保持全库阻断
   //（旧行为不变）。玩家业务（存/取/同步）走 assertNoPendingCraft 的机器人锁。
   assertNoPendingCraftStrict (allowedOperationId = '') {
+    if (this.hasPendingSlotLedger()) throw new Error('存在未确认的木桶操作，请先可靠回读恢复，暂不能迁移物品键或归属。')
     if (!this.hasPendingCraft()) return
     if (allowedOperationId && !this.db.prepare("SELECT 1 FROM craft_operations WHERE state NOT IN ('completed','complete','failed') AND id <> ? LIMIT 1").get(String(allowedOperationId))) return
     const owners = this.pendingCraftBotIds().filter(Boolean)
@@ -3219,22 +3316,35 @@ class StoreDb {
     // 其他机器人在途：放行。预留行挡住跨领，对账剔除在途键。
   }
 
+  // 管理员加账是无着账；减账先注销无着账，剩余只能把正好对应的整格划给 momo。
+  // momo 自己的实物格不能通过减账删除，否则会出现有实物却没有主人的格子。
   adjustBalance (ownerUuid, itemKey, delta) {
     this.assertNoPendingCraft(this.transactionContext.getStore()?.craftOperationId || '')
-    const current = this.getBalance(ownerUuid, itemKey)
-    const next = current + delta
-    if (next < 0) {
-      // 玩家可读的账实不符提示：带物品名与缺口，别把内部英文原文甩给玩家。
-      const item = this.getItemByKey(itemKey)
-      const name = item?.displayName || `…${String(itemKey).slice(-6)}`
-      throw new Error(`账实不符：「${name}」在 ${ownerUuid} 账面只有 ${current} 个，不够扣 ${-delta} 个（差 ${-next} 个）。已中止并保留原账，请联系管理员核对归属。`)
-    }
-    this.db.prepare(`
-      INSERT INTO balances (owner_uuid, item_key, amount)
-      VALUES (?, ?, ?)
-      ON CONFLICT(owner_uuid, item_key) DO UPDATE SET amount = excluded.amount
-    `).run(ownerUuid, itemKey, next)
-    return next
+    const change = Number(delta)
+    if (!Number.isSafeInteger(change)) throw new Error('账面调整数量必须是安全整数。')
+    return this.transaction(() => {
+      const current = this.getBalance(ownerUuid, itemKey)
+      if (change === 0) return current
+      if (change > 0) {
+        this.adjustUnlocated(ownerUuid, itemKey, change)
+        return this.getBalance(ownerUuid, itemKey)
+      }
+      const need = -change
+      if (current < need) {
+        const item = this.getItemByKey(itemKey)
+        const name = item?.displayName || `…${String(itemKey).slice(-6)}`
+        throw new Error(`账实不符：「${name}」在 ${ownerUuid} 账面只有 ${current} 个，不够扣 ${need} 个（差 ${need - current} 个）。已中止并保留原账，请联系管理员核对归属。`)
+      }
+      if (ownerUuid === this.momoOwner) {
+        if (this.getUnlocatedAmount(ownerUuid, itemKey) < need) throw new Error('momo 的已定位实物不能直接减账，请先核对木桶实物或转移整格归属；原账未改。')
+        this.adjustUnlocated(ownerUuid, itemKey, -need)
+      } else {
+        const moved = this.transferBalance(ownerUuid, this.momoOwner, itemKey, need)
+        // 划来的无着账属于注销，不是送给 momo 的另一笔索取权。
+        if (moved.unlocated) this.adjustUnlocated(this.momoOwner, itemKey, -moved.unlocated)
+      }
+      return this.getBalance(ownerUuid, itemKey)
+    })
   }
 
   addBalanceItems (ownerUuid, items) {
@@ -3285,27 +3395,29 @@ class StoreDb {
     }
 
     this.upsertItem(newBoxItem)
-    this.adjustBalance(ownerUuid, oldBoxItemKey, -1)
-    this.adjustBalance(ownerUuid, newBoxItem.itemKey, 1)
     for (const item of extracted) {
+      if (!Number.isSafeInteger(Number(item.amount)) || Number(item.amount) <= 0) throw new Error('invalid extracted craft item amount')
       this.upsertItem(item)
-      this.adjustBalance(ownerUuid, item.itemKey, Number(item.amount || 0))
     }
-    // 仍在持有的预留必须完整转移：拆出的物品 +N，合成取料再加上拆后余盒 +1。逐行跳过
-    // 缺失会让拆出的物品对其他任务显示为可用，也会让同一合成单的下一批取料找不到源盒。
+    // 格子账下这里不动账面：旧盒子离开格子，在取盒那一刻账本就已跟着实物扣了；
+    // 拆完的盒子放回桶里，落地时自动记回主人名下；拆出来的东西在机器人手上、不在任何格里，
+    // 送到玩家手里或回库落地时才由实物决定账目。这里只整理预留和流水。
     if (reservationId && this.hasInventoryReservation(reservationId)) {
       // 普通取货回退到同所有者的其他同内容盒时，任务预留的是计划源盒，没有这一行可扣。
-      // 合成取料只能用本单预留的源盒，缺行照常抛错回滚。
       const unreservedFallbackBox = reservationContext?.sourceBox !== true &&
         !this.hasInventoryReservation(reservationId, oldBoxItemKey)
       if (!unreservedFallbackBox) {
         this.adjustInventoryReservation(reservationId, ownerUuid, oldBoxItemKey, -1)
       }
-      for (const item of extracted) {
-        this.adjustInventoryReservation(reservationId, ownerUuid, item.itemKey, Number(item.amount || 0))
-      }
       if (reservationContext?.sourceBox === true) {
-        this.adjustInventoryReservation(reservationId, ownerUuid, newBoxItem.itemKey, 1)
+        // 合成取料：拆后的盒子还是本单的源盒，预留从旧指纹换到新指纹。
+        // 盒子可能还在机器人手上（中断恢复），所以直接改预留行，不做余额校验。
+        this.adjustInventoryReservation(reservationId, ownerUuid, newBoxItem.itemKey, 1, { inInventory: true })
+        for (const item of extracted) {
+          // These inputs are physically held, not a new deposit. Their logical
+          // reservation is required by conversion settlement and recovery.
+          this.adjustInventoryReservation(reservationId, ownerUuid, item.itemKey, Number(item.amount), { inInventory: true })
+        }
         this.recordCraftBoxSourceChange(reservationId, ownerUuid, oldBoxItemKey, newBoxItem.itemKey)
         this.rebaseCraftExtraction(reservationId, ownerUuid, oldBoxItemKey, newBoxItem, extracted)
       }
@@ -3370,14 +3482,14 @@ class StoreDb {
   getOwnerItemsByItemId (ownerUuid, itemId) {
     return this.db.prepare(`
       SELECT b.owner_uuid AS ownerUuid, b.item_key AS itemKey,
-             b.amount - COALESCE((SELECT SUM(r.amount) FROM inventory_reservations r
+             b.amount - COALESCE((SELECT SUM(r.amount) FROM ${this.effectiveInventoryReservationsSql()} r
                WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) AS amount,
              i.item_id AS itemId, i.display_name AS displayName,
              i.nbt_json AS nbtJson, i.meta_json AS metaJson
       FROM balances b
       JOIN items i ON i.item_key = b.item_key
       WHERE b.owner_uuid = ? AND i.item_id = ?
-        AND b.amount - COALESCE((SELECT SUM(r.amount) FROM inventory_reservations r
+        AND b.amount - COALESCE((SELECT SUM(r.amount) FROM ${this.effectiveInventoryReservationsSql()} r
           WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) > 0
       ORDER BY i.nbt_json = '' DESC, i.created_at ASC
     `).all(ownerUuid, itemId)
@@ -3386,14 +3498,14 @@ class StoreDb {
   getOwnerItemsByItemKey (ownerUuid, itemKey) {
     return this.db.prepare(`
       SELECT b.owner_uuid AS ownerUuid, b.item_key AS itemKey,
-             b.amount - COALESCE((SELECT SUM(r.amount) FROM inventory_reservations r
+             b.amount - COALESCE((SELECT SUM(r.amount) FROM ${this.effectiveInventoryReservationsSql()} r
                WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) AS amount,
              i.item_id AS itemId, i.display_name AS displayName,
              i.nbt_json AS nbtJson, i.meta_json AS metaJson
       FROM balances b
       JOIN items i ON i.item_key = b.item_key
       WHERE b.owner_uuid = ? AND i.item_key = ?
-        AND b.amount - COALESCE((SELECT SUM(r.amount) FROM inventory_reservations r
+        AND b.amount - COALESCE((SELECT SUM(r.amount) FROM ${this.effectiveInventoryReservationsSql()} r
           WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) > 0
       ORDER BY i.created_at ASC
     `).all(ownerUuid, itemKey)
@@ -3404,13 +3516,13 @@ class StoreDb {
   getCraftAvailableItems (ownerUuid) {
     return this.db.prepare(`
       SELECT b.owner_uuid AS ownerUuid, b.item_key AS itemKey,
-             b.amount - COALESCE((SELECT SUM(r.amount) FROM inventory_reservations r
+             b.amount - COALESCE((SELECT SUM(r.amount) FROM ${this.effectiveInventoryReservationsSql()} r
                WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) AS amount,
              i.item_id AS itemId, i.display_name AS displayName,
              i.nbt_json AS nbtJson, i.meta_json AS metaJson
       FROM balances b JOIN items i ON i.item_key = b.item_key
       WHERE b.owner_uuid = ? AND b.amount - COALESCE((SELECT SUM(r.amount)
-        FROM inventory_reservations r WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) > 0
+        FROM ${this.effectiveInventoryReservationsSql()} r WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) > 0
       ORDER BY i.item_id, i.created_at
     `).all(String(ownerUuid || ''))
   }
@@ -3511,7 +3623,7 @@ class StoreDb {
       SELECT b.owner_uuid AS ownerUuid, i.item_key AS itemKey, i.item_id AS itemId,
              i.display_name AS displayName, i.nbt_json AS nbtJson,
              i.meta_json AS metaJson, b.amount,
-             COALESCE((SELECT SUM(r.amount) FROM inventory_reservations r
+             COALESCE((SELECT SUM(r.amount) FROM ${this.effectiveInventoryReservationsSql()} r
                        WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) AS reserved
       FROM balances b
       JOIN items i ON i.item_key = b.item_key
@@ -3696,7 +3808,7 @@ class StoreDb {
              box.display_name AS shulkerDisplayName,
              box.nbt_json AS shulkerNbtJson,
              box.meta_json AS shulkerMetaJson,
-             b.amount - COALESCE((SELECT SUM(r.amount) FROM inventory_reservations r
+             b.amount - COALESCE((SELECT SUM(r.amount) FROM ${this.effectiveInventoryReservationsSql()} r
                WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) AS shulkerAmount,
              sc.contained_item_id AS containedItemId,
              sc.contained_item_key AS containedItemKey,
@@ -3710,14 +3822,14 @@ class StoreDb {
              (SELECT COALESCE(SUM(all_sc.amount), 0)
               FROM shulker_contents all_sc
               WHERE all_sc.shulker_item_key = sc.shulker_item_key) AS boxContainedAmount,
-             SUM(sc.amount) * (b.amount - COALESCE((SELECT SUM(r.amount) FROM inventory_reservations r
+             SUM(sc.amount) * (b.amount - COALESCE((SELECT SUM(r.amount) FROM ${this.effectiveInventoryReservationsSql()} r
                WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0)) AS totalContainedAmount
       FROM shulker_contents sc
       JOIN balances b ON b.item_key = sc.shulker_item_key
       JOIN items box ON box.item_key = sc.shulker_item_key
       JOIN items contained ON contained.item_key = sc.contained_item_key
       WHERE b.owner_uuid = ?
-        AND b.amount - COALESCE((SELECT SUM(r.amount) FROM inventory_reservations r
+        AND b.amount - COALESCE((SELECT SUM(r.amount) FROM ${this.effectiveInventoryReservationsSql()} r
           WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) > 0
         AND sc.contained_item_id = ?
         AND sc.amount > 0
@@ -3738,7 +3850,7 @@ class StoreDb {
              box.display_name AS shulkerDisplayName,
              box.nbt_json AS shulkerNbtJson,
              box.meta_json AS shulkerMetaJson,
-             b.amount - COALESCE((SELECT SUM(r.amount) FROM inventory_reservations r
+             b.amount - COALESCE((SELECT SUM(r.amount) FROM ${this.effectiveInventoryReservationsSql()} r
                WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) AS shulkerAmount,
              sc.contained_item_id AS containedItemId,
              sc.contained_item_key AS containedItemKey,
@@ -3752,14 +3864,14 @@ class StoreDb {
              (SELECT COALESCE(SUM(all_sc.amount), 0)
               FROM shulker_contents all_sc
               WHERE all_sc.shulker_item_key = sc.shulker_item_key) AS boxContainedAmount,
-             sc.amount * (b.amount - COALESCE((SELECT SUM(r.amount) FROM inventory_reservations r
+             sc.amount * (b.amount - COALESCE((SELECT SUM(r.amount) FROM ${this.effectiveInventoryReservationsSql()} r
                WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0)) AS totalContainedAmount
       FROM shulker_contents sc
       JOIN balances b ON b.item_key = sc.shulker_item_key
       JOIN items box ON box.item_key = sc.shulker_item_key
       JOIN items contained ON contained.item_key = sc.contained_item_key
       WHERE b.owner_uuid = ?
-        AND b.amount - COALESCE((SELECT SUM(r.amount) FROM inventory_reservations r
+        AND b.amount - COALESCE((SELECT SUM(r.amount) FROM ${this.effectiveInventoryReservationsSql()} r
           WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) > 0
         AND sc.contained_item_key = ?
         AND sc.amount > 0
@@ -3783,7 +3895,7 @@ class StoreDb {
              sc.contained_item_id AS itemId,
              sc.amount AS sourceContainedAmountPerBox,
              sc.slot_count AS slotCount,
-             b.amount - COALESCE((SELECT SUM(r.amount) FROM inventory_reservations r
+             b.amount - COALESCE((SELECT SUM(r.amount) FROM ${this.effectiveInventoryReservationsSql()} r
                WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) AS sourceBoxCount,
              contained.display_name AS displayName,
              contained.nbt_json AS nbtJson,
@@ -3795,7 +3907,7 @@ class StoreDb {
       WHERE b.owner_uuid = ?
         AND box.item_id LIKE '%shulker_box'
         AND sc.amount > 0
-        AND b.amount - COALESCE((SELECT SUM(r.amount) FROM inventory_reservations r
+        AND b.amount - COALESCE((SELECT SUM(r.amount) FROM ${this.effectiveInventoryReservationsSql()} r
           WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) > 0
         AND EXISTS (
           SELECT 1 FROM chest_slots cs
@@ -3852,20 +3964,20 @@ class StoreDb {
              box.display_name AS shulkerDisplayName,
              box.nbt_json AS shulkerNbtJson,
              box.meta_json AS shulkerMetaJson,
-             b.amount - COALESCE((SELECT SUM(r.amount) FROM inventory_reservations r
+             b.amount - COALESCE((SELECT SUM(r.amount) FROM ${this.effectiveInventoryReservationsSql()} r
                WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) AS shulkerAmount,
              sc.contained_item_id AS containedItemId,
              GROUP_CONCAT(DISTINCT contained.display_name) AS containedDisplayNames,
              SUM(sc.amount) AS containedAmount,
              SUM(sc.slot_count) AS slotCount,
-             SUM(sc.amount) * (b.amount - COALESCE((SELECT SUM(r.amount) FROM inventory_reservations r
+             SUM(sc.amount) * (b.amount - COALESCE((SELECT SUM(r.amount) FROM ${this.effectiveInventoryReservationsSql()} r
                WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0)) AS totalContainedAmount
       FROM shulker_contents sc
       JOIN balances b ON b.item_key = sc.shulker_item_key
       JOIN items box ON box.item_key = sc.shulker_item_key
       JOIN items contained ON contained.item_key = sc.contained_item_key
       WHERE b.owner_uuid = ?
-        AND b.amount - COALESCE((SELECT SUM(r.amount) FROM inventory_reservations r
+        AND b.amount - COALESCE((SELECT SUM(r.amount) FROM ${this.effectiveInventoryReservationsSql()} r
           WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) > 0
         AND sc.amount > 0
         AND (
@@ -4040,6 +4152,7 @@ class StoreDb {
     `).all()
   }
 
+  // 全仓同步前的清空：只清实物记录，格子账留着——随后逐桶重写时引擎要拿格子账当旧状态做对比。
   clearChests () {
     this.transaction(() => {
       this.db.prepare('DELETE FROM chest_slots').run()
@@ -4048,6 +4161,7 @@ class StoreDb {
   }
 
   // 批量移除指定登记（拆除清理）。chest_slots 由外键级联或显式删除。
+  // 桶没了，桶里的东西跟着没了：格子账对应行一并移除，并给主人留缺失异常。
   removeChests (chestIds) {
     if (!chestIds?.length) return
     this.transaction(() => {
@@ -4057,7 +4171,59 @@ class StoreDb {
         deleteSlots.run(chestId)
         deleteChest.run(chestId)
       }
+      this.dropSlotLedgerForChests(chestIds, '木桶已拆除移除登记')
     })
+  }
+
+  // 把某些木桶从格子账里拿掉：主人的东西随桶消失，登记缺失异常留痕。
+  dropSlotLedgerForChests (chestIds, reason = '') {
+    return this.transaction(() => this.dropSlotLedgerForChestsAllowed(chestIds, reason))
+  }
+
+  dropSlotLedgerForChestsAllowed (chestIds, reason = '') {
+    for (const chestId of chestIds || []) {
+      if (this.db.prepare('SELECT 1 FROM slot_ledger_pending WHERE chest_id = ? LIMIT 1').get(chestId)) throw new Error('木桶仍有待确认操作，请先回读恢复再移除登记。')
+    }
+    const itemCache = new Map()
+    for (const chestId of chestIds || []) {
+      const pos = parseChestId(chestId)
+      if (!pos) continue
+      for (const row of this.db.prepare('SELECT slot, owner_uuid AS ownerUuid, item_key AS itemKey, amount FROM slot_ledger WHERE x = ? AND y = ? AND z = ?')
+        .all(pos.x, pos.y, pos.z)) {
+        if (!itemCache.has(row.itemKey)) itemCache.set(row.itemKey, this.getItemByKey(row.itemKey))
+        const item = itemCache.get(row.itemKey)
+        if (item && row.ownerUuid) {
+          this.accumulateInventoryMismatch(
+            'missing',
+            row.ownerUuid,
+            this.getOwnerLabelForMismatch(row.ownerUuid),
+            item,
+            Number(row.amount),
+            `${reason || '木桶移除'}：木桶 ${chestId} 第 ${row.slot} 格的${item.displayName} x${row.amount} 随木桶一起消失，账本已同步；留痕待管理员复核。`,
+            Number(row.amount)
+          )
+        }
+      }
+      this.db.prepare('DELETE FROM slot_ledger WHERE x = ? AND y = ? AND z = ?').run(pos.x, pos.y, pos.z)
+      this.db.prepare('DELETE FROM slot_ledger_temp WHERE x = ? AND y = ? AND z = ?').run(pos.x, pos.y, pos.z)
+    }
+  }
+
+  // 全仓同步重写之后：格子账里还挂着、但已不在登记清单里的木桶（被拆掉）一并清掉；
+  // 临时账里属于未登记木桶的空槽位行也顺手清掉。
+  pruneSlotLedgerForUnregisteredChests () {
+    const ids = this.db.prepare(`
+      SELECT DISTINCT l.x, l.y, l.z FROM slot_ledger l
+      LEFT JOIN chests c ON c.x = l.x AND c.y = l.y AND c.z = l.z
+      WHERE c.chest_id IS NULL
+    `).all().map(row => `${row.x},${row.y},${row.z}`)
+    if (ids.length) this.dropSlotLedgerForChests(ids, '同步后不在登记清单的木桶')
+    this.db.prepare(`
+      DELETE FROM slot_ledger_temp WHERE reason = 'empty' AND NOT EXISTS (
+        SELECT 1 FROM chests c WHERE c.x = slot_ledger_temp.x AND c.y = slot_ledger_temp.y AND c.z = slot_ledger_temp.z
+      )
+    `).run()
+    return ids.length
   }
 
   clearInventoryData () {
@@ -4079,6 +4245,10 @@ class StoreDb {
       this.db.prepare('DELETE FROM shulker_contents').run()
       this.db.prepare('DELETE FROM chest_slots').run()
       this.db.prepare('DELETE FROM chests').run()
+      // 格子账先清（触发器会把 balances 归零），再清剩下的汇总和无着账
+      this.db.prepare('DELETE FROM slot_ledger').run()
+      this.db.prepare('DELETE FROM slot_ledger_temp').run()
+      this.db.prepare('DELETE FROM slot_ledger_unlocated').run()
       this.db.prepare('DELETE FROM balances').run()
       this.db.prepare('DELETE FROM inventory_mismatches').run()
       this.db.prepare('DELETE FROM transactions').run()
@@ -4146,18 +4316,700 @@ class StoreDb {
     return row || null
   }
 
-  replaceChestSlots (chestId, slots) {
-    this.transaction(() => {
+  // ---- 格子级账本核心 ----
+  // 一个木桶的实物记录被整桶改写时，让格子账跟着实物走。所有「桶里的东西变了」都经过这里，
+  // 所以存货、取货、回存、拆盒、合成、装盒、同步都不用各自去改账本。
+  // 旧状态取自格子账自己（slot_ledger / slot_ledger_temp），不看 chest_slots：!同步 会先清空
+  // 实物记录再逐桶重写，拿 chest_slots 当旧状态会把整桶都当成新出现的无主物品。
+  // context：
+  //   cause       'withdraw' | 'deposit' | 'return' | 'craft' | 'packing' | 'shulker' | 'sync' | 'startup' ...
+  //   owner       这次往桶里放东西的主人（存入/回存），新出现或变多的物品记到它名下
+  //   ownerByKey  { [itemKey]: ownerUuid }、ownerBySlot { [slot]: ownerUuid }：更细的主人指定
+  //   takeKeys    [itemKey]：这次流程自己要取的物品，它们的减少由流程自己解释，引擎不登记缺失异常
+  // 返回本次账本变动明细（added / removed / increased / decreased / conflicts）。
+  mergeSlotLedgerContexts (contexts) {
+    const result = {}
+    const takeKeys = new Set()
+    const owners = { ownerByKey: Object.create(null), ownerBySlot: Object.create(null) }
+    const creditClaims = Object.create(null)
+    const claims = new Map()
+    for (const context of contexts) {
+      if (!context || typeof context !== 'object' || Array.isArray(context)) throw new Error('格子账操作上下文无效。')
+      if (context.owner && result.owner && String(context.owner) !== result.owner) throw new Error('同一木桶的待确认主人冲突，请先回读核对。')
+      if (context.owner) result.owner = String(context.owner)
+      if (context.cause) result.cause = String(context.cause)
+      for (const key of context.takeKeys || []) takeKeys.add(String(key))
+      for (const name of ['ownerByKey', 'ownerBySlot']) {
+        const entries = context[name] instanceof Map ? context[name] : Object.entries(context[name] || {})
+        for (const [key, value] of entries) {
+          const owner = String(value || '')
+          if (!owner) continue
+          if (owners[name][key] && owners[name][key] !== owner) throw new Error('待确认物品的主人冲突，请先回读核对。')
+          owners[name][key] = owner
+        }
+      }
+      const credits = Array.isArray(context.creditClaims)
+        ? context.creditClaims
+        : [...(context.creditClaims instanceof Map ? context.creditClaims : Object.entries(context.creditClaims || {}))].map(([itemKey, limit]) => ({ itemKey, limit, ownerUuid: this.slotContentHint(context, -1, itemKey) }))
+      for (const claim of credits) {
+        const limit = Number(claim.limit)
+        if (!claim.ownerUuid || !claim.itemKey || !Number.isSafeInteger(limit) || limit < 0) throw new Error('回存核销数量或归属无效。')
+        const id = JSON.stringify([String(claim.ownerUuid), String(claim.itemKey)])
+        creditClaims[id] = { ownerUuid: String(claim.ownerUuid), itemKey: String(claim.itemKey), limit: Math.max(creditClaims[id]?.limit || 0, limit) }
+      }
+      for (const claim of context.claims || []) {
+        const limit = Number(claim.limit)
+        const slots = new Set((claim.slots || []).map(Number))
+        if (!claim.ownerUuid || !claim.itemKey || !Number.isSafeInteger(limit) || limit < 0 || [...slots].some(slot => !Number.isSafeInteger(slot) || slot < 0)) throw new Error('无着账取货证据无效。')
+        for (const previous of claims.values()) {
+          if (previous.ownerUuid !== String(claim.ownerUuid) && previous.itemKey === String(claim.itemKey) && previous.slots.some(slot => slots.has(slot))) {
+            throw new Error('同一 momo 格子的无着账取货主人冲突，请先回读核对。')
+          }
+        }
+        const id = JSON.stringify([String(claim.ownerUuid), String(claim.itemKey)])
+        const previous = claims.get(id)
+        claims.set(id, { ownerUuid: String(claim.ownerUuid), itemKey: String(claim.itemKey), slots: [...new Set([...(previous?.slots || []), ...slots])], limit: Math.max(previous?.limit || 0, limit) })
+      }
+    }
+    for (const claim of Object.values(creditClaims)) {
+      const hinted = owners.ownerByKey[claim.itemKey] || result.owner
+      if (hinted && hinted !== claim.ownerUuid) throw new Error('回存核销主人与待确认物品主人冲突。')
+    }
+    if (takeKeys.size) result.takeKeys = [...takeKeys]
+    for (const name of ['ownerByKey', 'ownerBySlot']) if (Object.keys(owners[name]).length) result[name] = owners[name]
+    if (Object.keys(creditClaims).length) result.creditClaims = Object.values(creditClaims)
+    if (claims.size) result.claims = [...claims.values()]
+    return result
+  }
+
+  markSlotLedgerPending (chestId, context = {}, botId = this.transactionContext.getStore()?.botId || '') {
+    if (!parseChestId(chestId)) throw new Error('待确认木桶坐标无效。')
+    const id = String(botId || '')
+    return this.transaction(() => {
+      const row = this.db.prepare('SELECT context_json AS contextJson FROM slot_ledger_pending WHERE chest_id = ? AND bot_id = ?').get(chestId, id)
+      const merged = this.mergeSlotLedgerContexts([row ? JSON.parse(row.contextJson) : {}, context])
+      this.db.prepare(`
+        INSERT INTO slot_ledger_pending (chest_id, bot_id, context_json) VALUES (?, ?, ?)
+        ON CONFLICT(chest_id, bot_id) DO UPDATE SET context_json = excluded.context_json
+      `).run(chestId, id, JSON.stringify(merged))
+      return merged
+    })
+  }
+
+  hasPendingSlotLedger () {
+    return Boolean(this.db.prepare('SELECT 1 FROM slot_ledger_pending LIMIT 1').get())
+  }
+
+  listSlotLedgerPending () {
+    return this.db.prepare('SELECT chest_id AS chestId, bot_id AS botId, context_json AS contextJson, created_at AS createdAt FROM slot_ledger_pending ORDER BY created_at, chest_id, bot_id')
+      .all().map(row => ({ chestId: row.chestId, botId: row.botId, context: this.mergeSlotLedgerContexts([JSON.parse(row.contextJson)]), createdAt: row.createdAt }))
+  }
+
+  clearSlotLedgerPending (chestId, botId = this.transactionContext.getStore()?.botId || '') {
+    return this.db.prepare('DELETE FROM slot_ledger_pending WHERE chest_id = ? AND bot_id = ?').run(chestId, String(botId || '')).changes
+  }
+
+  settleSlotLedgerClaims (changes, context) {
+    const remaining = new Map()
+    for (const change of [...changes.removed, ...changes.decreased]) {
+      if (change.ownerUuid !== this.momoOwner) continue
+      const id = JSON.stringify([change.slot, change.itemKey])
+      remaining.set(id, (remaining.get(id) || 0) + change.amount)
+    }
+    for (const claim of context.claims || []) {
+      let left = claim.limit
+      for (const slot of claim.slots) {
+        const id = JSON.stringify([Number(slot), claim.itemKey])
+        const used = Math.min(left, remaining.get(id) || 0)
+        if (!used) continue
+        const consumed = this.consumeUnlocatedClaim(claim.ownerUuid, claim.itemKey, used)
+        left -= consumed
+        remaining.set(id, (remaining.get(id) || 0) - consumed)
+      }
+    }
+    for (const claim of context.creditClaims || []) {
+      let left = claim.limit
+      for (const change of [...changes.added, ...changes.increased]) {
+        if (change.unowned || change.ownerUuid !== claim.ownerUuid || change.itemKey !== claim.itemKey) continue
+        const used = this.consumeUnlocatedClaim(claim.ownerUuid, claim.itemKey, Math.min(left, change.amount))
+        left -= used
+      }
+      changes.creditedClaims ||= []
+      const used = claim.limit - left
+      if (used) changes.creditedClaims.push({ ownerUuid: claim.ownerUuid, itemKey: claim.itemKey, amount: used })
+    }
+  }
+
+  replaceChestSlots (chestId, slots, context = {}) {
+    if (!Array.isArray(slots)) throw new Error('木桶回读必须提供完整槽位数组。')
+    const seen = new Set()
+    for (const slot of slots) {
+      if (!slot?.itemKey || !Number.isSafeInteger(Number(slot.slot)) || Number(slot.slot) < 0 ||
+          !Number.isSafeInteger(Number(slot.amount)) || Number(slot.amount) <= 0 || seen.has(Number(slot.slot))) throw new Error('木桶回读的格位或数量无效。')
+      seen.add(Number(slot.slot))
+    }
+    context = this.mergeSlotLedgerContexts([context])
+    return this.transaction(() => {
+      const changes = { added: [], removed: [], increased: [], decreased: [], conflicts: [], reidentified: [] }
+      const list = Array.isArray(slots) ? slots : []
+      // 先登记物品档案：下面写格子账时物品键要能过外键（第一次出现的新物品）
+      for (const slot of list) this.upsertItem(slot)
+      const pos = parseChestId(chestId)
+      if (pos) {
+        const ledger = new Map(this.db.prepare(`
+          SELECT slot, owner_uuid AS ownerUuid, item_key AS itemKey, amount
+          FROM slot_ledger WHERE x = ? AND y = ? AND z = ?
+        `).all(pos.x, pos.y, pos.z).map(row => [Number(row.slot), row]))
+        const next = new Map()
+        for (const slot of list) {
+          const index = Number(slot?.slot)
+          const amount = Number(slot?.amount)
+          if (!Number.isInteger(index) || !slot?.itemKey || !(amount > 0)) continue
+          next.set(index, { itemKey: String(slot.itemKey), amount })
+        }
+        const removeLedger = this.db.prepare('DELETE FROM slot_ledger WHERE x = ? AND y = ? AND z = ? AND slot = ?')
+        const setLedgerAmount = this.db.prepare('UPDATE slot_ledger SET amount = ?, updated_at = CURRENT_TIMESTAMP WHERE x = ? AND y = ? AND z = ? AND slot = ?')
+        const insertLedger = this.db.prepare('INSERT INTO slot_ledger (x, y, z, slot, owner_uuid, item_key, amount) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        const removeTemp = this.db.prepare('DELETE FROM slot_ledger_temp WHERE x = ? AND y = ? AND z = ? AND slot = ?')
+        const insertTemp = this.db.prepare(`
+          INSERT INTO slot_ledger_temp (x, y, z, slot, item_key, amount, reason, candidate_json)
+          VALUES (?, ?, ?, ?, '', 0, 'empty', '[]')
+          ON CONFLICT(x, y, z, slot) DO UPDATE SET item_key = '', amount = 0, reason = 'empty', candidate_json = '[]'
+        `)
+        const visited = new Set([...ledger.keys(), ...next.keys()])
+        for (const index of visited) {
+          const prev = ledger.get(index) || null
+          const cur = next.get(index) || null
+          if (!cur) {
+            // 格子空了：东西离开了这一格，格子回到临时账的空槽位
+            if (prev) {
+              removeLedger.run(pos.x, pos.y, pos.z, index)
+              changes.removed.push({ slot: index, ownerUuid: prev.ownerUuid, itemKey: prev.itemKey, amount: Number(prev.amount) })
+            }
+            insertTemp.run(pos.x, pos.y, pos.z, index)
+            continue
+          }
+          if (prev && prev.itemKey === cur.itemKey) {
+            if (Number(prev.amount) === cur.amount) continue
+            setLedgerAmount.run(cur.amount, pos.x, pos.y, pos.z, index)
+            const delta = cur.amount - Number(prev.amount)
+            const change = { slot: index, ownerUuid: prev.ownerUuid, itemKey: cur.itemKey, amount: Math.abs(delta) }
+            if (delta < 0) changes.decreased.push(change)
+            else {
+              // 格子里原有的东西变多了：这一格是谁的，多出来的就是谁的
+              const hinted = this.slotContentHint(context, index, cur.itemKey)
+              if (hinted && hinted !== prev.ownerUuid) changes.conflicts.push({ ...change, hintedOwnerUuid: hinted })
+              changes.increased.push(change)
+            }
+            continue
+          }
+          // Same-name server updates retain ownership only at the same slot
+          // with unchanged quantity. Exact keys remain distinct everywhere else.
+          const hinted = this.slotContentHint(context, index, cur.itemKey)
+          if (prev && Number(prev.amount) === cur.amount && (!hinted || hinted === prev.ownerUuid)) {
+            const before = this.getItemByKey(prev.itemKey)
+            const after = this.getItemByKey(cur.itemKey)
+            const manual = this.db.prepare('SELECT 1 FROM items WHERE item_key IN (?, ?) AND display_name_manual = 1').get(prev.itemKey, cur.itemKey)
+            if (!manual && sameSlotName(before, after)) {
+              this.db.prepare('UPDATE slot_ledger SET item_key = ?, updated_at = CURRENT_TIMESTAMP WHERE x = ? AND y = ? AND z = ? AND slot = ?')
+                .run(cur.itemKey, pos.x, pos.y, pos.z, index)
+              changes.reidentified.push({ slot: index, ownerUuid: prev.ownerUuid, oldItemKey: prev.itemKey, itemKey: cur.itemKey, amount: cur.amount })
+              this.addTransaction('item_identity_update', 'ok', prev.ownerUuid, this.getOwnerLabelForMismatch(prev.ownerUuid), [{ ...after, amount: cur.amount }],
+                `同格同名物品更新；chest=${chestId}; slot=${index}; old=${prev.itemKey}; new=${cur.itemKey}; amount=${cur.amount}`)
+              continue
+            }
+          }
+          // 格子里出现了格子账不认识的物品（原来空着，或内容被整个换掉）
+          if (prev) {
+            removeLedger.run(pos.x, pos.y, pos.z, index)
+            changes.removed.push({ slot: index, ownerUuid: prev.ownerUuid, itemKey: prev.itemKey, amount: Number(prev.amount) })
+          }
+          const resolved = this.resolveSlotContentOwner(context, index, cur, prev)
+          insertLedger.run(pos.x, pos.y, pos.z, index, resolved.ownerUuid, cur.itemKey, cur.amount)
+          removeTemp.run(pos.x, pos.y, pos.z, index)
+          changes.added.push({ slot: index, ownerUuid: resolved.ownerUuid, itemKey: cur.itemKey, amount: cur.amount, unowned: resolved.unowned })
+        }
+        // 这个桶里剩下的临时账行只该是空槽位（迁移遗留的争议/无主行到这里就作废了）
+        this.db.prepare("DELETE FROM slot_ledger_temp WHERE x = ? AND y = ? AND z = ? AND reason <> 'empty'").run(pos.x, pos.y, pos.z)
+      }
+
       this.db.prepare('DELETE FROM chest_slots WHERE chest_id = ?').run(chestId)
       const stmt = this.db.prepare(`
         INSERT INTO chest_slots (chest_id, slot, item_key, amount)
         VALUES (?, @slot, @itemKey, @amount)
       `)
-      for (const slot of slots) {
-        this.upsertItem(slot)
-        stmt.run(chestId, slot)
+      for (const slot of list) stmt.run(chestId, slot)
+      this.settleSlotLedgerClaims(changes, context)
+      this.recordSlotLedgerAnomalies(chestId, changes, context)
+      return changes
+    })
+  }
+
+  slotContentHint (context, slot, itemKey) {
+    if (!context || typeof context !== 'object') return ''
+    for (const [source, key] of [[context.ownerBySlot, slot], [context.ownerByKey, itemKey]]) {
+      if (!source) continue
+      const value = typeof source.get === 'function' ? source.get(key) : source[key]
+      if (value) return String(value)
+    }
+    return context.owner ? String(context.owner) : ''
+  }
+
+  // 只有明确归属证据能给新增物品定主，不能按别人的无着账或同格盒子猜测归属。
+  resolveSlotContentOwner (context, slot, content, prev) {
+    const hinted = this.slotContentHint(context, slot, content.itemKey)
+    if (hinted) return { ownerUuid: hinted, unowned: false }
+    return { ownerUuid: this.momoOwner, unowned: true }
+  }
+
+  // 格子账跟着实物走之后，没人解释的变化要有迹可查：格子里的东西少了 → 登记缺失异常；
+  // 无主物品兜底给了 momo → 登记多余异常。取货流程自己解释的减少（takeKeys）不重复登记。
+  recordSlotLedgerAnomalies (chestId, changes, context = {}) {
+    const takeKeys = new Set(Array.isArray(context.takeKeys) ? context.takeKeys : [])
+    const itemCache = new Map()
+    const itemOf = itemKey => {
+      if (!itemCache.has(itemKey)) itemCache.set(itemKey, this.getItemByKey(itemKey))
+      return itemCache.get(itemKey)
+    }
+    const cause = String(context.cause || 'refresh')
+    for (const change of [...changes.removed, ...changes.decreased]) {
+      if (takeKeys.has(change.itemKey) || !change.ownerUuid || !(change.amount > 0)) continue
+      const item = itemOf(change.itemKey)
+      if (!item) continue
+      this.accumulateInventoryMismatch(
+        'missing',
+        change.ownerUuid,
+        this.getOwnerLabelForMismatch(change.ownerUuid),
+        item,
+        change.amount,
+        `格子账跟随实物：木桶 ${chestId} 第 ${change.slot} 格的${item.displayName}少了 ${change.amount} 个（${cause}），已按实物同步；留痕待管理员复核。`,
+        change.amount
+      )
+    }
+    for (const change of changes.added) {
+      if (!change.unowned || !(change.amount > 0)) continue
+      const item = itemOf(change.itemKey)
+      if (!item) continue
+      this.accumulateInventoryMismatch(
+        'extra',
+        this.momoOwner,
+        'momo',
+        item,
+        change.amount,
+        `格子账跟随实物：木桶 ${chestId} 第 ${change.slot} 格出现了 ${change.amount} 个${item.displayName}，没有指定主人（${cause}），已划入 momo；请在 Web 管理页库存异常中转移给正确归属。`,
+        change.amount
+      )
+    }
+  }
+
+  // ---- 无着账：账上有、但不指着某个格子 ----
+  getUnlocatedAmount (ownerUuid, itemKey) {
+    const row = this.db.prepare('SELECT amount FROM slot_ledger_unlocated WHERE owner_uuid = ? AND item_key = ?')
+      .get(String(ownerUuid || ''), String(itemKey || ''))
+    return Number(row?.amount || 0)
+  }
+
+  // 无着账加减与汇总触发器一起原子提交；不接受小数/溢出或静默失败。
+  adjustUnlocated (ownerUuid, itemKey, delta) {
+    const owner = String(ownerUuid || '')
+    const key = String(itemKey || '')
+    const change = Number(delta)
+    if (!owner || !key) throw new Error('无着账缺少主人或物品。')
+    if (!Number.isSafeInteger(change)) throw new Error('无着账调整数量必须是安全整数。')
+    return this.transaction(() => {
+      const current = this.getUnlocatedAmount(owner, key)
+      const next = current + change
+      const summary = this.getBalance(owner, key) + change
+      if (!Number.isSafeInteger(next) || !Number.isSafeInteger(summary)) throw new Error('无着账数量超出安全整数范围。')
+      if (next < 0) throw new Error(`无着账不够扣：${this.ownerLabel(owner)} ${key}`)
+      if (change === 0) return current
+      if (next === 0) {
+        this.db.prepare('DELETE FROM slot_ledger_unlocated WHERE owner_uuid = ? AND item_key = ?').run(owner, key)
+      } else {
+        this.db.prepare(`
+          INSERT INTO slot_ledger_unlocated (owner_uuid, item_key, amount)
+          VALUES (?, ?, ?)
+          ON CONFLICT(owner_uuid, item_key) DO UPDATE SET amount = excluded.amount, updated_at = CURRENT_TIMESTAMP
+        `).run(owner, key, next)
+      }
+      return next
+    })
+  }
+
+  consumeUnlocatedClaim (ownerUuid, itemKey, amount) {
+    const requested = Number(amount)
+    if (!Number.isSafeInteger(requested) || requested < 0) throw new Error('无着账核销数量必须是非负安全整数。')
+    return this.transaction(() => {
+      const used = Math.min(requested, this.getUnlocatedAmount(ownerUuid, itemKey))
+      if (used > 0) this.adjustUnlocated(ownerUuid, itemKey, -used)
+      return used
+    })
+  }
+
+  moveUnlocatedItemKey (oldItemKey, newItemKey) {
+    if (!oldItemKey || oldItemKey === newItemKey) return
+    return this.transaction(() => {
+      const rows = this.db.prepare('SELECT owner_uuid AS ownerUuid, amount FROM slot_ledger_unlocated WHERE item_key = ?').all(oldItemKey)
+      for (const row of rows) {
+        this.adjustUnlocated(row.ownerUuid, oldItemKey, -Number(row.amount))
+        this.adjustUnlocated(row.ownerUuid, newItemKey, Number(row.amount))
       }
     })
+  }
+
+  moveOwnerLedger (fromOwnerUuid, toOwnerUuid) {
+    const from = String(fromOwnerUuid || '')
+    const to = String(toOwnerUuid || '')
+    if (!from || !to) throw new Error('归属变更缺少主人。')
+    if (from === to) return
+    return this.transaction(() => {
+      this.db.prepare('UPDATE slot_ledger SET owner_uuid = ?, updated_at = CURRENT_TIMESTAMP WHERE owner_uuid = ?').run(to, from)
+      for (const row of this.db.prepare('SELECT item_key AS itemKey, amount FROM slot_ledger_unlocated WHERE owner_uuid = ?').all(from)) {
+        this.adjustUnlocated(from, row.itemKey, -Number(row.amount))
+        this.adjustUnlocated(to, row.itemKey, Number(row.amount))
+      }
+    })
+  }
+
+  // 选择合计在 [minimum, need] 的整格。贪心只是快路径，失败后做有界子集和，不能错过 6/5/5 中的 5+5。
+  // 超大搜索明确拒绝，绝不退化为多划或拆分归属。
+  pickWholeSlots (slots, need, { minimum = need } = {}) {
+    if (!Number.isSafeInteger(need) || !Number.isSafeInteger(minimum) || minimum < 0 || need < minimum) throw new Error('整格划转数量无效。')
+    if (minimum === 0) return []
+    const sorted = [...slots].sort((a, b) => b.amount - a.amount)
+    const greedy = []
+    let total = 0
+    for (const slot of sorted) {
+      if (!Number.isSafeInteger(slot.amount) || slot.amount <= 0) throw new Error('格子账数量无效。')
+      if (total + slot.amount <= need) {
+        greedy.push(slot)
+        total += slot.amount
+        if (total >= minimum) return greedy
+      }
+    }
+    const groups = new Map()
+    for (const slot of sorted) {
+      if (slot.amount > need) continue
+      if (!groups.has(slot.amount)) groups.set(slot.amount, [])
+      groups.get(slot.amount).push(slot)
+    }
+    const reachable = new Map([[0, null]])
+    for (const [amount, rows] of groups) {
+      let index = 0
+      for (let size = 1; index < rows.length; size *= 2) {
+        const chunk = rows.slice(index, index + size)
+        index += chunk.length
+        const value = amount * chunk.length
+        for (const [sum, prev] of [...reachable]) {
+          const next = sum + value
+          if (next > need || reachable.has(next)) continue
+          const node = { chunk, prev }
+          if (next >= minimum) {
+            const picks = []
+            for (let entry = node; entry; entry = entry.prev) picks.push(...entry.chunk)
+            return picks
+          }
+          reachable.set(next, node)
+          if (reachable.size > 250000) throw new Error('整格组合过多，请选择明确的整格数量后重试；原账未改。')
+        }
+      }
+    }
+    return null
+  }
+
+  // 精确划转：整格之和可用无着账补齐，但绝不多划、少划或凭空造无着账找零。
+  transferBalance (fromOwnerUuid, toOwnerUuid, itemKey, amount) {
+    const from = String(fromOwnerUuid || '')
+    const to = String(toOwnerUuid || '')
+    const key = String(itemKey || '')
+    const need = Number(amount)
+    if (!from || !to || !key) throw new Error('划转缺少主人或物品。')
+    if (!Number.isSafeInteger(need) || need < 0) throw new Error('划转数量必须是非负安全整数。')
+    if (need === 0 || from === to) return { unlocated: 0, located: 0, total: 0 }
+    return this.transaction(() => {
+      const balance = this.getBalance(from, key)
+      if (balance < need) {
+        const item = this.getItemByKey(key)
+        const name = item?.displayName || `…${key.slice(-6)}`
+        throw new Error(`账实不符：「${name}」在 ${this.ownerLabel(from)} 账面只有 ${balance} 个，不够划 ${need} 个（差 ${need - balance} 个）。`)
+      }
+      if (!Number.isSafeInteger(this.getBalance(to, key) + need)) throw new Error('划转后数量超出安全整数范围。')
+      const availableUnlocated = Math.min(need, this.getUnlocatedAmount(from, key))
+      const slots = this.db.prepare(`
+        SELECT x, y, z, slot, amount FROM slot_ledger
+        WHERE owner_uuid = ? AND item_key = ? ORDER BY amount DESC, x, y, z, slot
+      `).all(from, key)
+      const picks = this.pickWholeSlots(slots, need, { minimum: need - availableUnlocated })
+      if (!picks) throw new Error('一格只能属于一个主人，无法按此数量精确划转整格；请选择整格数量，原账未改。')
+      const located = picks.reduce((sum, row) => sum + Number(row.amount), 0)
+      const unlocated = need - located
+      for (const slot of picks) {
+        const chestId = `${slot.x},${slot.y},${slot.z}`
+        if (this.db.prepare('SELECT 1 FROM slot_ledger_pending WHERE chest_id = ? LIMIT 1').get(chestId)) {
+          throw new Error('木桶仍有机器人未确认的实物操作，请等待完成或同步后再转移；原账未改。')
+        }
+      }
+      if (unlocated) {
+        this.adjustUnlocated(from, key, -unlocated)
+        this.adjustUnlocated(to, key, unlocated)
+      }
+      const move = this.db.prepare('UPDATE slot_ledger SET owner_uuid = ?, updated_at = CURRENT_TIMESTAMP WHERE x = ? AND y = ? AND z = ? AND slot = ? AND owner_uuid = ? AND item_key = ? AND amount = ?')
+      for (const slot of picks) {
+        if (move.run(to, slot.x, slot.y, slot.z, slot.slot, from, key, slot.amount).changes !== 1) throw new Error('格子账已变动，划转已回滚。')
+      }
+      return { unlocated, located, total: need }
+    })
+  }
+
+  getInventorySlotSummaryMap (ownerUuids = []) {
+    const owners = [...new Set((ownerUuids || []).map(value => String(value || '')).filter(Boolean))]
+    const filtered = owners.length > 0 && owners.length <= 200
+    const placeholders = filtered ? owners.map(() => '?').join(', ') : ''
+    const ledgerWhere = filtered ? `WHERE owner_uuid IN (${placeholders})` : ''
+    const unlocatedWhere = filtered ? `WHERE amount > 0 AND owner_uuid IN (${placeholders})` : 'WHERE amount > 0'
+    const params = filtered ? owners : []
+    const map = new Map()
+    const ensure = (ownerUuid, itemKey) => {
+      const id = `${ownerUuid}\0${itemKey}`
+      let entry = map.get(id)
+      if (!entry) {
+        entry = { slotCount: 0, locatedAmount: 0, unlocatedAmount: 0 }
+        map.set(id, entry)
+      }
+      return entry
+    }
+    for (const row of this.db.prepare(`
+      SELECT owner_uuid AS ownerUuid, item_key AS itemKey, COUNT(*) AS slotCount, SUM(amount) AS locatedAmount
+      FROM slot_ledger ${ledgerWhere}
+      GROUP BY owner_uuid, item_key
+    `).all(...params)) {
+      const entry = ensure(row.ownerUuid, row.itemKey)
+      entry.slotCount = Number(row.slotCount || 0)
+      entry.locatedAmount = Number(row.locatedAmount || 0)
+    }
+    for (const row of this.db.prepare(`
+      SELECT owner_uuid AS ownerUuid, item_key AS itemKey, amount AS unlocatedAmount
+      FROM slot_ledger_unlocated ${unlocatedWhere}
+    `).all(...params)) {
+      const entry = ensure(row.ownerUuid, row.itemKey)
+      entry.unlocatedAmount = Number(row.unlocatedAmount || 0)
+    }
+    return map
+  }
+
+  listInventorySlotDetails (ownerUuid, itemKey) {
+    const owner = String(ownerUuid || '')
+    const key = String(itemKey || '')
+    const slots = (owner && key) ? this.db.prepare(`
+      SELECT s.chest_id AS chestId, s.x, s.y, s.z, s.slot, s.amount,
+             s.owner_uuid AS ownerUuid, s.item_key AS itemKey, s.updated_at AS updatedAt,
+             COALESCE(c.block_name, 'minecraft:barrel') AS blockName,
+             EXISTS(SELECT 1 FROM slot_ledger_pending p WHERE p.chest_id = s.chest_id) AS pending
+      FROM slot_ledger s
+      LEFT JOIN chests c ON c.chest_id = s.chest_id
+      WHERE s.owner_uuid = ? AND s.item_key = ? AND s.amount > 0
+      ORDER BY s.y, s.x, s.z, s.slot
+    `).all(owner, key).map(row => ({
+      chestId: row.chestId,
+      x: Number(row.x),
+      y: Number(row.y),
+      z: Number(row.z),
+      slot: Number(row.slot),
+      amount: Number(row.amount || 0),
+      blockName: row.blockName,
+      pending: Boolean(row.pending),
+      updatedAt: row.updatedAt || ''
+    })) : []
+    const locatedAmount = slots.reduce((sum, row) => sum + row.amount, 0)
+    const unlocatedAmount = (owner && key) ? this.getUnlocatedAmount(owner, key) : 0
+    const balance = (owner && key) ? this.getBalance(owner, key) : 0
+    return { ownerUuid: owner, itemKey: key, balance, locatedAmount, unlocatedAmount, slots }
+  }
+
+  // 指定整格（+ 可选无着账）精确转移：只改这些格子的主人，并校验格子数量/归属与待确认操作。
+  transferSlots (fromOwnerUuid, toOwnerUuid, itemKey, { slots = [], unlocatedAmount = 0 } = {}) {
+    const from = String(fromOwnerUuid || '')
+    const to = String(toOwnerUuid || '')
+    const key = String(itemKey || '')
+    const unlocated = Number(unlocatedAmount || 0)
+    if (!from || !to || !key) throw new Error('划转缺少主人或物品。')
+    if (!Number.isSafeInteger(unlocated) || unlocated < 0) throw new Error('无着账划转数量必须是非负安全整数。')
+    if (!Array.isArray(slots)) throw new Error('待转移格子列表无效。')
+
+    const seen = new Set()
+    const parsedSlots = []
+    for (const entry of slots) {
+      let coords = null
+      if (entry && entry.x !== undefined && entry.y !== undefined && entry.z !== undefined) {
+        const x = Number(entry.x)
+        const y = Number(entry.y)
+        const z = Number(entry.z)
+        if (![x, y, z].every(Number.isSafeInteger)) throw new Error('格子坐标无效。')
+        if (entry.chestId && String(entry.chestId) !== `${x},${y},${z}`) throw new Error('格子坐标与木桶 ID 不一致。')
+        coords = { x, y, z }
+      } else {
+        coords = parseChestId(entry?.chestId)
+      }
+      if (!coords) throw new Error('格子坐标无效。')
+      const slot = Number(entry?.slot)
+      if (!Number.isSafeInteger(slot) || slot < 0) throw new Error('格子槽位编号无效。')
+      const hasExpected = entry?.amount !== undefined && entry?.amount !== null && entry?.amount !== ''
+      const expectedAmount = hasExpected ? Number(entry.amount) : null
+      if (hasExpected && (!Number.isSafeInteger(expectedAmount) || expectedAmount <= 0)) {
+        throw new Error('格子预期数量必须是正整数。')
+      }
+      const chestId = `${coords.x},${coords.y},${coords.z}`
+      const id = `${chestId}#${slot}`
+      if (seen.has(id)) throw new Error('存在重复勾选的格子，原账未改。')
+      seen.add(id)
+      parsedSlots.push({ chestId, x: coords.x, y: coords.y, z: coords.z, slot, expectedAmount })
+    }
+
+    if (!parsedSlots.length && unlocated === 0) throw new Error('请至少选择一个格子或填写无着账转移数量。')
+    if (from === to) return { unlocated: 0, located: 0, total: 0, slots: [] }
+
+    return this.transaction(() => {
+      const checkPending = this.db.prepare('SELECT 1 FROM slot_ledger_pending WHERE chest_id = ? LIMIT 1')
+      for (const chestId of new Set(parsedSlots.map(row => row.chestId))) {
+        if (checkPending.get(chestId)) {
+          throw new Error(`木桶 ${chestId} 仍有机器人未确认的实物操作，请等待完成或同步后再转移；原账未改。`)
+        }
+      }
+      const findSlot = this.db.prepare(`
+        SELECT owner_uuid AS ownerUuid, item_key AS itemKey, amount
+        FROM slot_ledger
+        WHERE x = ? AND y = ? AND z = ? AND slot = ?
+      `)
+      const movedSlots = []
+      let located = 0
+      for (const pick of parsedSlots) {
+        const row = findSlot.get(pick.x, pick.y, pick.z, pick.slot)
+        if (!row || row.ownerUuid !== from || row.itemKey !== key ||
+            (pick.expectedAmount !== null && Number(row.amount) !== pick.expectedAmount)) {
+          throw new Error(`木桶 ${pick.chestId} 第 ${pick.slot} 格的归属或数量已变化，转移已回滚，请刷新后重试。`)
+        }
+        const amount = Number(row.amount)
+        located += amount
+        movedSlots.push({ chestId: pick.chestId, x: pick.x, y: pick.y, z: pick.z, slot: pick.slot, amount })
+      }
+      if (unlocated > 0 && this.getUnlocatedAmount(from, key) < unlocated) {
+        throw new Error('无着账数量不足，转移已回滚，请刷新后重试。')
+      }
+      const total = located + unlocated
+      if (!Number.isSafeInteger(total) || !Number.isSafeInteger(this.getBalance(to, key) + total)) {
+        throw new Error('划转后数量超出安全整数范围。')
+      }
+      if (unlocated > 0) {
+        this.adjustUnlocated(from, key, -unlocated)
+        this.adjustUnlocated(to, key, unlocated)
+      }
+      const move = this.db.prepare('UPDATE slot_ledger SET owner_uuid = ?, updated_at = CURRENT_TIMESTAMP WHERE x = ? AND y = ? AND z = ? AND slot = ? AND owner_uuid = ? AND item_key = ? AND amount = ?')
+      for (const slot of movedSlots) {
+        if (move.run(to, slot.x, slot.y, slot.z, slot.slot, from, key, slot.amount).changes !== 1) {
+          throw new Error('格子账已变动，划转已回滚。')
+        }
+      }
+      return { unlocated, located, total, slots: movedSlots }
+    })
+  }
+
+  // 只从人工分配好的格子账建立汇总；缓存实物和旧汇总绝不能反向覆盖主人。
+  ensureSlotLedgerReady () {
+    if (this.slotLedgerReady) return { reconciledChests: 0 }
+    const result = this.transaction(() => {
+      const cutover = this.db.prepare('SELECT 1 FROM slot_ledger_state WHERE id = 1').get()
+      const hasLedger = this.db.prepare('SELECT 1 FROM slot_ledger LIMIT 1').get()
+      const hasUnlocated = this.db.prepare('SELECT 1 FROM slot_ledger_unlocated LIMIT 1').get()
+      if (!cutover && !hasLedger && !hasUnlocated && (
+        this.db.prepare('SELECT 1 FROM balances WHERE amount > 0 LIMIT 1').get() ||
+        this.db.prepare('SELECT 1 FROM chest_slots WHERE amount > 0 LIMIT 1').get()
+      )) throw new Error('尚未预填人工分配的 slot_ledger，拒绝用旧 balances/chest_slots 猜测归属；旧账已保留。')
+      if (this.db.prepare("SELECT 1 FROM slot_ledger_temp WHERE reason <> 'empty' AND amount > 0 LIMIT 1").get()) {
+        throw new Error('slot_ledger_temp 仍有未分配实物，请先完成主人分配再启动；旧账已保留。')
+      }
+      this.rebuildBalancesFromSlotLedger()
+      this.db.prepare('INSERT OR IGNORE INTO slot_ledger_state (id) VALUES (1)').run()
+      return { reconciledChests: 0 }
+    })
+    this.slotLedgerReady = true
+    return result
+  }
+
+  // 只能由持有可靠整桶快照的 replaceChestSlots 更新账本，不在启动时回放陈旧缓存。
+  reconcileSlotLedgerWithPhysical () {
+    throw new Error('不能用缓存 chest_slots 改写归属，请可靠回读木桶后调用 replaceChestSlots。')
+  }
+
+  rebuildBalancesFromSlotLedger () {
+    return this.transaction(() => {
+      this.db.prepare('DELETE FROM balances').run()
+      this.db.prepare(`
+        INSERT INTO balances (owner_uuid, item_key, amount)
+        SELECT owner_uuid, item_key, SUM(amount) FROM (
+          SELECT owner_uuid, item_key, amount FROM slot_ledger
+          UNION ALL
+          SELECT owner_uuid, item_key, amount FROM slot_ledger_unlocated
+        ) GROUP BY owner_uuid, item_key
+      `).run()
+      if (this.db.prepare("SELECT 1 FROM balances WHERE trim(owner_uuid) = '' OR typeof(amount) <> 'integer' OR amount <= 0 OR amount > 9007199254740991 LIMIT 1").get()) {
+        throw new Error('预填格子账的归属或数量无效；汇总已回滚，请管理员核对。')
+      }
+    })
+  }
+
+  // 某个格子里现在是谁的东西（存入挑落点用：只能并自己人的半堆）。
+  listSlotOwners (chestId) {
+    const pos = parseChestId(chestId)
+    const owners = new Map()
+    if (!pos) return owners
+    for (const row of this.db.prepare('SELECT slot, owner_uuid AS ownerUuid FROM slot_ledger WHERE x = ? AND y = ? AND z = ?').all(pos.x, pos.y, pos.z)) {
+      owners.set(Number(row.slot), row.ownerUuid)
+    }
+    return owners
+  }
+
+  // 存入选桶用：每个木桶用了几格，以及这位主人自己的格子（只并能并自己的半堆）。
+  listDepositCandidates (ownerUuid = '') {
+    const chests = new Map(this.listChests().map(chest => [chest.chestId, { ...chest, usedSlots: 0, ownSlots: [] }]))
+    for (const row of this.db.prepare('SELECT chest_id AS chestId FROM slot_ledger').all()) {
+      const chest = chests.get(row.chestId)
+      if (chest) chest.usedSlots++
+    }
+    const owner = String(ownerUuid || '')
+    if (owner) {
+      for (const row of this.db.prepare('SELECT chest_id AS chestId, slot, item_key AS itemKey, amount FROM slot_ledger WHERE owner_uuid = ?').all(owner)) {
+        chests.get(row.chestId)?.ownSlots.push({ slot: Number(row.slot), itemKey: row.itemKey, amount: Number(row.amount) })
+      }
+    }
+    return [...chests.values()]
+  }
+
+  // 存入选桶用（一批物品可以分属不同主人，比如取货失败回存）。
+  // ownerFor(itemKey) → 这次这种物品要记到谁名下。返回每个木桶：用了几格、可以并的同 key 格
+  //（mergeSlots：这些格子的主人正是这种物品这次的主人）、以及是否有「别人的同 key 物品」
+  //（foreignSameKey：有就不能选这个桶，shift-click 会把东西并进别人的格子）。
+  listDepositCandidatesFor (keys = [], ownerFor = () => '') {
+    const wanted = [...new Set((keys || []).filter(Boolean))]
+    const chests = new Map(this.listChests().map(chest => [chest.chestId, { ...chest, usedSlots: 0, mergeSlots: [], foreignSameKey: false }]))
+    for (const row of this.db.prepare('SELECT chest_id AS chestId FROM slot_ledger').all()) {
+      const chest = chests.get(row.chestId)
+      if (chest) chest.usedSlots++
+    }
+    if (!wanted.length) return [...chests.values()]
+    const placeholders = wanted.map(() => '?').join(',')
+    for (const row of this.db.prepare(`
+      SELECT chest_id AS chestId, slot, item_key AS itemKey, amount, owner_uuid AS ownerUuid
+      FROM slot_ledger WHERE item_key IN (${placeholders})
+    `).all(...wanted)) {
+      const chest = chests.get(row.chestId)
+      if (!chest) continue
+      if (String(ownerFor(row.itemKey) || '') === row.ownerUuid) {
+        chest.mergeSlots.push({ slot: Number(row.slot), itemKey: row.itemKey, amount: Number(row.amount) })
+      } else {
+        chest.foreignSameKey = true
+      }
+    }
+    return [...chests.values()]
   }
 
   reconcileCraftChestRead ({ chestId, actualSlots, recordedTotals, actualTotals, allowedOperationId = '' }) {
@@ -4166,13 +5018,33 @@ class StoreDb {
       throw new Error('合成取料目标木桶定点对账缺少完整证据。')
     }
     const context = this.transactionContext.getStore() || {}
+    // 格子账跟着实物走：整桶改写时账本已按格更新，不再按物品总量去猜该扣谁。
     return this.transactionContext.run({ ...context, craftOperationId: operationId }, () => this.transaction(() => {
-      this.replaceChestSlots(chestId, actualSlots)
-      return this.reconcileTotalsToMomoAllowed(actualTotals, recordedTotals)
+      const changes = this.replaceChestSlots(chestId, actualSlots, { cause: 'craft' })
+      const unowned = changes.added.filter(change => change.unowned)
+      return {
+        addedToMomo: unowned.map(change => ({ ...this.getItemByKey(change.itemKey), amount: change.amount })),
+        removedFromMomo: [],
+        unresolved: []
+      }
     }))
   }
 
-  listSlotsForItemKey (itemKey) {
+  // 取货找格子。新账本里格子有主人：带 ownerUuid 时只返回这位主人自己的格子
+  //（不带走别人的东西）；不带就还是按实物记录找（兼容旧调用）。
+  listSlotsForItemKey (itemKey, ownerUuid = '') {
+    const owner = String(ownerUuid || '')
+    if (owner) {
+      return this.db.prepare(`
+        SELECT s.chest_id AS chestId, s.slot, s.amount, s.item_key AS itemKey,
+               s.owner_uuid AS ownerUuid, c.x, c.y, c.z,
+               COALESCE(c.block_name, 'minecraft:barrel') AS blockName
+        FROM slot_ledger s
+        LEFT JOIN chests c ON c.chest_id = s.chest_id
+        WHERE s.item_key = ? AND s.owner_uuid = ? AND s.amount > 0
+        ORDER BY c.y, c.x, c.z, s.slot
+      `).all(itemKey, owner)
+    }
     return this.db.prepare(`
       SELECT cs.chest_id AS chestId, cs.slot, cs.amount,
              c.x, c.y, c.z, c.block_name AS blockName
@@ -4246,6 +5118,19 @@ class StoreDb {
       WHERE status = 'open' AND owner_uuid = ? AND item_key = ?
       LIMIT 1
     `).get(String(ownerUuid || ''), String(itemKey || '')))
+  }
+
+  accumulateInventoryMismatch (kind, ownerUuid, username, item, amount, note = '', balanceAdjusted = 0) {
+    return this.transaction(() => {
+      const row = this.db.prepare(`SELECT id, amount, balance_adjusted AS adjusted FROM inventory_mismatches
+        WHERE status = 'open' AND kind = ? AND owner_uuid = ? AND item_key = ? ORDER BY id DESC LIMIT 1`).get(kind, ownerUuid || '', item.itemKey)
+      if (!row) return this.addInventoryMismatch(kind, ownerUuid, username, item, amount, note, balanceAdjusted)
+      const nextAmount = Number(row.amount) + amount
+      const nextAdjusted = Number(row.adjusted) + balanceAdjusted
+      if (!Number.isSafeInteger(nextAmount) || !Number.isSafeInteger(nextAdjusted) || nextAdjusted > nextAmount) throw new Error('异常累计数量无效。')
+      this.db.prepare(`UPDATE inventory_mismatches SET amount = ?, balance_adjusted = ?,
+        note = CASE WHEN note = '' THEN ? ELSE note || '；' || ? END WHERE id = ?`).run(nextAmount, nextAdjusted, note, note, row.id)
+    })
   }
 
   addInventoryMismatch (kind, ownerUuid, username, item, amount, note = '', balanceAdjusted = 0, status = 'open') {
@@ -4364,10 +5249,14 @@ class StoreDb {
   // 异常按回填量闭环；回填上限为该记录当时实扣的账面量（balance_adjusted），不凭空造账。
   repairMomoExtrasViaMismatches (excludedKeys = []) {
     if (!this.catalog) return { repaired: 0, movedAmount: 0 }
+    return this.transaction(() => this.repairMomoExtrasViaMismatchesAllowed(excludedKeys))
+  }
+
+  repairMomoExtrasViaMismatchesAllowed (excludedKeys = []) {
     const excluded = new Set(excludedKeys || [])
     const extras = this.db.prepare(`
       SELECT id, item_key AS itemKey, item_id AS itemId, display_name AS displayName,
-             nbt_json AS nbtJson, meta_json AS metaJson, amount
+             nbt_json AS nbtJson, meta_json AS metaJson, amount, note
       FROM inventory_mismatches
       WHERE status = 'open' AND kind = 'extra' AND owner_uuid = ? AND amount > 0
       ORDER BY id
@@ -4375,7 +5264,7 @@ class StoreDb {
     if (!extras.length) return { repaired: 0, movedAmount: 0 }
     const missings = this.db.prepare(`
       SELECT id, owner_uuid AS ownerUuid, item_key AS itemKey, item_id AS itemId, display_name AS displayName,
-             nbt_json AS nbtJson, meta_json AS metaJson, amount, balance_adjusted AS balanceAdjusted
+             nbt_json AS nbtJson, meta_json AS metaJson, amount, balance_adjusted AS balanceAdjusted, note
       FROM inventory_mismatches
       WHERE status = 'open' AND kind = 'missing' AND owner_uuid <> '' AND owner_uuid <> ? AND amount > 0
       ORDER BY id
@@ -4384,11 +5273,11 @@ class StoreDb {
 
     const sigs = row => this.catalog.shulkerLooseSignatures(row)
     const matchesContent = (a, b) => {
-      if (String(a.itemId || '') !== String(b.itemId || '')) return false
+      if (!String(a.itemId || '').includes('shulker') || String(a.itemId || '') !== String(b.itemId || '')) return false
       const sa = sigs(a)
       const sb = sigs(b)
-      return sa.current === sb.current || sa.current === sb.legacy ||
-        sa.legacy === sb.current || sa.legacy === sb.legacy
+      return Boolean(sa.current && (sa.current === sb.current || sa.current === sb.legacy)) ||
+        Boolean(sa.legacy && (sa.legacy === sb.current || sa.legacy === sb.legacy))
     }
 
     const extraLeft = new Map(extras.map(row => [row.id, Number(row.amount)]))
@@ -4408,8 +5297,10 @@ class StoreDb {
         // 钳制到 momo 当前实际持有量：余额可能已被查看器转移/后续同步消耗
         const move = Math.min(need, left, this.getBalance(this.momoOwner, extra.itemKey))
         if (move <= 0) continue
-        this.adjustBalance(this.momoOwner, extra.itemKey, -move)
-        this.adjustBalance(missing.ownerUuid, extra.itemKey, move)
+        const unlocated = Math.min(move, this.getUnlocatedAmount(this.momoOwner, extra.itemKey))
+        const slots = this.db.prepare('SELECT amount FROM slot_ledger WHERE owner_uuid = ? AND item_key = ?').all(this.momoOwner, extra.itemKey)
+        if (!this.pickWholeSlots(slots, move, { minimum: move - unlocated })) continue
+        this.transferBalance(this.momoOwner, missing.ownerUuid, extra.itemKey, move)
         const username = this.getOwnerLabelForMismatch(missing.ownerUuid)
         this.addTransaction(
           'sync_drift_repair',
@@ -4439,13 +5330,15 @@ class StoreDb {
       const left = missingLeft.get(row.id)
       if (left === undefined || left === Math.min(Number(row.amount), Number(row.balanceAdjusted || 0))) continue
       const used = Math.min(Number(row.amount), Number(row.balanceAdjusted || 0)) - left
-      const fullyCompensated = left <= 0
-      // missing 记录的 amount 保留原始缺失量（扣减流水是历史事实），
-      // 回填情况写进 note；全额补回才闭环。
+      // 未补偿部分同时从 amount / balance_adjusted 减去，避免下轮再次赔付同一份。
+      const remainingAmount = Number(row.amount) - used
+      const remainingAdjusted = Number(row.balanceAdjusted || 0) - used
+      const fullyCompensated = remainingAmount <= 0
       const suffix = fullyCompensated
         ? `；momo 兜底盒子已按跨目录内容签名划回新指纹 x${used}，本条闭环`
         : `；momo 兜底盒子已划回新指纹 x${used}，剩余留待人工复核`
-      note.run(`${row.note || ''}${suffix}`, Number(row.amount), fullyCompensated ? 'resolved' : 'open', fullyCompensated ? new Date().toISOString() : null, row.id)
+      note.run(`${row.note || ''}${suffix}`, remainingAmount, fullyCompensated ? 'resolved' : 'open', fullyCompensated ? new Date().toISOString() : null, row.id)
+      this.db.prepare('UPDATE inventory_mismatches SET balance_adjusted = ? WHERE id = ?').run(remainingAdjusted, row.id)
     }
     return { repaired, movedAmount }
   }
@@ -4459,16 +5352,27 @@ class StoreDb {
     return this.transactionContext.run({ ...context, craftOperationId: operationId }, () => this.reconcileTotalsToMomoAllowed(actualTotals))
   }
 
-  reconcileRecoveryDeltaToMomo (baselineTotals, actualTotals, allowedOperationId = '') {
+  reconcileRecoveryDeltaToMomo (baselineTotals, actualTotals, allowedOperationId = '', { itemKeys, ownerUuid = '' } = {}) {
     if (!Array.isArray(baselineTotals) || !Array.isArray(actualTotals)) throw new Error('recovery reconciliation requires baseline and current totals')
     const operationId = String(allowedOperationId || '')
+    if (itemKeys !== undefined) {
+      if (!Array.isArray(itemKeys) || itemKeys.some(key => typeof key !== 'string' || !key) || !ownerUuid) {
+        throw new Error('scoped craft reconciliation requires exact keys and owner')
+      }
+      const operation = this.db.prepare('SELECT owner_json AS ownerJson FROM craft_operations WHERE id = ?').get(operationId)
+      if (!operation || JSON.parse(operation.ownerJson).uuid !== ownerUuid) throw new Error('craft reconciliation owner does not match operation')
+    }
     this.assertNoPendingCraft(operationId)
     const context = this.transactionContext.getStore() || {}
     return this.transactionContext.run({ ...context, craftOperationId: operationId }, () =>
-      this.reconcileTotalsToMomoAllowed(actualTotals, baselineTotals))
+      this.reconcileTotalsToMomoAllowed(actualTotals, baselineTotals, { itemKeys, ownerUuid }))
   }
 
-  reconcileTotalsToMomoAllowed (actualTotals, baselineTotals = null) {
+  // 对账（!同步 / 合成恢复收尾）。格子账下每个桶的账本在刷新时已跟着实物走，这里不再按物品总量
+  // 去猜该扣谁、也不再往 momo 划账。账面（格子账 + 无着账的汇总）和实物剩下的差别只有两种：
+  //  - 账面比实物多：多出来的只可能是无着账（账上有、实物没有）——消掉它并留缺失痕迹；
+  //  - 账面比实物少：说明有桶的记录没被刷新过——只留诊断，不动账，重新同步即可。
+  reconcileTotalsToMomoAllowed (actualTotals, baselineTotals = null, { itemKeys, ownerUuid = '' } = {}) {
     this.assertNoPendingCraft(this.transactionContext.getStore()?.craftOperationId || '')
     const deferredKeys = this.pendingPackingReconciliationKeys()
     const context = this.transactionContext.getStore() || {}
@@ -4477,163 +5381,93 @@ class StoreDb {
     const craftDeferredKeys = this.pendingCraftReconciliationKeys({
       excludeOperationId: String(context.craftOperationId || '')
     })
-    const deferKeys = row => !deferredKeys.has(row.itemKey) && !craftDeferredKeys.has(row.itemKey)
+    const scopeKeys = itemKeys === undefined ? null : new Set(itemKeys)
+    const deferKeys = row => (!scopeKeys || scopeKeys.has(row.itemKey)) && !deferredKeys.has(row.itemKey) && !craftDeferredKeys.has(row.itemKey)
     const ledgerRows = this.getLedgerTotals().filter(deferKeys)
     const ledger = new Map(ledgerRows.map(row => [row.itemKey, row]))
     const actual = new Map(actualTotals.filter(deferKeys).map(row => [row.itemKey, row]))
     const baseline = baselineTotals ? new Map(baselineTotals.filter(deferKeys).map(row => [row.itemKey, row])) : null
-    const reference = baseline || ledger
-    const keys = new Set([...reference.keys(), ...actual.keys()])
-    const addedToMomo = []
+    const scope = baseline ? '合成恢复对账' : '同步'
     const removedFromMomo = []
+    const deductedUnlocated = []
     const unresolved = []
+    const unrefreshed = []
+    const missingDetails = []
+    const extraDetails = []
     let driftRepair = { repaired: 0, movedAmount: 0 }
     let diffSummary = {
       missingBoxKinds: 0, missingPlainKinds: 0, extraBoxKinds: 0, extraPlainKinds: 0,
       missingTop: [], extraTop: []
     }
+    // 对账分歧明细（诊断用）：把"账面≠实物"的 key 逐个记下来（截断 top N）。
+    const diffDetail = (key, ledgerAmount, actualAmount, row) => ({
+      keyTail: String(key || '').slice(-6),
+      itemId: String(row?.itemId || ''),
+      isBox: /shulker/.test(String(row?.itemId || '')),
+      ledger: Number(ledgerAmount || 0),
+      actual: Number(actualAmount || 0),
+      holders: String(key || '').length
+        ? this.db.prepare('SELECT COUNT(*) AS n FROM balances WHERE item_key = ? AND amount > 0').get(key).n
+        : 0
+    })
 
     this.transaction(() => {
       if (!baseline) {
-        // 兜底回填：上一次同步对"漂移但配对失败"的盒子扣了原主、把新指纹划入了 momo
-        //（extra/missing 异常留痕）。这里按异常记录里保留的双方档案做跨目录签名回配，
-        // 把 momo 多持的盒子划回原主，然后再统一刷新剩余异常状态。
-        driftRepair = this.repairMomoExtrasViaMismatches([...deferredKeys])
-        this.resolveOpenInventoryMismatches('新的同步已刷新库存异常状态。', [...deferredKeys])
+        // 不再全量关闭异常：整桶回读已写下本轮真实缺失/多余，余额与实物相等不代表归属问题已解决。
+        driftRepair = this.repairMomoExtrasViaMismatches([...deferredKeys, ...craftDeferredKeys])
       }
 
-      // 指纹漂移配对：同内容的 missing/extra 潜影盒判定为同一只盒子的新旧两代
-      // 指纹（拆盒重打包），把新指纹的账记回原主并留转移流水；两侧 Map 已在
-      // 配对器里减掉配对量，主循环不会再对这两只盒子产生 missing/extra。
-      const pairs = this.pairShulkerFingerprintDrift(reference, actual)
-      for (const pair of pairs) {
-        const extraItem = this.rowToItem(pair.extraRow)
-        this.upsertItem(extraItem)
-        // 换指纹的完整账务：旧指纹扣原主 xN + 新指纹记回原主 xN，净持盒量不变；
-        // 只加不扣会让原主凭空多出一盒账（实物侧只有一只盒子）。
-        this.adjustBalance(pair.ownerUuid, pair.missingKey, -pair.pairAmount)
-        this.adjustBalance(pair.ownerUuid, pair.extraKey, pair.pairAmount)
-        const username = this.getOwnerLabelForMismatch(pair.ownerUuid)
-        this.addTransaction(
-          'sync_pair_transfer',
-          'ok',
-          pair.ownerUuid,
-          username,
-          [{ ...extraItem, amount: pair.pairAmount }],
-          `潜影盒重打包指纹配对：账面旧指纹 ${pair.missingKey.slice(-16)}、实物新指纹 ${pair.extraKey.slice(-16)}，盒内内容一致，新指纹 x${pair.pairAmount} 已记回原主，不再扣账/划兜底。`
-        )
-        this.addInventoryMismatch(
-          'missing',
-          pair.ownerUuid,
-          username,
-          this.rowToItem(pair.missingRow),
-          pair.pairAmount,
-          `对账配对成功：旧指纹与实物新指纹 ${pair.extraKey.slice(-16)} 盒内内容一致，判定为拆盒重打包产生的两代指纹；账面已按新指纹转移（记回原主），本条留痕闭环，无需人工处理。`,
-          pair.pairAmount,
-          'resolved'
-        )
-      }
-
-      // 对账分歧明细（诊断用）：每次同步把"账面≠实物"的 key 逐个记下来（截断 top N），
-      // 否则多余/缺失只会是一个总数，无法判断漂移的是盒子还是散货、账面挂在谁头上。
-      const missingDetails = []
-      const extraDetails = []
-      const diffDetail = (key, ledgerAmount, actualAmount, row) => ({
-        keyTail: String(key || '').slice(-6),
-        itemId: String(row?.itemId || ''),
-        isBox: /shulker/.test(String(row?.itemId || '')),
-        ledger: Number(ledgerAmount || 0),
-        actual: Number(actualAmount || 0),
-        holders: String(key || '').length
-          ? this.db.prepare('SELECT COUNT(*) AS n FROM balances WHERE item_key = ? AND amount > 0').get(key).n
-          : 0
-      })
-
-      for (const key of keys) {
-        const actualRow = actual.get(key)
-        const referenceRow = reference.get(key)
-        const ledgerAmount = referenceRow?.amount || 0
-        const actualAmount = actualRow?.amount || 0
+      for (const key of new Set([...ledger.keys(), ...actual.keys()])) {
+        const ledgerAmount = Number(ledger.get(key)?.amount || 0)
+        const actualAmount = Number(actual.get(key)?.amount || 0)
         const diff = actualAmount - ledgerAmount
-        const item = actualRow || referenceRow || ledger.get(key)
-
-        if (item) this.upsertItem(this.rowToItem(item))
-
+        if (diff === 0) continue
+        const item = this.rowToItem(ledger.get(key) || actual.get(key))
         if (diff > 0) {
+          // 实物比账面多：有桶的格子账还没对齐实物，刷新那个桶就会自动入账，这里不动账。
           if (extraDetails.length < 200) extraDetails.push(diffDetail(key, ledgerAmount, actualAmount, item))
-          this.adjustBalance(this.momoOwner, key, diff)
-          addedToMomo.push({ ...this.rowToItem(item), amount: diff })
-        } else if (diff < 0) {
-          if (missingDetails.length < 200) missingDetails.push(diffDetail(key, ledgerAmount, actualAmount, item))
-          const missing = Math.abs(diff)
-          const momoBalance = this.getBalance(this.momoOwner, key)
-          const covered = Math.min(missing, momoBalance)
-          if (covered > 0) {
-            this.adjustBalance(this.momoOwner, key, -covered)
-            removedFromMomo.push({ ...this.rowToItem(item), amount: covered })
-          }
-          if (covered < missing) {
-            const unresolvedAmount = missing - covered
-            const missingItem = this.rowToItem(item)
-            unresolved.push({ ...missingItem, amount: unresolvedAmount })
-            for (const allocation of this.allocateMissingOwners(key, unresolvedAmount)) {
-              if (!allocation.ownerUuid) {
-                // 完全无法归属到任何账面持有者：只留痕，不动账。
-                this.addInventoryMismatch(
-                  'missing',
-                  allocation.ownerUuid,
-                  allocation.username,
-                  missingItem,
-                  allocation.amount,
-                  baseline
-                    ? '合成恢复对账发现实物净减少；无法归属到任何账面持有者，未自动扣除。'
-                    : '同步发现仓库实物少于账本；无法归属到任何账面持有者，未自动扣除。'
-                )
-                continue
-              }
-              // 同步即扣：按归属估算直接扣减 owner 账面余额，让 Web 库存与实物
-              // 一致，不再出现"登记了异常但库存数字一直虚高"。扣减按当前余额
-              // 钳制，防止异常数据把整个对账事务顶回滚；异常仍登记留痕。
-              const balance = this.getBalance(allocation.ownerUuid, key)
-              const deducted = Math.min(balance, allocation.amount)
-              if (deducted > 0) {
-                this.adjustBalance(allocation.ownerUuid, key, -deducted)
-                this.addTransaction(
-                  'sync_deduct',
-                  'ok',
-                  allocation.ownerUuid,
-                  allocation.username,
-                  [{ ...missingItem, amount: deducted }],
-                  `sync=missing; deduct=${deducted}; requested=${allocation.amount}`
-                )
-              }
-              this.addInventoryMismatch(
-                'missing',
-                allocation.ownerUuid,
-                allocation.username,
-                missingItem,
-                allocation.amount,
-                deducted <= 0
-                  ? (baseline ? '合成恢复对账发现实物净减少，账面已无可扣除数量；留痕待管理员复核。' : '同步发现仓库实物少于账本，账面已无可扣除数量；留痕待管理员复核。')
-                  : `${baseline ? '合成恢复对账发现实物净减少' : '同步发现仓库实物少于账本'}，已自动扣除账面 x${deducted}${deducted < allocation.amount ? `（请求扣 ${allocation.amount}，账面仅剩 ${deducted}）` : ''}；留痕待管理员复核。`,
-                deducted
-              )
-            }
-          }
+          unrefreshed.push({ ...item, amount: diff })
+          continue
         }
-      }
-
-      for (const item of addedToMomo) {
-        this.addInventoryMismatch(
-          'extra',
-          this.momoOwner,
-          'momo',
-          item,
-          item.amount,
-            baseline
-              ? '合成恢复对账发现实物净增加，已按同步规则划入 momo，可在查看器转移给正确归属。'
-              : '同步发现仓库实物多于账本，已自动划入 momo，可在查看器转移给正确归属。'
-        )
+        if (missingDetails.length < 200) missingDetails.push(diffDetail(key, ledgerAmount, actualAmount, item))
+        // 账面比实物多：先消无着账（谁的无着账没有实物支撑，就消谁的）
+        let remaining = -diff
+        for (const holder of this.db.prepare(`
+          SELECT owner_uuid AS ownerUuid, amount FROM slot_ledger_unlocated
+          WHERE item_key = ? AND amount > 0 ORDER BY amount DESC, owner_uuid
+        `).all(key)) {
+          if (scopeKeys && holder.ownerUuid !== ownerUuid) continue
+          if (remaining <= 0) break
+          const used = Math.min(remaining, Number(holder.amount))
+          this.adjustUnlocated(holder.ownerUuid, key, -used)
+          remaining -= used
+          deductedUnlocated.push({ ...item, amount: used })
+          const username = this.getOwnerLabelForMismatch(holder.ownerUuid)
+          this.addTransaction('sync_deduct', 'ok', holder.ownerUuid, username, [{ ...item, amount: used }],
+            `${baseline ? 'recovery' : 'sync'}=unlocated; deduct=${used}; requested=${used}`)
+          this.addInventoryMismatch(
+            'missing',
+            holder.ownerUuid,
+            username,
+            item,
+            used,
+            `${scope}发现实物少于账面：无着账没有实物支撑，已自动扣除 x${used}；留痕待管理员复核。`,
+            used
+          )
+          if (holder.ownerUuid === this.momoOwner) removedFromMomo.push({ ...item, amount: used })
+        }
+        if (remaining > 0) {
+          // 不是无着账、账面却比实物多：有桶的格子账比实物多（记录没刷新到）。只留痕，不动账。
+          unresolved.push({ ...item, amount: remaining })
+          this.addInventoryMismatch(
+            'missing',
+            '',
+            '未知归属',
+            item,
+            remaining,
+            `${scope}发现实物少于账面 x${remaining}，但无法定位到具体格子（该木桶记录尚未刷新）；未自动扣除，请重新 !同步。`
+          )
+        }
       }
 
       const byMagnitude = (a, b) => (Math.abs(b.ledger - b.actual)) - (Math.abs(a.ledger - a.actual))
@@ -4648,12 +5482,13 @@ class StoreDb {
     })
 
     return {
-      addedToMomo, removedFromMomo, unresolved, driftRepair, diffSummary,
+      // 格子账下不再有"划入 momo"的多余物品：实物多出来的在刷新桶记录时已归格子主人（无主则兜底给 momo）。
+      // deductedUnlocated：这次被消掉的无着账（没有实物支撑）；unrefreshed：实物比账面多（有桶记录没刷新到），没动账。
+      addedToMomo: [], removedFromMomo, deductedUnlocated, unresolved, unrefreshed, driftRepair, diffSummary,
       ...(deferredKeys.size ? { deferredForPacking: [...deferredKeys] } : {}),
       ...(craftDeferredKeys.size ? { deferredForCraft: [...craftDeferredKeys] } : {})
     }
   }
-
   rowToItem (row) {
     return {
       itemKey: row.itemKey,

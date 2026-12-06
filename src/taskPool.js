@@ -120,13 +120,17 @@ class BotTaskPool {
   acceptIncoming (username, message, source = '') {
     if (!String(message || '').trim().startsWith('!')) return true
     const now = Date.now()
-    const ttl = Math.max(500, Number(this.config.timing?.commandDedupeMs || 1500))
+    const localTtl = Math.max(500, Number(this.config.timing?.commandDedupeMs || 1500))
+    // Public broadcasts can reach different bots several seconds apart. Keep
+    // their shared claim longer without delaying private command retries.
+    const ttl = source === 'public'
+      ? Math.max(localTtl, Number(this.config.timing?.publicCommandDedupeMs || 10000))
+      : localTtl
     const key = `${String(username).toLowerCase()}|${source}|${String(message).trim()}`
-    const seenAt = this.seenMessages.get(key) || 0
-    if (now - seenAt < ttl) return false
-    this.seenMessages.set(key, now)
-    for (const [entry, timestamp] of this.seenMessages) {
-      if (now - timestamp > ttl * 4) this.seenMessages.delete(entry)
+    if (now < (this.seenMessages.get(key) || 0)) return false
+    this.seenMessages.set(key, now + ttl)
+    for (const [entry, expiresAt] of this.seenMessages) {
+      if (now >= expiresAt) this.seenMessages.delete(entry)
     }
     return true
   }
@@ -258,7 +262,7 @@ class BotTaskPool {
   eligibleWorkerForTask (task) {
     // Craft recovery is bound to the bot that owns its physical inventory and
     // durable journal. Unlike ordinary private tasks, it must never fall back.
-    if (task.type === 'craft_recovery' || task.type === 'packing_recovery') {
+    if (task.type === 'craft_recovery' || task.type === 'packing_recovery' || (task.type === 'craft' && task.resumeOperationId)) {
       const original = task.stickyWorker
       const sticky = this.workers.has(original) ? original : original?.botId
         ? [...this.workers].find(worker => worker.botId === original.botId)
@@ -347,11 +351,17 @@ class BotTaskPool {
 
   dispatch () {
     if (this.fused) return
+    // A queued exclusive request may be bypassed, but a running one owns the
+    // pool until its original promise drains (including disconnect cleanup).
+    if ([...this.inFlight.values()].some(task => task.exclusive)) return
     for (let index = 0; index < this.queue.length; index++) {
       const task = this.queue[index]
+      // Only one craft runs at a time, but its long execution must not hold
+      // the whole pool. Recovery/admin tasks can still request full exclusion.
+      if (task.type === 'craft' && this.hasInFlightCraft()) continue
       const worker = this.eligibleWorkerForTask(task)
-      // exclusive 任务只互斥 exclusive：起跑前仍要求全池空闲，但拿不到就
-      // 跳过排队等待，不再作为全局屏障饿死后面的普通任务。
+      // Pending exclusive requests do not starve ordinary tasks while waiting
+      // for the pool to become idle. Once started, the guard above protects it.
       if (task.exclusive) {
         if (this.inFlight.size || [...this.workers].some(current => current.active) || !worker) continue
         this.queue.splice(index, 1)
@@ -371,7 +381,8 @@ class BotTaskPool {
       const result = await worker.runExclusive(task.username, task.type, () => task.run(worker), {
         taskId: task.id,
         commandLogId: task.commandLogId || 0,
-        exclusive: Boolean(task.exclusive)
+        exclusive: Boolean(task.exclusive),
+        resumeOperationId: task.resumeOperationId
       })
       task.resolve(result)
     } catch (error) {

@@ -88,6 +88,7 @@ class CloudStoreWebServer {
       if (req.method === 'GET' && url.pathname === '/api/admin/organization-warehouse/detail') return this.sendJson(res, this.apiAdminOrganizationWarehouseDetail(session, url))
       if (req.method === 'GET' && url.pathname === '/api/warehouse-admin/organizations') return this.sendJson(res, this.apiWarehouseAdminOrganizations(session))
       if (req.method === 'GET' && url.pathname === '/api/admin/inventory') return this.sendJson(res, this.apiAdminInventory(session, url))
+      if (req.method === 'GET' && url.pathname === '/api/admin/inventory/slots') return this.sendJson(res, this.apiAdminInventorySlots(session, url))
       if (req.method === 'GET' && url.pathname === '/api/admin/mismatches') return this.sendJson(res, this.apiAdminMismatches(session, url))
       if (req.method === 'GET' && url.pathname === '/api/admin/transactions') return this.sendJson(res, this.apiAdminTransactions(session, url))
       if (req.method === 'GET' && url.pathname === '/api/admin/commands') return this.sendJson(res, this.apiAdminCommands(session, url))
@@ -1753,14 +1754,26 @@ class CloudStoreWebServer {
     const allItemKeys = rows.map(row => row.itemKey)
     const aliases = this.db.getGlobalAliasesForItems(allItemKeys)
     const shulkerContents = this.db.getShulkerContentsByBox(rows.filter(row => row.itemId.endsWith('shulker_box')).map(row => row.itemKey))
+    const hasSlotSummary = typeof this.db.getInventorySlotSummaryMap === 'function'
+    const slotSummaryMap = (hasSlotSummary && rows.length)
+      ? this.db.getInventorySlotSummaryMap([...new Set(rows.map(row => row.ownerUuid))])
+      : new Map()
     for (const row of rows) {
       const ownerLabel = this.db.ownerLabel(row.ownerUuid)
       const item = this.adminItem(row)
+      const slotMeta = hasSlotSummary ? slotSummaryMap.get(`${row.ownerUuid}\0${row.itemKey}`) : null
       const decorated = {
         ...item,
         ownerUuid: row.ownerUuid,
         ownerLabel,
         amount: Number(row.amount || 0),
+        ...(hasSlotSummary
+          ? {
+              slotCount: slotMeta ? slotMeta.slotCount : 0,
+              locatedAmount: slotMeta ? slotMeta.locatedAmount : 0,
+              unlocatedAmount: slotMeta ? slotMeta.unlocatedAmount : 0
+            }
+          : {}),
         globalAliases: aliases.get(row.itemKey) || [],
         shulkerContents: shulkerContents.get(row.itemKey) || []
       }
@@ -1772,6 +1785,42 @@ class CloudStoreWebServer {
     }
 
     return { ok: true, truncated, stats: { owners: owners.size, itemTypes: itemKeys.size, totalAmount }, rows: result }
+  }
+
+  apiAdminInventorySlots (session, url) {
+    this.requireAdmin(session)
+    const ownerUuid = String(url.searchParams.get('ownerUuid') || url.searchParams.get('owner') || '').trim()
+    const itemKey = this.resolveAdminItemKey(url.searchParams.get('itemKey') || '')
+    if (!ownerUuid || !itemKey) throw new Error('缺少仓库归属或物品。')
+    const item = this.db.getItemByKey(itemKey)
+    if (!item) throw new Error('找不到物品。')
+    const aliases = typeof this.db.getGlobalAliasesForItems === 'function'
+      ? this.db.getGlobalAliasesForItems([itemKey])
+      : new Map()
+    const shulkerContents = String(item.itemId || '').endsWith('shulker_box') && typeof this.db.getShulkerContentsByBox === 'function'
+      ? (this.db.getShulkerContentsByBox([itemKey]).get(itemKey) || [])
+      : []
+    const details = typeof this.db.listInventorySlotDetails === 'function'
+      ? this.db.listInventorySlotDetails(ownerUuid, itemKey)
+      : {
+          ownerUuid,
+          itemKey,
+          balance: Number(this.db.getBalance?.(ownerUuid, itemKey) || 0),
+          locatedAmount: 0,
+          unlocatedAmount: 0,
+          slots: []
+        }
+    return {
+      ok: true,
+      ownerUuid,
+      ownerLabel: this.db.ownerLabel(ownerUuid),
+      item: {
+        ...this.adminItem(item),
+        globalAliases: aliases.get(itemKey) || [],
+        shulkerContents
+      },
+      ...details
+    }
   }
 
   apiAdminMismatches (session, url) {
@@ -2126,7 +2175,7 @@ class CloudStoreWebServer {
     return check(x, row.x) && check(y, row.y) && check(z, row.z)
   }
 
-  // 单桶详情：槽位按 slot 排列，潜影盒展开盒内聚合内容，支持“立即重读”实时数据。
+  // 单桶详情：槽位按 slot 排列并附带格子归属，潜影盒展开盒内聚合内容，支持“立即重读”实时数据。
   apiAdminChest (session, url) {
     this.requireAdmin(session)
     const chestId = String(url.searchParams.get('chest') || '').trim()
@@ -2139,16 +2188,46 @@ class CloudStoreWebServer {
     if (!chest) throw new Error(`找不到木桶：${chestId}`)
     const rows = this.db.db.prepare(`
       SELECT cs.slot, cs.amount, i.item_key AS itemKey, i.item_id AS itemId,
-             i.display_name AS displayName, i.nbt_json AS nbtJson, i.meta_json AS metaJson
+             i.display_name AS displayName, i.nbt_json AS nbtJson, i.meta_json AS metaJson,
+             sl.owner_uuid AS ownerUuid, st.reason AS tempReason
       FROM chest_slots cs
       JOIN items i ON i.item_key = cs.item_key
+      LEFT JOIN slot_ledger sl ON sl.x = ? AND sl.y = ? AND sl.z = ? AND sl.slot = cs.slot
+      LEFT JOIN slot_ledger_temp st ON st.x = ? AND st.y = ? AND st.z = ? AND st.slot = cs.slot
       WHERE cs.chest_id = ?
       ORDER BY cs.slot
-    `).all(chestId)
+    `).all(chest.x, chest.y, chest.z, chest.x, chest.y, chest.z, chestId)
+    const bySlot = new Map(rows.map(row => [Number(row.slot), row]))
+    for (const row of this.db.db.prepare(`
+      SELECT sl.slot, sl.amount, sl.owner_uuid AS ownerUuid, i.item_key AS itemKey, i.item_id AS itemId,
+             i.display_name AS displayName, i.nbt_json AS nbtJson, i.meta_json AS metaJson,
+             '' AS tempReason
+      FROM slot_ledger sl
+      JOIN items i ON i.item_key = sl.item_key
+      WHERE sl.x = ? AND sl.y = ? AND sl.z = ? AND sl.amount > 0
+      ORDER BY sl.slot
+    `).all(chest.x, chest.y, chest.z)) {
+      bySlot.set(Number(row.slot), row)
+    }
+    const mergedRows = [...bySlot.values()].sort((a, b) => Number(a.slot) - Number(b.slot))
+    const pending = Boolean(this.db.db.prepare('SELECT 1 FROM slot_ledger_pending WHERE chest_id = ? LIMIT 1').get(chestId))
     const catalog = this.db.catalog
-    const items = rows.map(row => {
+    const items = mergedRows.map(row => {
       const base = this.adminItem(row)
-      const entry = { ...base, slot: Number(row.slot), amount: Number(row.amount || 0) }
+      const ownerUuid = String(row.ownerUuid || '')
+      const ownerLabel = ownerUuid
+        ? this.db.ownerLabel(ownerUuid)
+        : (row.tempReason === 'disputed' ? '待确认（多主人争议）' : (row.tempReason === 'unowned' ? '待确认（未认领）' : '未分配主人'))
+      const entry = {
+        ...base,
+        chestId: chest.chestId,
+        slot: Number(row.slot),
+        amount: Number(row.amount || 0),
+        ownerUuid,
+        ownerLabel,
+        tempReason: row.tempReason || '',
+        pending
+      }
       if (catalog?.isShulkerBox?.(row.itemId)) {
         entry.isShulker = true
         entry.shulkerContents = this.chestShulkerContents(base)
@@ -2159,6 +2238,7 @@ class CloudStoreWebServer {
       ok: true,
       chest,
       chestLabel: `${chest.x},${chest.y},${chest.z}`,
+      pending,
       items,
       types: items.length,
       total: items.reduce((sum, item) => sum + item.amount, 0),
@@ -2194,30 +2274,52 @@ class CloudStoreWebServer {
     }
     const service = this.requireService()
     const detail = await service.resyncBarrelForAdmin({ x, y, z }, admin)
-    return { ok: true, message: `已重读木桶 ${chest}。`, ...this.chestDetailFromLive(detail) }
+    const chestId = `${x},${y},${z}`
+    try {
+      const fresh = this.apiAdminChest(session, new URL(`http://localhost/api/admin/chest?chest=${encodeURIComponent(chestId)}`))
+      return { ...fresh, message: `已重读木桶 ${chest}。` }
+    } catch {
+      return { ok: true, message: `已重读木桶 ${chest}。`, ...this.chestDetailFromLive(detail, chestId) }
+    }
   }
 
-  chestDetailFromLive (detail) {
-    const items = (detail.items || []).map(item => ({
-      slot: item.slot,
-      itemKey: item.itemKey,
-      itemId: item.id,
-      displayName: item.name,
-      amount: item.amount,
-      shortCode: item.keyTail,
-      shulkerContents: Array.isArray(item.shulkerContents)
-        ? item.shulkerContents.map(entry => ({
-          itemId: entry.id,
-          displayName: entry.name,
-          amount: entry.n,
-          slotCount: entry.slots,
-          shortCode: entry.key
-        }))
-        : undefined,
-      isShulker: Array.isArray(item.shulkerContents)
-    }))
+  chestDetailFromLive (detail, fallbackChestId = '') {
+    const chestId = detail.chest?.chestId || fallbackChestId || (
+      Number.isInteger(detail.chest?.x) && Number.isInteger(detail.chest?.y) && Number.isInteger(detail.chest?.z)
+        ? `${detail.chest.x},${detail.chest.y},${detail.chest.z}`
+        : ''
+    )
+    const owners = (chestId && typeof this.db?.listSlotOwners === 'function') ? this.db.listSlotOwners(chestId) : new Map()
+    const pending = Boolean(chestId && this.db?.db?.prepare('SELECT 1 FROM slot_ledger_pending WHERE chest_id = ? LIMIT 1').get(chestId))
+    const items = (detail.items || []).map(item => {
+      const ownerUuid = String(owners.get(Number(item.slot)) || '')
+      const ownerLabel = ownerUuid ? this.db.ownerLabel(ownerUuid) : '未分配主人'
+      return {
+        chestId,
+        slot: item.slot,
+        itemKey: item.itemKey,
+        itemId: item.id,
+        displayName: item.name,
+        amount: item.amount,
+        ownerUuid,
+        ownerLabel,
+        pending,
+        shortCode: item.keyTail,
+        shulkerContents: Array.isArray(item.shulkerContents)
+          ? item.shulkerContents.map(entry => ({
+            itemId: entry.id,
+            displayName: entry.name,
+            amount: entry.n,
+            slotCount: entry.slots,
+            shortCode: entry.key
+          }))
+          : undefined,
+        isShulker: Array.isArray(item.shulkerContents)
+      }
+    })
     return {
-      chestLabel: detail.chest?.describe || `${detail.chest?.x},${detail.chest?.y},${detail.chest?.z}`,
+      chestLabel: detail.chest?.describe || chestId,
+      pending,
       types: detail.types,
       total: detail.total,
       items
@@ -2292,12 +2394,55 @@ class CloudStoreWebServer {
     const delta = action === 'add' ? amount : action === 'subtract' ? -Math.min(amount, current) : amount - current
     if (delta === 0) return { ok: true, message: '数量没有变化。' }
 
-    const changed = [{ ...item, amount: Math.abs(delta) }]
+    let after = current
     this.db.transaction(() => {
       this.db.adjustBalance(ownerUuid, itemKey, delta)
-      this.db.addTransaction(`web_admin_${action}`, 'ok', ownerUuid, this.db.ownerLabel(ownerUuid), changed, `admin=${user.username}; action=${action}; item=${itemKey}; amount=${amount}`)
+      after = this.db.getBalance(ownerUuid, itemKey)
+      const changed = [{ ...item, amount: Math.abs(after - current) }]
+      if (changed[0].amount) this.db.addTransaction(`web_admin_${action}`, 'ok', ownerUuid, this.db.ownerLabel(ownerUuid), changed, `admin=${user.username}; action=${action}; item=${itemKey}; amount=${amount}; actual=${changed[0].amount}`)
     })
-    return { ok: true, message: `已更新 ${this.db.ownerLabel(ownerUuid)} 的 ${item.displayName}：${current} -> ${current + delta}。` }
+    return { ok: true, message: `已更新 ${this.db.ownerLabel(ownerUuid)} 的 ${item.displayName}：${current} -> ${after}。` }
+  }
+
+  parseAdminTransferSlotSelection (entry) {
+    const hasSlotMode = entry && (entry.slots !== undefined || entry.unlocatedAmount !== undefined)
+    if (!hasSlotMode) return { slotMode: false }
+    if (entry.slots !== undefined && !Array.isArray(entry.slots)) throw new Error('待转移格子列表无效。')
+    const unlocatedRaw = entry.unlocatedAmount
+    const unlocatedAmount = (unlocatedRaw === undefined || unlocatedRaw === null || unlocatedRaw === '')
+      ? 0
+      : Number(unlocatedRaw)
+    if (!Number.isSafeInteger(unlocatedAmount) || unlocatedAmount < 0) throw new Error('无着账转移数量无效。')
+    const slots = (entry.slots || []).map(row => {
+      const hasCoords = row && row.x !== undefined && row.y !== undefined && row.z !== undefined
+      let chestId = String(row?.chestId || '').trim()
+      if (hasCoords) {
+        const x = Number(row.x)
+        const y = Number(row.y)
+        const z = Number(row.z)
+        if (![x, y, z].every(Number.isSafeInteger)) throw new Error('待转移格子坐标无效。')
+        if (chestId && chestId !== `${x},${y},${z}`) throw new Error('待转移格子坐标不一致。')
+        chestId = `${x},${y},${z}`
+      } else {
+        const parts = chestId.split(',')
+        if (parts.length !== 3 || parts.some(part => !/^-?\d+$/.test(part))) throw new Error('待转移格子坐标无效。')
+      }
+      const slot = Number(row?.slot)
+      if (!Number.isSafeInteger(slot) || slot < 0) throw new Error('待转移格子槽位无效。')
+      const hasAmount = row?.amount !== undefined && row?.amount !== null && row?.amount !== ''
+      const amount = hasAmount ? Number(row.amount) : undefined
+      if (hasAmount && (!Number.isSafeInteger(amount) || amount <= 0)) throw new Error('待转移格子预期数量无效。')
+      const [x, y, z] = chestId.split(',').map(Number)
+      return { chestId, x, y, z, slot, ...(hasAmount ? { amount } : {}) }
+    })
+    if (!slots.length && unlocatedAmount <= 0) throw new Error('请至少选择一个格子或填写无着账转移数量。')
+    return { slotMode: true, slots, unlocatedAmount }
+  }
+
+  adminTransferTransactionNote (baseNote, slotCount, unlocatedAmount) {
+    const parts = [baseNote, `slotCount=${slotCount}`]
+    if (unlocatedAmount > 0) parts.push(`unlocated=${unlocatedAmount}`)
+    return parts.join('; ')
   }
 
   apiAdminTransfer (session, body) {
@@ -2306,52 +2451,121 @@ class CloudStoreWebServer {
     const fromOwnerUuid = this.resolveAdminOwnerArgument(body.fromOwnerUuid || body.fromOwnerText || '')
     const toOwnerUuid = this.resolveAdminOwnerArgument(body.toOwnerUuid || body.toOwnerText || '')
     const itemKey = this.resolveAdminItemKey(body.itemKey || '')
-    const amount = Number.parseInt(body.amount, 10)
+    const slotSelection = this.parseAdminTransferSlotSelection(body)
     if (!fromOwnerUuid || !toOwnerUuid || !itemKey) throw new Error('缺少原归属、新归属或物品。')
     if (fromOwnerUuid === toOwnerUuid) throw new Error('原归属和新归属不能相同。')
-    if (!Number.isInteger(amount) || amount <= 0) throw new Error('转移数量必须大于 0。')
     const item = this.db.getItemByKey(itemKey)
     if (!item) throw new Error('找不到物品。')
+    if (slotSelection.slotMode) {
+      if (typeof this.db.transferSlots !== 'function') throw new Error('当前账本不支持按格子转移。')
+      if (slotSelection.slots.length > 2000) throw new Error('单次最多转移 2000 个格子。')
+      let result = null
+      this.db.transaction(() => {
+        result = this.db.transferSlots(fromOwnerUuid, toOwnerUuid, itemKey, {
+          slots: slotSelection.slots,
+          unlocatedAmount: slotSelection.unlocatedAmount
+        })
+        const moved = [{ ...item, amount: result.total }]
+        this.db.addTransaction('web_admin_transfer_out', 'ok', fromOwnerUuid, this.db.ownerLabel(fromOwnerUuid), moved,
+          this.adminTransferTransactionNote(`admin=${user.username}; to=${toOwnerUuid}`, result.slots.length, result.unlocated))
+        this.db.addTransaction('web_admin_transfer_in', 'ok', toOwnerUuid, this.db.ownerLabel(toOwnerUuid), moved,
+          this.adminTransferTransactionNote(`admin=${user.username}; from=${fromOwnerUuid}`, result.slots.length, result.unlocated))
+      })
+      const slotDetail = `${result.slots.length} 格${result.unlocated > 0 ? ` + 无着账 ${result.unlocated}` : ''}`
+      return {
+        ok: true,
+        total: result.total,
+        slotCount: result.slots.length,
+        unlocated: result.unlocated,
+        message: `已转移 ${item.displayName} x${result.total}（${slotDetail}）：${this.db.ownerLabel(fromOwnerUuid)} -> ${this.db.ownerLabel(toOwnerUuid)}。`
+      }
+    }
+    const amount = Number.parseInt(body.amount, 10)
+    if (!Number.isInteger(amount) || amount <= 0) throw new Error('转移数量必须大于 0。')
     const current = this.db.getBalance(fromOwnerUuid, itemKey)
     const movedAmount = Math.min(current, amount)
     if (movedAmount <= 0) throw new Error('原归属没有这个物品。')
-    const moved = [{ ...item, amount: movedAmount }]
+    let total = 0
     this.db.transaction(() => {
-      this.db.adjustBalance(fromOwnerUuid, itemKey, -movedAmount)
-      this.db.adjustBalance(toOwnerUuid, itemKey, movedAmount)
+      total = this.db.transferBalance(fromOwnerUuid, toOwnerUuid, itemKey, movedAmount).total
+      const moved = [{ ...item, amount: total }]
       this.db.addTransaction('web_admin_transfer_out', 'ok', fromOwnerUuid, this.db.ownerLabel(fromOwnerUuid), moved, `admin=${user.username}; to=${toOwnerUuid}`)
       this.db.addTransaction('web_admin_transfer_in', 'ok', toOwnerUuid, this.db.ownerLabel(toOwnerUuid), moved, `admin=${user.username}; from=${fromOwnerUuid}`)
     })
-    return { ok: true, message: `已转移 ${item.displayName} x${movedAmount}：${this.db.ownerLabel(fromOwnerUuid)} -> ${this.db.ownerLabel(toOwnerUuid)}。` }
+    return { ok: true, message: `已转移 ${item.displayName} x${total}：${this.db.ownerLabel(fromOwnerUuid)} -> ${this.db.ownerLabel(toOwnerUuid)}。` }
   }
 
   apiAdminTransferMany (body, user) {
     const toOwnerUuid = this.resolveAdminOwnerArgument(body.toOwnerUuid || body.toOwnerText || '')
     if (!toOwnerUuid) throw new Error('缺少目标玩家或仓库。')
     if (body.items.length > 200) throw new Error('单次最多转账 200 种物品。')
+    const seenBatchSlots = new Set()
+    let totalSlotsRequested = 0
     const requested = body.items.map(entry => {
       const fromOwnerUuid = this.resolveAdminOwnerArgument(entry.fromOwnerUuid || '')
       const itemKey = this.resolveAdminItemKey(entry.itemKey || '')
-      const amount = Number.parseInt(entry.amount, 10)
-      if (!fromOwnerUuid || !itemKey || !Number.isInteger(amount) || amount <= 0) throw new Error('待转账物品数据无效。')
+      const slotSelection = this.parseAdminTransferSlotSelection(entry)
+      if (!fromOwnerUuid || !itemKey) throw new Error('待转账物品数据无效。')
       if (fromOwnerUuid === toOwnerUuid) throw new Error(`目标不能与来源仓库 ${this.db.ownerLabel(fromOwnerUuid)} 相同。`)
       const item = this.db.getItemByKey(itemKey)
+      if (!item) throw new Error(`${this.db.ownerLabel(fromOwnerUuid)} 的物品不存在。`)
+      if (slotSelection.slotMode) {
+        if (typeof this.db.transferSlots !== 'function') throw new Error('当前账本不支持按格子转移。')
+        totalSlotsRequested += slotSelection.slots.length
+        if (totalSlotsRequested > 2000) throw new Error('单次最多转移 2000 个格子。')
+        for (const row of slotSelection.slots) {
+          const id = `${row.chestId}#${row.slot}`
+          if (seenBatchSlots.has(id)) throw new Error(`存在重复勾选的格子 ${id}，已取消本次转移。`)
+          seenBatchSlots.add(id)
+        }
+        return { fromOwnerUuid, itemKey, item, ...slotSelection }
+      }
+      const amount = Number.parseInt(entry.amount, 10)
+      if (!Number.isInteger(amount) || amount <= 0) throw new Error('待转账物品数据无效。')
       const current = this.db.getBalance(fromOwnerUuid, itemKey)
-      if (!item || current < amount) throw new Error(`${this.db.ownerLabel(fromOwnerUuid)} 的物品库存不足。`)
-      return { fromOwnerUuid, itemKey, amount, item }
+      if (current < amount) throw new Error(`${this.db.ownerLabel(fromOwnerUuid)} 的物品库存不足。`)
+      return { fromOwnerUuid, itemKey, amount, item, slotMode: false }
     })
     if (!requested.length) throw new Error('没有待转账物品。')
+    let total = 0
+    let movedSlotCount = 0
+    let movedUnlocated = 0
+    let usedSlotMode = false
     this.db.transaction(() => {
       for (const row of requested) {
-        const moved = [{ ...row.item, amount: row.amount }]
-        this.db.adjustBalance(row.fromOwnerUuid, row.itemKey, -row.amount)
-        this.db.adjustBalance(toOwnerUuid, row.itemKey, row.amount)
-        this.db.addTransaction('web_admin_transfer_out', 'ok', row.fromOwnerUuid, this.db.ownerLabel(row.fromOwnerUuid), moved, `admin=${user.username}; to=${toOwnerUuid}`)
-        this.db.addTransaction('web_admin_transfer_in', 'ok', toOwnerUuid, this.db.ownerLabel(toOwnerUuid), moved, `admin=${user.username}; from=${row.fromOwnerUuid}`)
+        let movedAmount = 0
+        let outNote = `admin=${user.username}; to=${toOwnerUuid}`
+        let inNote = `admin=${user.username}; from=${row.fromOwnerUuid}`
+        if (row.slotMode) {
+          usedSlotMode = true
+          const transferred = this.db.transferSlots(row.fromOwnerUuid, toOwnerUuid, row.itemKey, {
+            slots: row.slots,
+            unlocatedAmount: row.unlocatedAmount
+          })
+          movedAmount = transferred.total
+          movedSlotCount += transferred.slots.length
+          movedUnlocated += transferred.unlocated
+          outNote = this.adminTransferTransactionNote(outNote, transferred.slots.length, transferred.unlocated)
+          inNote = this.adminTransferTransactionNote(inNote, transferred.slots.length, transferred.unlocated)
+        } else {
+          movedAmount = this.db.transferBalance(row.fromOwnerUuid, toOwnerUuid, row.itemKey, row.amount).total
+        }
+        total += movedAmount
+        const moved = [{ ...row.item, amount: movedAmount }]
+        this.db.addTransaction('web_admin_transfer_out', 'ok', row.fromOwnerUuid, this.db.ownerLabel(row.fromOwnerUuid), moved, outNote)
+        this.db.addTransaction('web_admin_transfer_in', 'ok', toOwnerUuid, this.db.ownerLabel(toOwnerUuid), moved, inNote)
       }
     })
-    const total = requested.reduce((sum, row) => sum + row.amount, 0)
-    return { ok: true, message: `已向 ${this.db.ownerLabel(toOwnerUuid)} 转账 ${requested.length} 种、共 ${total} 个物品。` }
+    const extra = usedSlotMode
+      ? `（共 ${movedSlotCount} 格${movedUnlocated > 0 ? ` + 无着账 ${movedUnlocated} 个` : ''}）`
+      : ''
+    return {
+      ok: true,
+      total,
+      slotCount: movedSlotCount,
+      unlocated: movedUnlocated,
+      message: `已向 ${this.db.ownerLabel(toOwnerUuid)} 转账 ${requested.length} 项${extra}、共 ${total} 个物品。`
+    }
   }
 
   apiAdminMismatchDeduct (session, body) {
@@ -2450,9 +2664,14 @@ class CloudStoreWebServer {
     }
 
     const changed = [{ ...item, amount }]
+    let deducted = 0
     this.db.transaction(() => {
+      // 格子账下实物不动；无法按整格精确划转时由账本拒绝。
       this.db.adjustBalance(row.ownerUuid, row.itemKey, -amount)
-      this.db.addTransaction('web_admin_mismatch_deduct', 'ok', row.ownerUuid, this.db.ownerLabel(row.ownerUuid), changed, `admin=${user.username}; mismatch=${row.kind}; id=${row.id}; deduct=${amount}`)
+      deducted = current - this.db.getBalance(row.ownerUuid, row.itemKey)
+      if (deducted <= 0) throw new Error('库存没有减少，保留异常记录等待核对。')
+      changed[0].amount = deducted
+      this.db.addTransaction('web_admin_mismatch_deduct', 'ok', row.ownerUuid, this.db.ownerLabel(row.ownerUuid), changed, `admin=${user.username}; mismatch=${row.kind}; id=${row.id}; deduct=${deducted}`)
       this.db.db.prepare(`
         UPDATE inventory_mismatches
         SET status = 'resolved',
@@ -2463,9 +2682,9 @@ class CloudStoreWebServer {
               ELSE note || '；' || ?
             END
         WHERE id = ?
-      `).run(adjusted + amount, `Web已扣除账本库存 x${amount}`, `Web已扣除账本库存 x${amount}`, id)
+      `).run(adjusted + deducted, `Web已扣除账本库存 x${deducted}`, `Web已扣除账本库存 x${deducted}`, id)
     })
-    return `已扣除 ${this.db.ownerLabel(row.ownerUuid)} 的 ${row.displayName || row.itemId} x${amount}，异常已处理。`
+    return `已扣除 ${this.db.ownerLabel(row.ownerUuid)} 的 ${row.displayName || row.itemId} x${deducted}，异常已处理。`
   }
 
   apiAdminMismatchResolve (session, body) {
@@ -2492,6 +2711,7 @@ class CloudStoreWebServer {
     if (amount <= 0) throw new Error('异常数量无效。')
     const item = this.db.getItemByKey(row.itemKey) || this.db.rowToItem(row)
     const sourceOwnerUuid = row.ownerUuid || this.db.momoOwner || this.config.momoOwner
+    let transferred = 0
     this.db.transaction(() => {
       this.db.upsertItem(item)
       if (sourceOwnerUuid !== targetOwnerUuid) {
@@ -2499,20 +2719,23 @@ class CloudStoreWebServer {
         if (sourceBalance < amount) {
           throw new Error(`${this.db.ownerLabel(sourceOwnerUuid)} 的 ${row.displayName || row.itemId} 仅剩 x${sourceBalance}，不足以转入 x${amount}。请重新同步库存异常。`)
         }
-        this.db.adjustBalance(sourceOwnerUuid, row.itemKey, -amount)
-        this.db.adjustBalance(targetOwnerUuid, row.itemKey, amount)
-        this.db.addTransaction('web_admin_mismatch_transfer_out', 'ok', sourceOwnerUuid, this.db.ownerLabel(sourceOwnerUuid), [{ ...item, amount }], `mismatch #${row.id}; admin=${user.username}; to=${targetOwnerUuid}`)
+        // 多余物品在桶里是整格的：整格从来源主人划给目标主人（实物不动）。
+        transferred = this.db.transferBalance(sourceOwnerUuid, targetOwnerUuid, row.itemKey, amount).total
+        this.db.addTransaction('web_admin_mismatch_transfer_out', 'ok', sourceOwnerUuid, this.db.ownerLabel(sourceOwnerUuid), [{ ...item, amount: transferred }], `mismatch #${row.id}; admin=${user.username}; to=${targetOwnerUuid}`)
       }
-      this.db.addTransaction('web_admin_mismatch_transfer', 'ok', targetOwnerUuid, this.db.ownerLabel(targetOwnerUuid), [{ ...item, amount }], `mismatch #${row.id}; admin=${user.username}; source=physical_extra`)
+      if (transferred > 0) this.db.addTransaction('web_admin_mismatch_transfer', 'ok', targetOwnerUuid, this.db.ownerLabel(targetOwnerUuid), [{ ...item, amount: transferred }], `mismatch #${row.id}; admin=${user.username}; source=physical_extra`)
+      const note = transferred > 0 ? `Web已转入目标库存 x${transferred}` : 'Web确认物品已属于目标库存，无需转账'
       this.db.db.prepare(`
         UPDATE inventory_mismatches
         SET status = 'resolved', resolved_at = CURRENT_TIMESTAMP,
             owner_uuid = ?, username = ?,
             note = CASE WHEN note = '' THEN ? ELSE note || '；' || ? END
         WHERE id = ?
-      `).run(targetOwnerUuid, this.db.ownerLabel(targetOwnerUuid), `Web已转入目标库存 x${amount}`, `Web已转入目标库存 x${amount}`, id)
+      `).run(targetOwnerUuid, this.db.ownerLabel(targetOwnerUuid), note, note, id)
     })
-    return `已把多余的 ${row.displayName || row.itemId} x${amount} 转入 ${this.db.ownerLabel(targetOwnerUuid)}。`
+    return transferred > 0
+      ? `已把多余的 ${row.displayName || row.itemId} x${transferred} 转入 ${this.db.ownerLabel(targetOwnerUuid)}。`
+      : `这些 ${row.displayName || row.itemId} 已属于 ${this.db.ownerLabel(targetOwnerUuid)}，无需转账，异常已关闭。`
   }
 
   resolveAdminOwnerArgument (value) {
@@ -2862,6 +3085,7 @@ class CloudStoreWebServer {
       web_admin_set: '管理员设置库存',
       web_admin_transfer_out: '管理员转出',
       web_admin_transfer_in: '管理员转入',
+      item_identity_update: '同格物品更新',
       web_admin_mismatch_deduct: '异常扣除',
       web_admin_mismatch_transfer_out: '多余物品从 momo 转出',
       web_admin_mismatch_transfer: '多余物品转入库存',
@@ -2953,7 +3177,9 @@ class CloudStoreWebServer {
       batch: '批次',
       reason: '原因',
       usedSlots: '已用格数',
-      quotaSlots: '额度格数'
+      quotaSlots: '额度格数',
+      slotCount: '转移格数',
+      unlocated: '无着账数量'
     }
     const valueLabels = {
       personal: '个人仓库',
@@ -3511,18 +3737,20 @@ const HTML = `<!doctype html>
     .selected-empty { color: var(--muted); padding: 4px 6px; }
     .pick {
       display: inline-grid;
-      grid-template-columns: minmax(80px, auto) 64px 28px;
+      grid-template-columns: minmax(76px, auto) auto 28px;
       align-items: center;
       gap: 5px;
       border: 1px solid #3d3323;
       background: #1d1811;
       border-radius: 7px;
       padding: 4px 5px;
-      max-width: 260px;
+      max-width: 300px;
     }
     .pick-name { color: var(--gold); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .pick input { min-width: 0; width: 64px; padding: 5px 6px; }
     .pick button { width: 28px; height: 28px; padding: 0; min-width: 0; color: var(--muted); }
+    .pick button.pick-meta { width: auto; height: 26px; padding: 0 7px; border: 1px solid #493a25; background: #262016; color: #f4d48a; font-size: 12px; white-space: nowrap; }
+    .pick button.pick-meta:hover { border-color: var(--gold); color: #fff; }
     .selected-clear { padding: 6px 9px; min-width: 0; align-self: stretch; }
     .tooltip {
       position: fixed;
@@ -3619,7 +3847,29 @@ const HTML = `<!doctype html>
     .chest-slots-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(86px, 1fr)); gap: 8px; margin-top: 10px; }
     .chest-item { width: auto; }
     .chest-item .code { color: var(--muted); font-size: 11px; margin-top: 3px; }
+    .chest-item .owner-tag { color: #f4d48a; font-size: 11px; margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: center; }
+    .chest-item.pending { opacity: .68; cursor: not-allowed; border-style: dashed; }
+    .chest-item.pending .owner-tag { color: var(--orange); }
     .chest-item.chest-shulker-item { border-color: #4a3921; background: #1b1712; }
+    .chest-transfer-bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 10px; padding: 9px 10px; border: 1px solid #353027; border-radius: 8px; background: #121214; }
+    .chest-transfer-bar input { min-width: 170px; flex: 0 1 220px; }
+    .slot-picker-summary { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; margin-bottom: 10px; padding: 9px 11px; border: 1px solid var(--line); border-radius: 8px; background: #121214; font-size: 13px; }
+    .slot-picker-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+    .slot-picker-actions input { width: 140px; }
+    .slot-picker-list { display: grid; gap: 10px; }
+    .slot-barrel-group { border: 1px solid var(--line); border-radius: 8px; background: #121214; overflow: hidden; }
+    .slot-barrel-head { display: flex; gap: 10px; align-items: center; justify-content: space-between; padding: 8px 11px; background: #1b1814; border-bottom: 1px solid var(--line); font-size: 13px; }
+    .slot-barrel-head code { color: var(--gold); }
+    .slot-barrel-rows { display: grid; grid-template-columns: repeat(auto-fill, minmax(175px, 1fr)); gap: 6px; padding: 9px; }
+    .slot-row { display: flex; gap: 7px; align-items: center; padding: 7px 9px; border: 1px solid #2b2b31; border-radius: 7px; background: #16161a; cursor: pointer; font-size: 13px; user-select: none; }
+    .slot-row:hover { border-color: #5d492a; }
+    .slot-row.checked { border-color: var(--gold); background: #211b12; }
+    .slot-row.disabled { opacity: .62; cursor: not-allowed; }
+    .slot-row input { width: auto; margin: 0; accent-color: var(--gold); }
+    .slot-row strong { margin-left: auto; color: var(--gold); }
+    .slot-pending-badge { font-size: 11px; color: var(--orange); }
+    .slot-unlocated-box { display: flex; flex-wrap: wrap; gap: 9px; align-items: center; margin-top: 10px; padding: 9px 11px; border: 1px solid #493a25; border-radius: 8px; background: #1a1712; font-size: 13px; }
+    .slot-unlocated-box input { width: 110px; }
     .chest-shulker-contents { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 10px; }
     .chest-shulker-contents .shulker-entry { display: flex; gap: 8px; align-items: center; padding: 4px 0; font-size: 13px; }
     .chest-detail-head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 6px; }
@@ -4217,7 +4467,7 @@ const HTML = `<!doctype html>
             <button id="adminInvLoad" class="primary">查询</button>
           </div>
           <div class="admin-transfer-top">
-            <div id="adminSelectedList" class="selected-list"><span class="selected-empty">点击物品加入待转账列表</span></div>
+            <div id="adminSelectedList" class="selected-list"><span class="selected-empty">点击下方物品选择格子加入待转账列表</span></div>
             <input id="adminTransferTarget" placeholder="目标玩家 ID 或仓库名">
             <button id="adminTransferRun" class="solid">转账</button>
           </div>
@@ -4383,10 +4633,38 @@ const HTML = `<!doctype html>
       <div class="nbt-foot"><span id="nbtModalHint" class="muted"></span></div>
     </div>
   </div>
+  <div id="slotTransferModal" class="nbt-modal-backdrop hidden">
+    <div class="nbt-modal" role="dialog" aria-modal="true">
+      <div class="nbt-head">
+        <div id="slotModalTitle" class="nbt-title">选择要转移的格子</div>
+        <button id="slotModalClose" class="ghost">关闭</button>
+      </div>
+      <div class="nbt-body">
+        <div id="slotModalSummary" class="slot-picker-summary"></div>
+        <div class="slot-picker-actions">
+          <button id="slotPickSelectAll" type="button" class="primary">全选可用格</button>
+          <button id="slotPickClear" type="button" class="ghost">清空</button>
+          <input id="slotPickTargetAmount" type="number" min="1" placeholder="输入目标数量">
+          <button id="slotPickMatchBtn" type="button" class="primary">自动凑整格</button>
+          <span id="slotPickHint" class="muted"></span>
+        </div>
+        <div id="slotModalList" class="slot-picker-list"></div>
+        <div id="slotModalUnlocated" class="slot-unlocated-box hidden">
+          <span>无着账可用：<strong id="slotUnlocatedAvail">0</strong> 个</span>
+          <label style="display:inline-flex;gap:6px;align-items:center">本次转移无着账 <input id="slotUnlocatedInput" type="number" min="0" value="0"></label>
+        </div>
+      </div>
+      <div class="nbt-foot">
+        <span id="slotModalFootSummary" class="muted" style="margin-right:auto"></span>
+        <button id="slotModalCancel" type="button" class="ghost">取消</button>
+        <button id="slotModalConfirm" type="button" class="solid">加入待转账列表</button>
+      </div>
+    </div>
+  </div>
   <div id="tooltip" class="tooltip"></div>
 
   <script>
-    const state = { view: 'inventory', myTab: 'organizations', myPersonalAliasItemKey: '', myGlobalAliasItemKey: '', user: null, owners: [], owner: '', items: [], tx: [], txPage: 1, txTotalPages: 1, txView: 'list', selected: new Map(), aliasMode: false, aliasItem: null, adminTab: 'inventory', adminAliasMode: false, adminGlobalAliasItem: null, adminOrganizationName: '', adminInventoryLoadId: 0, adminOwners: [], adminInventoryRows: new Map(), adminMismatchRows: new Map(), adminSelected: new Map(), adminAliasItem: null, adminTxPage: 1, adminTxTotalPages: 1, adminTxView: 'list', adminPaymentPage: 1, adminPaymentTotalPages: 1, actionCooldownUntil: 0, actionCooldownTimer: null, iconRenderId: 0, activePoll: null, iconCache: new Map(), inventoryCache: new Map(), inventoryLoadId: 0, shulkerBoxView: false, adminShulkerBoxView: false, bulkItems: [], lastInventoryStats: null, iconScrollTimer: null, tipLocked: false, onlinePlayersTimer: null, loginChallengeTimer: null, loginChallengeExpiresAt: 0, loginChallengeCommand: '', subscriptionData: null, subscriptionOrganizationOwner: '', adminSubscriptionUserUuid: '' };
+    const state = { view: 'inventory', myTab: 'organizations', myPersonalAliasItemKey: '', myGlobalAliasItemKey: '', user: null, owners: [], owner: '', items: [], tx: [], txPage: 1, txTotalPages: 1, txView: 'list', selected: new Map(), aliasMode: false, aliasItem: null, adminTab: 'inventory', adminAliasMode: false, adminGlobalAliasItem: null, adminOrganizationName: '', adminInventoryLoadId: 0, adminOwners: [], adminInventoryRows: new Map(), adminMismatchRows: new Map(), adminSelected: new Map(), adminChestSelectedSlots: new Map(), adminChestDetailData: null, slotModal: null, adminAliasItem: null, adminTxPage: 1, adminTxTotalPages: 1, adminTxView: 'list', adminPaymentPage: 1, adminPaymentTotalPages: 1, actionCooldownUntil: 0, actionCooldownTimer: null, iconRenderId: 0, activePoll: null, iconCache: new Map(), inventoryCache: new Map(), inventoryLoadId: 0, shulkerBoxView: false, adminShulkerBoxView: false, bulkItems: [], lastInventoryStats: null, iconScrollTimer: null, tipLocked: false, onlinePlayersTimer: null, loginChallengeTimer: null, loginChallengeExpiresAt: 0, loginChallengeCommand: '', subscriptionData: null, subscriptionOrganizationOwner: '', adminSubscriptionUserUuid: '' };
     const $ = id => document.getElementById(id);
     const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
     const num = value => Number(value || 0).toLocaleString('zh-CN');
@@ -5028,6 +5306,9 @@ const HTML = `<!doctype html>
         item.adminDisplayName && item.adminDisplayName !== item.displayName ? '<div class="tip-line">默认名：' + esc(item.adminDisplayName) + '</div>' : '',
         item.ownerLabel ? '<div class="tip-line">归属：' + esc(item.ownerLabel) + '</div>' : '',
         '<div class="tip-line">可取：' + num(item.available ?? item.amount) + (Number(item.reserved || 0) > 0 ? '（总量 ' + num(item.amount) + '，预留 ' + num(item.reserved) + '）' : '') + bulkAmountSuffix(item) + '</div>',
+        item.slotCount !== undefined && (Number(item.slotCount || 0) > 0 || Number(item.unlocatedAmount || 0) > 0)
+          ? '<div class="tip-line">格子分布：' + num(item.slotCount) + ' 格（已定位 ' + num(item.locatedAmount || 0) + (Number(item.unlocatedAmount || 0) > 0 ? '，无着账 ' + num(item.unlocatedAmount) : '') + '）</div>'
+          : '',
         '<div class="tip-line">ID：' + esc(item.itemId) + '</div>'
       ].filter(Boolean);
       if (shulker.length) {
@@ -5706,12 +5987,206 @@ const HTML = `<!doctype html>
       }
       const rows = [...state.adminSelected.values()];
       if (!rows.length) {
-        $('adminSelectedList').innerHTML = '<span class="selected-empty">点击物品加入待转账列表</span>';
+        $('adminSelectedList').innerHTML = '<span class="selected-empty">点击下方物品选择格子加入待转账列表</span>';
       } else {
-        $('adminSelectedList').innerHTML = rows.map(row =>
-          '<div class="pick" data-admin-pick="' + esc(row.selectionKey) + '"><span class="pick-name" title="' + esc(row.ownerLabel + ' · ' + row.displayName) + '">' + esc(row.displayName) + '</span><input type="number" min="1" max="' + esc(row.amount) + '" value="' + esc(row.selectedAmount) + '" data-admin-pick-amount><button class="ghost" data-admin-pick-remove>×</button></div>'
-        ).join('') + '<button class="ghost selected-clear" data-admin-pick-clear>清空</button>';
+        $('adminSelectedList').innerHTML = rows.map(row => {
+          const slotCount = Array.isArray(row.selectedSlots) ? row.selectedSlots.length : 0;
+          const unlocated = Number(row.selectedUnlocated || 0);
+          const metaLabel = slotCount > 0
+            ? slotCount + '格' + (unlocated > 0 ? '+' + unlocated : '') + ' · ' + shortCount(row.selectedAmount)
+            : (unlocated > 0 ? '无着账 · ' + shortCount(row.selectedAmount) : shortCount(row.selectedAmount));
+          return '<div class="pick" data-admin-pick="' + esc(row.selectionKey) + '"><span class="pick-name" title="' + esc(row.ownerLabel + ' · ' + row.displayName) + '">' + esc(row.displayName) + '</span><button type="button" class="pick-meta" data-admin-pick-edit title="点击修改已选格子">' + esc(metaLabel) + '</button><button type="button" class="ghost" data-admin-pick-remove>×</button></div>';
+        }).join('') + '<button type="button" class="ghost selected-clear" data-admin-pick-clear>清空</button>';
       }
+    }
+
+    function slotPickKey(slot) {
+      return slot.chestId + '#' + slot.slot;
+    }
+
+    function matchWholeSlotsForTarget(slots, availableUnlocated, target) {
+      const avail = (slots || []).filter(slot => !slot.pending && Number(slot.amount || 0) > 0).map(slot => ({ ...slot, amount: Number(slot.amount) }));
+      const totalLocated = avail.reduce((sum, slot) => sum + slot.amount, 0);
+      if (target <= 0 || target > totalLocated + availableUnlocated) return null;
+      const solveRange = (minSum, maxSum) => {
+        if (minSum === 0 && maxSum >= 0) return [];
+        const sorted = avail.slice().sort((a, b) => b.amount - a.amount || a.chestId.localeCompare(b.chestId) || a.slot - b.slot);
+        let greedySum = 0;
+        const greedy = [];
+        for (const slot of sorted) {
+          if (greedySum + slot.amount <= maxSum) {
+            greedy.push(slot);
+            greedySum += slot.amount;
+            if (greedySum >= minSum) return greedy;
+          }
+        }
+        const groups = new Map();
+        for (const slot of sorted) {
+          if (slot.amount > maxSum) continue;
+          if (!groups.has(slot.amount)) groups.set(slot.amount, []);
+          groups.get(slot.amount).push(slot);
+        }
+        const reachable = new Map([[0, null]]);
+        for (const [amount, list] of groups) {
+          let index = 0;
+          for (let size = 1; index < list.length; size *= 2) {
+            const chunk = list.slice(index, index + size);
+            index += chunk.length;
+            const value = amount * chunk.length;
+            for (const [sum, prev] of [...reachable]) {
+              const next = sum + value;
+              if (next > maxSum || reachable.has(next)) continue;
+              const node = { chunk, prev };
+              if (next >= minSum) {
+                const picks = [];
+                for (let cur = node; cur; cur = cur.prev) picks.push(...cur.chunk);
+                return picks;
+              }
+              reachable.set(next, node);
+              if (reachable.size > 50000) return 'overflow';
+            }
+          }
+        }
+        return null;
+      };
+      // 优先只拿整格刚好凑出目标；凑不出再用无着账补齐差额。
+      let picked = solveRange(target, target);
+      if (picked === 'overflow') return 'overflow';
+      if (picked) return { slots: picked, unlocated: 0 };
+      if (availableUnlocated > 0) {
+        const minLocated = Math.max(0, target - availableUnlocated);
+        picked = solveRange(minLocated, target);
+        if (picked === 'overflow') return 'overflow';
+        if (picked) {
+          const locatedSum = picked.reduce((sum, slot) => sum + slot.amount, 0);
+          return { slots: picked, unlocated: target - locatedSum };
+        }
+      }
+      return null;
+    }
+
+    function updateSlotModalSummary() {
+      const modal = state.slotModal;
+      if (!modal) return;
+      let slotCount = 0;
+      let locatedSum = 0;
+      for (const slot of modal.slots) {
+        if (modal.checkedKeys.has(slotPickKey(slot)) && !slot.pending) {
+          slotCount++;
+          locatedSum += Number(slot.amount || 0);
+        }
+      }
+      const unlocated = Math.max(0, Math.min(modal.unlocatedAmount, Number.parseInt($('slotUnlocatedInput').value, 10) || 0));
+      modal.unlocatedSelected = unlocated;
+      const total = locatedSum + unlocated;
+      const existing = state.adminSelected.has(modal.selectionKey);
+      $('slotModalFootSummary').textContent = '已选 ' + slotCount + ' 格（' + num(locatedSum) + ' 个）' + (unlocated > 0 ? ' + 无着账 ' + num(unlocated) + ' 个' : '') + ' = 共 ' + num(total) + ' 个';
+      $('slotModalConfirm').textContent = total > 0 ? (existing ? '更新已选格子' : '加入待转账列表') : (existing ? '移出待转账列表' : '关闭');
+      for (const rowEl of $('slotModalList').querySelectorAll('[data-slot-row]')) {
+        const key = rowEl.dataset.slotRow;
+        const checked = modal.checkedKeys.has(key);
+        rowEl.classList.toggle('checked', checked);
+        const box = rowEl.querySelector('[data-slot-check]');
+        if (box) box.checked = checked;
+      }
+    }
+
+    function renderSlotModalList() {
+      const modal = state.slotModal;
+      if (!modal) return;
+      const groups = new Map();
+      for (const slot of modal.slots) {
+        if (!groups.has(slot.chestId)) groups.set(slot.chestId, []);
+        groups.get(slot.chestId).push(slot);
+      }
+      if (!groups.size) {
+        $('slotModalList').innerHTML = '<p class="muted" style="text-align:center;margin:14px 0">没有找到对应的物理格子记录。</p>';
+      } else {
+        $('slotModalList').innerHTML = [...groups.entries()].map(([chestId, list]) => {
+          const groupSum = list.reduce((sum, slot) => sum + Number(slot.amount || 0), 0);
+          const hasTransferable = list.some(slot => !slot.pending);
+          const toggleBtn = hasTransferable && list.length > 1
+            ? '<button type="button" class="ghost" data-slot-barrel-toggle="' + esc(chestId) + '">全选/取消本桶</button>'
+            : '';
+          const rowsHtml = list.map(slot => {
+            const key = slotPickKey(slot);
+            const checked = !slot.pending && modal.checkedKeys.has(key);
+            return '<label class="slot-row' + (checked ? ' checked' : '') + (slot.pending ? ' disabled' : '') + '" data-slot-row="' + esc(key) + '">' +
+              '<input type="checkbox" data-slot-check="' + esc(key) + '"' + (checked ? ' checked' : '') + (slot.pending ? ' disabled' : '') + '>' +
+              '<span>槽 #' + esc(slot.slot) + '</span>' +
+              (slot.pending ? '<span class="slot-pending-badge">待确认</span>' : '') +
+              '<strong>x' + num(slot.amount) + '</strong></label>';
+          }).join('');
+          return '<div class="slot-barrel-group"><div class="slot-barrel-head"><span>木桶 <code>' + esc(chestId) + '</code> · ' + list.length + ' 格 / 共 ' + num(groupSum) + ' 个</span>' + toggleBtn + '</div><div class="slot-barrel-rows">' + rowsHtml + '</div></div>';
+        }).join('');
+      }
+      const unlocatedBox = $('slotModalUnlocated');
+      if (modal.unlocatedAmount > 0) {
+        unlocatedBox.classList.remove('hidden');
+        $('slotUnlocatedAvail').textContent = num(modal.unlocatedAmount);
+        $('slotUnlocatedInput').max = String(modal.unlocatedAmount);
+        $('slotUnlocatedInput').value = String(modal.unlocatedSelected || 0);
+      } else {
+        unlocatedBox.classList.add('hidden');
+        $('slotUnlocatedInput').value = '0';
+      }
+      updateSlotModalSummary();
+    }
+
+    function closeSlotModal() {
+      $('slotTransferModal').classList.add('hidden');
+      $('slotModalList').innerHTML = '';
+      $('slotPickHint').textContent = '';
+      $('slotPickTargetAmount').value = '';
+      state.slotModal = null;
+    }
+
+    async function openAdminSlotModal(row, selectionKey) {
+      hideTip();
+      const requestSeq = (state.slotModalSeq = (state.slotModalSeq || 0) + 1);
+      $('slotModalTitle').textContent = (row.displayName || row.itemId) + ' · ' + (row.ownerLabel || row.ownerUuid);
+      $('slotModalSummary').innerHTML = '<span class="muted">正在加载格子明细……</span>';
+      $('slotModalList').innerHTML = '';
+      $('slotModalUnlocated').classList.add('hidden');
+      $('slotPickHint').textContent = '';
+      $('slotPickTargetAmount').value = '';
+      $('slotModalFootSummary').textContent = '';
+      $('slotModalConfirm').disabled = true;
+      $('slotTransferModal').classList.remove('hidden');
+      let data;
+      try {
+        data = await api('/api/admin/inventory/slots', { ownerUuid: row.ownerUuid, itemKey: row.itemKey });
+      } catch (error) {
+        if (state.slotModalSeq === requestSeq) closeSlotModal();
+        throw error;
+      }
+      if (state.slotModalSeq !== requestSeq || $('slotTransferModal').classList.contains('hidden')) return;
+      const slots = data.slots || [];
+      const unlocatedAmount = Number(data.unlocatedAmount || 0);
+      const existing = state.adminSelected.get(selectionKey);
+      const checkedKeys = new Set();
+      let unlocatedSelected = 0;
+      if (existing) {
+        const validSet = new Set(slots.filter(slot => !slot.pending).map(slotPickKey));
+        for (const picked of existing.selectedSlots || []) {
+          const key = slotPickKey(picked);
+          if (validSet.has(key)) checkedKeys.add(key);
+        }
+        unlocatedSelected = Math.max(0, Math.min(unlocatedAmount, Number(existing.selectedUnlocated || 0)));
+      } else if (slots.length === 1 && !slots[0].pending && unlocatedAmount === 0) {
+        checkedKeys.add(slotPickKey(slots[0]));
+      }
+      state.slotModal = { selectionKey, row, data, slots, unlocatedAmount, checkedKeys, unlocatedSelected };
+      const boxedNote = !state.adminShulkerBoxView && Number(row.boxedAmount || 0) > 0
+        ? '<span class="muted">另有 ' + num(row.boxedAmount) + ' 个在潜影盒内（需勾选“显示潜影盒”按盒转移）</span>'
+        : '';
+      $('slotModalSummary').innerHTML =
+        '<span>账面总量：<strong>' + num(data.balance) + '</strong></span>' +
+        '<span>已定位格子：<strong>' + slots.length + ' 格（' + num(data.locatedAmount) + ' 个）</strong></span>' +
+        (unlocatedAmount > 0 ? '<span>无着账：<strong>' + num(unlocatedAmount) + ' 个</strong></span>' : '') +
+        boxedNote;
+      $('slotModalConfirm').disabled = false;
+      renderSlotModalList();
     }
 
     function compactAdminItemHtml(row, index, selected = false) {
@@ -5733,7 +6208,17 @@ const HTML = `<!doctype html>
           let target = bucket.get(key);
           if (!target) {
             target = { ...item, shulkerContents: [], looseAmount: 0, boxedAmount: 0, ownerUuid: row.ownerUuid, ownerLabel: row.ownerLabel };
+            if (row.slotCount !== undefined) {
+              target.slotCount = 0;
+              target.locatedAmount = 0;
+              target.unlocatedAmount = 0;
+            }
             bucket.set(key, target);
+          }
+          if (loose > 0 && row.slotCount !== undefined) {
+            target.slotCount = Number(row.slotCount || 0);
+            target.locatedAmount = Number(row.locatedAmount || 0);
+            target.unlocatedAmount = Number(row.unlocatedAmount || 0);
           }
           target.looseAmount += loose;
           target.boxedAmount += boxed;
@@ -5969,13 +6454,32 @@ const HTML = `<!doctype html>
       const target = $('adminTransferTarget').value.trim();
       const rows = [...state.adminSelected.values()];
       if (!target) throw new Error('请输入目标玩家 ID 或仓库名。');
-      if (!rows.length) throw new Error('请先选择要转账的物品。');
+      if (!rows.length) throw new Error('请先点击物品选择要转移的格子。');
       const total = rows.reduce((sum, row) => sum + Number(row.selectedAmount || 0), 0);
-      if (!confirm('确认把已选的 ' + rows.length + ' 种、共 ' + total + ' 个物品转账给 ' + target + ' 吗？')) return;
-      const data = await post('/api/admin/transfer', { toOwnerText: target, items: rows.map(row => ({ fromOwnerUuid: row.ownerUuid, itemKey: row.itemKey, amount: row.selectedAmount })) });
+      const totalSlots = rows.reduce((sum, row) => sum + Number(row.selectedSlots?.length || 0), 0);
+      const totalUnlocated = rows.reduce((sum, row) => sum + Number(row.selectedUnlocated || 0), 0);
+      const previewLines = rows.slice(0, 10).map(row => {
+        const slots = (row.selectedSlots || []).slice(0, 4).map(slot => slot.chestId + '#' + slot.slot + '(x' + slot.amount + ')').join('、');
+        const more = (row.selectedSlots?.length || 0) > 4 ? ' 等' + row.selectedSlots.length + '格' : '';
+        const unloc = Number(row.selectedUnlocated || 0) > 0 ? (slots ? ' + ' : '') + '无着账x' + row.selectedUnlocated : '';
+        return '· ' + (row.ownerLabel || row.ownerUuid) + ' 的 ' + row.displayName + '：' + slots + more + unloc + ' = ' + row.selectedAmount;
+      });
+      if (rows.length > 10) previewLines.push('……其余 ' + (rows.length - 10) + ' 项');
+      const summary = '确认向 ' + target + ' 按整格转移以下 ' + rows.length + ' 项（共 ' + totalSlots + ' 格' + (totalUnlocated > 0 ? ' + 无着账 ' + totalUnlocated + ' 个' : '') + '，合计 ' + total + ' 个）吗？\\n\\n' + previewLines.join('\\n');
+      if (!confirm(summary)) return;
+      const data = await post('/api/admin/transfer', {
+        toOwnerText: target,
+        items: rows.map(row => ({
+          fromOwnerUuid: row.ownerUuid,
+          itemKey: row.itemKey,
+          slots: row.selectedSlots || [],
+          unlocatedAmount: Number(row.selectedUnlocated || 0)
+        }))
+      });
       toast(data.message);
       state.adminOwners = [];
       await loadAdminInventory();
+      if (state.adminChestId) openAdminChest(state.adminChestId).catch(() => {});
     }
 
     function setAdminAliasMode(enabled) {
@@ -6251,6 +6755,7 @@ const HTML = `<!doctype html>
 
     async function openAdminChest(chestId) {
       state.adminChestId = chestId
+      state.adminChestSelectedSlots.clear()
       document.querySelectorAll('[data-admin-chest]').forEach(el => el.classList.toggle('selected', el.dataset.adminChest === chestId))
       const detailEl = $('adminChestDetail')
       detailEl.classList.remove('hidden')
@@ -6263,47 +6768,154 @@ const HTML = `<!doctype html>
       }
     }
 
+    function updateAdminChestTransferSummary() {
+      const data = state.adminChestDetailData
+      const summaryEl = $('adminChestSelectedSummary')
+      if (!data || !summaryEl) return
+      const items = data.items || []
+      let slotCount = 0
+      let totalAmount = 0
+      const owners = new Set()
+      for (const item of items) {
+        if (!state.adminChestSelectedSlots.has(item.slot) || !item.ownerUuid || item.pending) continue
+        slotCount++
+        totalAmount += Number(item.amount || 0)
+        owners.add(item.ownerLabel || item.ownerUuid)
+      }
+      summaryEl.textContent = slotCount > 0
+        ? '已选 ' + slotCount + ' 格（共 ' + num(totalAmount) + ' 个，来自 ' + [...owners].join('、') + '）'
+        : '点击上方可转移格子勾选（灰色虚线为待确认/未分配归属，不可直接转移）'
+      for (const card of $('adminChestDetail').querySelectorAll('[data-chest-slot]')) {
+        const slot = Number(card.dataset.chestSlot)
+        card.classList.toggle('selected', state.adminChestSelectedSlots.has(slot))
+      }
+    }
+
+    async function runAdminChestTransfer() {
+      const data = state.adminChestDetailData
+      const chestId = data?.chest?.chestId || data?.chestLabel || state.adminChestId
+      const target = $('adminChestTransferTarget')?.value.trim() || ''
+      if (!target) throw new Error('请输入目标玩家 ID 或仓库名。')
+      const picked = (data?.items || []).filter(item => state.adminChestSelectedSlots.has(item.slot) && item.ownerUuid && !item.pending)
+      if (!picked.length) throw new Error('请先勾选要转移的格子。')
+      const grouped = new Map()
+      for (const item of picked) {
+        const groupKey = item.ownerUuid + '\u0000' + item.itemKey
+        let group = grouped.get(groupKey)
+        if (!group) {
+          group = {
+            fromOwnerUuid: item.ownerUuid,
+            ownerLabel: item.ownerLabel || item.ownerUuid,
+            itemKey: item.itemKey,
+            displayName: item.displayName || item.itemId,
+            slots: [],
+            total: 0
+          }
+          grouped.set(groupKey, group)
+        }
+        group.slots.push({ chestId, slot: item.slot, amount: Number(item.amount || 0) })
+        group.total += Number(item.amount || 0)
+      }
+      const totalAmount = picked.reduce((sum, item) => sum + Number(item.amount || 0), 0)
+      const preview = [...grouped.values()].slice(0, 8).map(group =>
+        '· ' + group.ownerLabel + ' · ' + group.displayName + '（槽 ' + group.slots.map(s => '#' + s.slot).join('、') + '）= ' + group.total
+      )
+      if (grouped.size > 8) preview.push('……其余 ' + (grouped.size - 8) + ' 组')
+      if (!confirm('确认把木桶 ' + chestId + ' 中已选的 ' + picked.length + ' 格（共 ' + totalAmount + ' 个）转移给 ' + target + ' 吗？\\n\\n' + preview.join('\\n'))) return
+      const res = await post('/api/admin/transfer', {
+        toOwnerText: target,
+        items: [...grouped.values()].map(group => ({
+          fromOwnerUuid: group.fromOwnerUuid,
+          itemKey: group.itemKey,
+          slots: group.slots,
+          unlocatedAmount: 0
+        }))
+      })
+      toast(res.message)
+      state.adminChestSelectedSlots.clear()
+      state.adminOwners = []
+      await openAdminChest(chestId)
+      loadAdminChests().catch(() => {})
+      if (state.adminInventoryItems) loadAdminInventory().catch(() => {})
+    }
+
     function renderAdminChestDetail(data) {
+      state.adminChestDetailData = data
       const detailEl = $('adminChestDetail')
       const items = data.items || []
-      const chestId = data.chestLabel
+      const chestId = data.chest?.chestId || data.chestLabel
       const shulkerSlots = items.filter(item => item.isShulker)
-      // 库存界面风格：和玩家库存页一致的 .item 卡片（图标 + 右下数量角标 + 名称 + 短码）
-      const slotsHtml = items.length ? items.map(item =>
-        '<div class="item chest-item' + (item.isShulker ? ' chest-shulker-item' : '') + '" data-chest-item="' + esc(item.itemKey) + '" title="' +
-        esc(item.displayName + ' #' + item.shortCode + ' · 槽 ' + item.slot + (item.isShulker ? ' · 潜影盒（下方展开盒内物品）' : '')) + '">' +
-        '<div class="icon"><img src="' + esc(iconUrl(item.itemId, 'item')) + '" alt="" loading="lazy"><span class="fallback">' + esc((item.displayName || item.itemId).slice(0, 4)) + '</span><span class="count">' + esc(shortCount(item.amount)) + '</span></div>' +
-        '<div class="name">' + esc(item.displayName) + '</div>' +
-        '<div class="code">#' + esc(item.shortCode) + '</div>' +
-        '</div>'
-      ).join('') : '<p class="muted">（这个桶是空的）</p>'
+      // 库存界面风格：和玩家库存页一致的 .item 卡片（图标 + 右下数量角标 + 名称 + 短码 + 格子归属）
+      const slotsHtml = items.length ? items.map(item => {
+        const transferable = Boolean(item.ownerUuid) && !item.pending
+        const selected = transferable && state.adminChestSelectedSlots.has(item.slot)
+        const ownerText = (item.ownerLabel || '未分配主人') + (item.pending ? ' · 待确认' : '')
+        return '<div class="item chest-item' + (item.isShulker ? ' chest-shulker-item' : '') + (transferable ? '' : ' pending') + (selected ? ' selected' : '') + '" data-chest-slot="' + esc(item.slot) + '" data-chest-item="' + esc(item.itemKey) + '" title="' +
+          esc(item.displayName + ' #' + item.shortCode + ' · 槽 ' + item.slot + ' · 归属：' + ownerText + (item.isShulker ? ' · 潜影盒（下方展开盒内物品）' : '')) + '">' +
+          '<div class="icon"><img src="' + esc(iconUrl(item.itemId, 'item')) + '" alt="" loading="lazy"><span class="fallback">' + esc((item.displayName || item.itemId).slice(0, 4)) + '</span><span class="count">' + esc(shortCount(item.amount)) + '</span></div>' +
+          '<div class="name">' + esc(item.displayName) + '</div>' +
+          '<div class="code">槽' + esc(item.slot) + ' · #' + esc(item.shortCode) + '</div>' +
+          '<div class="owner-tag" title="' + esc(ownerText) + '">' + esc(ownerText) + '</div>' +
+          '</div>'
+      }).join('') : '<p class="muted">（这个桶是空的）</p>'
       const shulkerHtml = shulkerSlots.length ? '<div class="chest-shulker-contents"><h3 class="section-title">潜影盒内容（每盒聚合）</h3>' + shulkerSlots.map(item =>
-        '<div class="shulker-box-block"><div class="shulker-entry"><img src="' + esc(iconUrl(item.itemId, 'item')) + '" alt="" style="width:24px;height:24px" loading="lazy"><strong>' + esc(item.displayName) + '</strong><span class="muted">x' + esc(item.amount) + ' · # ' + esc(item.shortCode) + '</span></div>' +
+        '<div class="shulker-box-block"><div class="shulker-entry"><img src="' + esc(iconUrl(item.itemId, 'item')) + '" alt="" style="width:24px;height:24px" loading="lazy"><strong>' + esc(item.displayName) + '</strong><span class="muted">x' + esc(item.amount) + ' · 槽 ' + esc(item.slot) + ' · ' + esc(item.ownerLabel || '未分配主人') + ' · # ' + esc(item.shortCode) + '</span></div>' +
         (item.shulkerContents?.length
           ? item.shulkerContents.map(entry => '<div class="shulker-entry"><span class="muted">·</span><img src="' + esc(iconUrl(entry.itemId, 'item')) + '" alt="" style="width:18px;height:18px" loading="lazy"><span>' + esc(entry.displayName) + '</span><span class="item-amount">x' + esc(shortCount(entry.amount)) + '</span><span class="muted">(' + esc(entry.slotCount) + ' 格 · # ' + esc(entry.shortCode) + ')</span></div>').join('')
           : '<div class="shulker-entry muted">（空盒）</div>') +
         '</div>'
       ).join('') + '</div>' : ''
+      const transferBarHtml = items.length
+        ? '<div class="chest-transfer-bar"><span id="adminChestSelectedSummary" class="muted" style="flex:1"></span><button type="button" id="adminChestSelectAll">全选可转格</button><button type="button" id="adminChestClearSel" class="ghost">清空</button><input id="adminChestTransferTarget" placeholder="目标玩家 ID 或仓库名"><button type="button" id="adminChestTransferRun" class="solid">转移选中格子</button></div>'
+        : ''
       detailEl.innerHTML =
         '<div class="chest-detail-head"><strong>木桶 ' + esc(chestId) + '</strong>' +
-        '<span class="muted">' + esc(data.types) + ' 种 / ' + num(data.total) + ' 个 · 快照时间 ' + esc(data.nowLabel) + '</span>' +
+        '<span class="muted">' + esc(data.types) + ' 种 / ' + num(data.total) + ' 个 · 快照时间 ' + esc(data.nowLabel) + (data.pending ? ' · 有待确认操作' : '') + '</span>' +
         '<span style="flex:1"></span>' +
         '<button id="adminChestLiveBtn" class="solid">实时重读</button>' +
         '<button id="adminChestCloseBtn" class="primary">关闭</button></div>' +
         '<div id="adminChestLiveStatus" class="muted" style="margin-bottom:8px"></div>' +
-        '<div class="chest-slots-grid">' + slotsHtml + '</div>' + shulkerHtml
+        '<div class="chest-slots-grid">' + slotsHtml + '</div>' + transferBarHtml + shulkerHtml
       $('adminChestLiveBtn').addEventListener('click', () => resyncAdminChestLive(chestId))
       $('adminChestCloseBtn').addEventListener('click', closeAdminChest)
+      if (items.length) {
+        detailEl.querySelector('.chest-slots-grid').addEventListener('click', event => {
+          const card = event.target.closest('[data-chest-slot]')
+          if (!card) return
+          const slot = Number(card.dataset.chestSlot)
+          const item = (state.adminChestDetailData?.items || []).find(entry => entry.slot === slot)
+          if (!item) return
+          if (!item.ownerUuid) return toast('该格尚未分配归属（待确认或未认领），请在“库存异常”中处理。')
+          if (item.pending) return toast('该木桶仍有机器人未确认的实物操作，请先等待完成或实时重读。')
+          if (state.adminChestSelectedSlots.has(slot)) state.adminChestSelectedSlots.delete(slot)
+          else state.adminChestSelectedSlots.set(slot, item)
+          updateAdminChestTransferSummary()
+        })
+        $('adminChestSelectAll').addEventListener('click', () => {
+          for (const item of state.adminChestDetailData?.items || []) {
+            if (item.ownerUuid && !item.pending) state.adminChestSelectedSlots.set(item.slot, item)
+          }
+          updateAdminChestTransferSummary()
+        })
+        $('adminChestClearSel').addEventListener('click', () => {
+          state.adminChestSelectedSlots.clear()
+          updateAdminChestTransferSummary()
+        })
+        $('adminChestTransferRun').addEventListener('click', () => runAdminChestTransfer().catch(error => toast(error.message)))
+        updateAdminChestTransferSummary()
+      }
     }
 
     async function resyncAdminChestLive(chestId) {
+      state.adminChestSelectedSlots.clear()
       const statusEl = $('adminChestLiveStatus')
       statusEl.textContent = '实时重读中：机器人正在打开这个木桶（会走到桶边开桶，可能需要几秒到十几秒）……'
       $('adminChestLiveBtn').disabled = true
       try {
         const data = await post('/api/admin/chest/live', { chest: chestId })
-        statusEl.textContent = data.message + ' 快照时间：' + data.nowLabel
         renderAdminChestDetail({ ...data, chestLabel: data.chestLabel || chestId, nowLabel: data.nowLabel })
+        const nextStatus = $('adminChestLiveStatus')
+        if (nextStatus) nextStatus.textContent = data.message + ' 快照时间：' + data.nowLabel
         // 重读会更新数据库记录，顺手刷新列表统计
         loadAdminChests().catch(() => {})
       } catch (error) {
@@ -6840,8 +7452,104 @@ const HTML = `<!doctype html>
     $('nbtModal').addEventListener('click', event => {
       if (event.target === $('nbtModal')) closeNbtModal();
     });
+    $('slotModalClose').addEventListener('click', closeSlotModal);
+    $('slotModalCancel').addEventListener('click', closeSlotModal);
+    $('slotTransferModal').addEventListener('click', event => {
+      if (event.target === $('slotTransferModal')) closeSlotModal();
+    });
+    $('slotPickSelectAll').addEventListener('click', () => {
+      if (!state.slotModal) return;
+      for (const slot of state.slotModal.slots) {
+        if (!slot.pending) state.slotModal.checkedKeys.add(slotPickKey(slot));
+      }
+      $('slotPickHint').textContent = '';
+      updateSlotModalSummary();
+    });
+    $('slotPickClear').addEventListener('click', () => {
+      if (!state.slotModal) return;
+      state.slotModal.checkedKeys.clear();
+      $('slotUnlocatedInput').value = '0';
+      $('slotPickHint').textContent = '';
+      updateSlotModalSummary();
+    });
+    $('slotPickMatchBtn').addEventListener('click', () => {
+      if (!state.slotModal) return;
+      const target = Number.parseInt($('slotPickTargetAmount').value, 10);
+      if (!Number.isInteger(target) || target <= 0) {
+        $('slotPickHint').textContent = '请输入大于 0 的整数目标数量。';
+        return;
+      }
+      const matched = matchWholeSlotsForTarget(state.slotModal.slots, state.slotModal.unlocatedAmount, target);
+      if (matched === 'overflow') {
+        $('slotPickHint').textContent = '格子组合过多，请按桶手动勾选。';
+        return;
+      }
+      if (!matched) {
+        $('slotPickHint').textContent = '可用整格与无着账无法刚好凑出 ' + target + ' 个，请手动勾选格子。';
+        return;
+      }
+      state.slotModal.checkedKeys.clear();
+      for (const slot of matched.slots) state.slotModal.checkedKeys.add(slotPickKey(slot));
+      $('slotUnlocatedInput').value = String(matched.unlocated || 0);
+      $('slotPickHint').textContent = '已自动勾选 ' + matched.slots.length + ' 格' + (matched.unlocated > 0 ? ' + 无着账 ' + matched.unlocated + ' 个' : '') + '。';
+      updateSlotModalSummary();
+    });
+    $('slotModalList').addEventListener('click', event => {
+      const barrelBtn = event.target.closest('[data-slot-barrel-toggle]');
+      if (!barrelBtn || !state.slotModal) return;
+      const chestId = barrelBtn.dataset.slotBarrelToggle;
+      const group = state.slotModal.slots.filter(slot => slot.chestId === chestId && !slot.pending);
+      if (!group.length) return;
+      const allChecked = group.every(slot => state.slotModal.checkedKeys.has(slotPickKey(slot)));
+      for (const slot of group) {
+        if (allChecked) state.slotModal.checkedKeys.delete(slotPickKey(slot));
+        else state.slotModal.checkedKeys.add(slotPickKey(slot));
+      }
+      $('slotPickHint').textContent = '';
+      updateSlotModalSummary();
+    });
+    $('slotModalList').addEventListener('change', event => {
+      const check = event.target.closest('[data-slot-check]');
+      if (!check || !state.slotModal) return;
+      if (check.checked) state.slotModal.checkedKeys.add(check.dataset.slotCheck);
+      else state.slotModal.checkedKeys.delete(check.dataset.slotCheck);
+      $('slotPickHint').textContent = '';
+      updateSlotModalSummary();
+    });
+    $('slotUnlocatedInput').addEventListener('input', () => {
+      if (!state.slotModal) return;
+      $('slotPickHint').textContent = '';
+      updateSlotModalSummary();
+    });
+    $('slotModalConfirm').addEventListener('click', () => {
+      const modal = state.slotModal;
+      if (!modal) return;
+      const selectedSlots = modal.slots
+        .filter(slot => !slot.pending && modal.checkedKeys.has(slotPickKey(slot)))
+        .map(slot => ({ chestId: slot.chestId, x: slot.x, y: slot.y, z: slot.z, slot: slot.slot, amount: Number(slot.amount || 0) }));
+      const selectedUnlocated = Math.max(0, Math.min(modal.unlocatedAmount, Number.parseInt($('slotUnlocatedInput').value, 10) || 0));
+      const locatedTotal = selectedSlots.reduce((sum, slot) => sum + slot.amount, 0);
+      const selectedAmount = locatedTotal + selectedUnlocated;
+      if (selectedAmount <= 0) {
+        state.adminSelected.delete(modal.selectionKey);
+      } else {
+        state.adminSelected.set(modal.selectionKey, {
+          ...modal.row,
+          selectionKey: modal.selectionKey,
+          selectedSlots,
+          selectedUnlocated,
+          selectedAmount
+        });
+      }
+      closeSlotModal();
+      loadAdminInventorySelectionState();
+      renderAdminTransferSelection();
+    });
     document.addEventListener('keydown', event => {
-      if (event.key === 'Escape') closeNbtModal();
+      if (event.key === 'Escape') {
+        if (state.slotModal) closeSlotModal();
+        closeNbtModal();
+      }
     });
     document.querySelectorAll('[data-admin-tab]').forEach(btn => btn.addEventListener('click', () => setAdminTab(btn.dataset.adminTab)));
     document.querySelectorAll('[data-my-tab]').forEach(btn => btn.addEventListener('click', () => setMyTab(btn.dataset.myTab)));
@@ -6894,6 +7602,7 @@ const HTML = `<!doctype html>
       }
       if (!event.target.closest('.target-player-box')) hideOnlinePlayers();
       const adminCard = event.target.closest('#adminInvGrid [data-admin-card]');
+      const adminPickEdit = event.target.closest('[data-admin-pick-edit]');
       const adminPickRemove = event.target.closest('[data-admin-pick-remove]');
       const adminPickClear = event.target.closest('[data-admin-pick-clear]');
       const mmDeduct = event.target.closest('[data-admin-mm-deduct]');
@@ -6955,6 +7664,10 @@ const HTML = `<!doctype html>
           await loadAdminWarehouses();
         } else if (adminPlanSave) {
           await saveAdminSubscriptionPlan(adminPlanSave.closest('[data-plan-editor]'));
+        } else if (adminPickEdit) {
+          const key = adminPickEdit.closest('[data-admin-pick]').dataset.adminPick;
+          const row = state.adminSelected.get(key) || state.adminInventoryRows.get(key);
+          if (row) await openAdminSlotModal(row, key);
         } else if (adminPickRemove) {
           state.adminSelected.delete(adminPickRemove.closest('[data-admin-pick]').dataset.adminPick);
           renderAdminTransferSelection();
@@ -7119,16 +7832,11 @@ const HTML = `<!doctype html>
             openGlobalAliasModal(row);
             return;
           }
-          if (state.adminSelected.has(key)) {
-            state.adminSelected.delete(key);
-          } else {
-            // 散装视图的聚合行 looseAmount 才是能直接转走的部分（盒内的
-            // 得先取盒拆包），默认选中数量不能超过散装量。
-            const transferable = Math.max(0, Number(row.looseAmount !== undefined ? row.looseAmount : row.amount || 0));
-            state.adminSelected.set(key, { ...row, selectionKey: key, selectedAmount: Math.max(1, Math.min(transferable || 1, 64)) });
+          if (!state.adminShulkerBoxView && Number(row.looseAmount ?? 0) <= 0 && Number(row.boxedAmount || 0) > 0) {
+            toast('该物品目前只在潜影盒内；请勾选“显示潜影盒”后按整盒格子转移。');
+            return;
           }
-          adminCard.classList.toggle('selected', state.adminSelected.has(key));
-          renderAdminTransferSelection();
+          await openAdminSlotModal(row, key);
         }
       } catch (error) {
         toast(error.message);
@@ -7138,18 +7846,6 @@ const HTML = `<!doctype html>
     document.addEventListener('change', async event => {
       if (event.target.closest('[data-mm-check]')) {
         updateAdminMmBatchCount();
-        return;
-      }
-      const adminAmount = event.target.closest('[data-admin-pick-amount]');
-      if (adminAmount) {
-        const key = adminAmount.closest('[data-admin-pick]').dataset.adminPick;
-        const row = state.adminSelected.get(key);
-        if (row) {
-          // 转账上限同样是散装量（聚合行）；潜影盒原始行的上限就是它自身数量。
-          const maxAmount = Math.max(1, Number(row.looseAmount !== undefined ? row.looseAmount : row.amount || 1));
-          row.selectedAmount = Math.max(1, Math.min(maxAmount, Number.parseInt(adminAmount.value, 10) || 1));
-          adminAmount.value = row.selectedAmount;
-        }
         return;
       }
       const adminRoleSelect = event.target.closest('[data-admin-org-role]');

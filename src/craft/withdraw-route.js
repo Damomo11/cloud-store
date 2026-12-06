@@ -14,7 +14,7 @@ function distanceSquared (from, to) {
   return (dx * dx) + (dy * dy) + (dz * dz)
 }
 
-function planCraftChestRoute (entries, origin = null) {
+function planCraftChestRoute (entries, origin = null, { resolveApproach } = {}) {
   const byChest = new Map()
   for (const entry of entries || []) {
     const chestId = String(entry?.group?.chestId ?? '')
@@ -41,8 +41,16 @@ function planCraftChestRoute (entries, origin = null) {
     ? { x: Number(origin.x), y: Number(origin.y), z: Number(origin.z) }
     : null
   while (pending.length) {
+    if (resolveApproach) {
+      for (const group of pending) {
+        const slot = group.slots[0]
+        group.approach = resolveApproach({ ...slot, chestId: group.chestId }, { fromPosition: current })
+      }
+    }
     pending.sort((left, right) => {
-      const distance = distanceSquared(current, left.position) - distanceSquared(current, right.position)
+      const distance = resolveApproach
+        ? (left.approach?.status === 'ready' ? left.approach.distance : Infinity) - (right.approach?.status === 'ready' ? right.approach.distance : Infinity)
+        : distanceSquared(current, left.position) - distanceSquared(current, right.position)
       return distance || left.chestId.localeCompare(right.chestId)
     })
     const next = pending.shift()
@@ -51,7 +59,7 @@ function planCraftChestRoute (entries, origin = null) {
       return itemKey || Number(left.group?.slots?.[0]?.slot ?? 0) - Number(right.group?.slots?.[0]?.slot ?? 0)
     })
     route.push(next)
-    current = next.position || current
+    current = resolveApproach ? next.approach?.position || current : next.position || current
   }
   return route
 }

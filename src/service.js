@@ -4,6 +4,7 @@ const { startTrace, traceEvent, traceSummary, traceStandalone, shortKey } = requ
 const { runHotReload } = require('./hotReload')
 const { planShortages, normalizeItemId } = require('./shortagePlanner')
 const { findWithdrawPinyinItems } = require('./withdrawPinyin')
+const { planWithdrawSources, takeSourcePlan } = require('./withdrawSourcePlan')
 const { ServuxClient, getEarlyPayloadLog, buildRegisterPacket } = require('./servux')
 const { nearestEntitySnapshot } = require('./entityDiagnostics')
 
@@ -21,11 +22,8 @@ const DEBUG_GO_COMMAND = /^!调试\s+前往$/
 const NEAREST_ENTITY_DEBUG_COMMAND = /^!调试\s+最近实体$/
 const CUSHION_DEBUG_RADIUS = 6
 
-// 扣账幂等键的进程级盐。任务序号（taskPool.sequence）是内存自增、进程重启后归零，
-// 幂等键若只由 botId+taskId+批次号组成，重启后会与重启前的任务撞键：
-// applyWithdrawDeduction 会把新交付误判成“已扣过”而静默跳过扣账，
-// 造成物品已交付、账本不扣、Web 库存虚高（后续取货只能走无记录搜桶并报缺货）。
-// 盐在进程生命周期内保持稳定：同进程内同批次键不变（就地重试/崩溃恢复防双扣语义不变），跨进程必然不同。
+// 交付流水幂等键的进程级盐：任务序号重启归零，不能与旧批次撞键漏记流水。
+// 同批次恢复使用持久化键；不同进程的新任务使用新盐。
 const DEDUCTION_KEY_SALT = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
 
 // 热重载的进程级运行标志：群聊命令会被同进程的每只 bot 同时听到，
@@ -36,8 +34,8 @@ const hotReloadProcessState = { running: false }
 // !任务清空 的进程级受理时间戳：防止 N 只 bot 同时听到指令各清一遍、各回一句。
 const taskClearProcessState = { lastAt: 0 }
 
-async function recoverAndResumeCraft (service, controller) {
-  const recovered = await controller.recover()
+async function recoverAndResumeCraft (service, controller, recovery = null) {
+  const recovered = recovery || await controller.recover()
   if (recovered?.status !== 'resumable') return recovered
   if (!recovered.operationId || typeof controller.resume !== 'function') {
     throw new Error('合成恢复确认可以续跑，但缺少原订单续跑入口；恢复记录已保留。')
@@ -56,12 +54,8 @@ async function recoverAndResumeCraft (service, controller) {
       operationId: recovered.operationId,
       message: resumeError.message
     })
-    if (typeof controller.settleResumeFailure === 'function') {
-      const settled = await controller.settleResumeFailure(recovered.operationId, resumeError)
-      const resumeFailedSettled = settled.status === 'recovered'
-      return { ...settled, recoveredOperationId: recovered.operationId,
-        ...(resumeFailedSettled ? { resumeFailedSettled: true } : {}), resumeFailure: resumeError.message }
-    }
+    // Navigation/return failures must keep the same durable order available
+    // for another automatic attempt, rather than settling it as failed here.
     throw resumeError
   }
   if (resumed?.status === 'complete' && operation?.actor) {
@@ -187,6 +181,8 @@ class CloudStoreService {
   invalidateConnection (reason = 'connection invalidated') {
     this.abortCushionTravel(reason)
     this.connectionInvalidated = true
+    clearTimeout(this.craftAutoRecoveryTimer)
+    this.craftAutoRecoveryTimer = null
     this.ready = false
     this.active && (this.active.cancelled = true)
     this.craftController?.cancel(reason)
@@ -352,16 +348,18 @@ class CloudStoreService {
             console.warn(`[death-recovery] pending shulker repack has no held items; keeping the recovery record without committing: bot=${this.botId}`)
           }
         }
-        const result = await this.warehouse.depositInventoryWithoutBalance('withdraw_death_recovery', `player=${context.username}, phase=${context.phase || ''}`)
+        const ownersByKey = this.withdrawOwnersByKey(recoveryTask?.items, recoveryOwner, recoveryTask?.ownersByKey || context.withdrawOwnersByKey, pendingRepack)
         if (deliveredAfterDeath.length && recoveryOwner) {
           this.recordWithdrawDeduction(recoveryOwner, deliveredAfterDeath, `player=${context.username}, recovery=death`, this.recoveryDeductionKey(recoveryTask))
         }
+        this.saveRecoveryTask('withdraw', context.username, recoveryOwner, recoveryTask?.targetUsername || context.targetUsername, 'withdraw_return_home', [], recoveryTask?.deductionKey, ownersByKey)
+        const result = await this.warehouse.depositInventoryWithoutBalance('withdraw_death_recovery', `player=${context.username}, phase=${context.phase || ''}`, { ownerUuid: recoveryOwner?.uuid, ownersByKey })
         if (pendingRepack && held.length) this.commitRecoveredShulkerRepack(result, 'death')
-        if (context.username) {
-          this.msg(context.username, '机器人取物品过程中死亡，本次取物品已终止；身上剩余物品已回收入库，不会扣除未交付数量。')
+        if (result.leftover.length) {
+          throw new Error(`机器人死亡后仍有取货物品未能回库，已保留归属等待恢复：${this.formatItemList(result.leftover)}`)
         }
-        if (result.leftover.length && context.username) {
-          this.msg(context.username, `仓库空间不足，仍有物品留在机器人身上：${this.formatItemList(result.leftover)}`)
+        if (context.username) {
+          this.msg(context.username, '机器人取物品过程中死亡，本次取物品已终止；身上剩余物品已按原归属回收入库。')
         }
       }
 
@@ -378,11 +376,31 @@ class CloudStoreService {
     }
   }
 
-  async recoverAndResumeCraft (controller = this.getCraftController()) {
-    return recoverAndResumeCraft(this, controller)
+  async recoverAndResumeCraft (controller = this.getCraftController(), recovery = null) {
+    return recoverAndResumeCraft(this, controller, recovery)
   }
 
-  saveRecoveryTask (type, actorUsername, owner, targetUsername, phase = '', items = [], deductionKey = '') {
+  withdrawOwnersByKey (items, fallbackOwner, ownersByKey = [], repack = null) {
+    const owners = new Map()
+    const add = (itemKey, ownerUuid) => {
+      if (!itemKey || !ownerUuid) return
+      if (owners.has(itemKey) && owners.get(itemKey) !== ownerUuid) {
+        throw new Error(`同一物品存在多个取货归属，无法安全回存：${itemKey}。请按仓库分别取货。`)
+      }
+      owners.set(itemKey, ownerUuid)
+    }
+    for (const [itemKey, ownerUuid] of ownersByKey || []) add(itemKey, ownerUuid)
+    for (const item of items || []) add(item.itemKey, item.ownerUuid || owners.get(item.itemKey) || fallbackOwner?.uuid)
+    if (repack) {
+      add(repack.oldBoxItemKey, repack.ownerUuid)
+      add(repack.newBoxItem?.itemKey, repack.ownerUuid)
+      for (const item of repack.extractedItems || []) add(item.itemKey, repack.ownerUuid)
+    }
+    return owners
+  }
+
+  saveRecoveryTask (type, actorUsername, owner, targetUsername, phase = '', items = [], deductionKey = '', ownersByKey = []) {
+    const owners = type === 'withdraw' ? this.withdrawOwnersByKey(items, owner, ownersByKey) : new Map()
     this.db.saveRecoveryTask({
       type,
       actorUsername,
@@ -393,6 +411,7 @@ class CloudStoreService {
       targetUsername,
       phase,
       deductionKey: String(deductionKey || ''),
+      ownersByKey: [...owners],
       items: this.mergeItems(items || [])
     }, this.botId)
   }
@@ -496,7 +515,7 @@ class CloudStoreService {
     }
     if (!task && pendingRepack) {
       await this.warehouse.goHome({ requireWarehouse: true })
-      const result = await this.warehouse.depositInventoryWithoutBalance('disconnect_recovery_shulker_repack', `bot=${this.botId}`)
+      const result = await this.warehouse.depositInventoryWithoutBalance('disconnect_recovery_shulker_repack', `bot=${this.botId}`, { ownerUuid: pendingRepack?.ownerUuid })
       this.commitRecoveredShulkerRepack(result, 'disconnect_without_task')
       return
     }
@@ -537,9 +556,7 @@ class CloudStoreService {
           this.msg(task.actorUsername, `机器人重连后已继续存入${this.ownerScopeName(owner)}：${this.formatDepositSummary(result.deposited)}。`)
         }
       } else if (task.type === 'withdraw') {
-        const result = held.length
-          ? await this.warehouse.depositInventoryWithoutBalance('disconnect_recovery_withdraw', `actor=${task.actorUsername}, target=${task.targetUsername}, phase=${task.phase}`)
-          : { deposited: [], leftover: [] }
+        const ownersByKey = this.withdrawOwnersByKey(task.items, owner, task.ownersByKey, pendingRepack)
         if (this.isWithdrawDeliveryPhase(task.phase) && task.items?.length) {
           const delivered = this.subtractLeftoverFromDelivered(task.items, held)
           if (delivered.length) {
@@ -549,12 +566,16 @@ class CloudStoreService {
             }
           }
         }
+        this.saveRecoveryTask('withdraw', task.actorUsername, owner, task.targetUsername, 'withdraw_return_home', [], task.deductionKey, ownersByKey)
+        const result = held.length
+          ? await this.warehouse.depositInventoryWithoutBalance('disconnect_recovery_withdraw', `actor=${task.actorUsername}, target=${task.targetUsername}, phase=${task.phase}`, { ownerUuid: owner.uuid, ownersByKey })
+          : { deposited: [], leftover: [] }
         if (pendingRepack && held.length) this.commitRecoveredShulkerRepack(result, 'disconnect')
         if (task.actorUsername && result.deposited.length) {
-          this.msg(task.actorUsername, `机器人重连后已把未交付的取货物品回收入库；这部分不会扣除库存。`)
+          this.msg(task.actorUsername, '机器人重连后已把未交付的取货物品按原归属回收入库。')
         }
-        if (result.leftover.length && task.actorUsername) {
-          this.msg(task.actorUsername, `机器人重连恢复时仍有物品未能放回仓库：${this.formatItemList(result.leftover)}`)
+        if (result.leftover.length) {
+          throw new Error(`机器人重连后仍有取货物品未能回库，已保留归属等待恢复：${this.formatItemList(result.leftover)}`)
         }
       } else {
         console.warn(`[disconnect-recovery] unknown task type ${task.type}, keeping held items in inventory`)
@@ -701,7 +722,9 @@ class CloudStoreService {
       traceEvent(inputTrace, 'input', 'command_rejected_duplicate', { decision: '重复命令，在去重窗口内忽略' })
       return
     }
-    if (this.taskPool && !botGameCommand && !this.taskPool.acceptIncoming(username, normalizedCommand)) {
+    const dedupeScope = context.channel === 'private' || this.isPrivateSource(source)
+      ? `private:${this.botId}` : 'public'
+    if (this.taskPool && !botGameCommand && !this.taskPool.acceptIncoming(username, normalizedCommand, dedupeScope)) {
       traceEvent(inputTrace, 'input', 'command_rejected_busy', { decision: '机器人正忙或重复消息被拦截，命令未受理' })
       return
     }
@@ -1574,6 +1597,12 @@ class CloudStoreService {
     }
   }
 
+  // 背包之外的残留：打开的窗口、光标上的物品、2×2 合成格（物品栏第 0–4 格）。这里只看
+  // 本地视图，是真是假交给随后的服务器菜单判定。
+  hasResidueOutsideBackpack () {
+    return Boolean(this.bot.currentWindow || this.bot.inventory.selectedItem || this.bot.inventory.slots?.slice(0, 5).some(Boolean))
+  }
+
   // !清空背包：把机器人身上的物品全部以 momo 兜底账存入云仓库，
   // 物理入库同时刷新对应木桶的库存记录。用于清理机器人意外捡拾的杂物。
   async handleClearBackpack (username) {
@@ -1587,9 +1616,31 @@ class CloudStoreService {
       this.msg(username, `${botName} 有未完成的任务恢复记录，背包物品要先走自动恢复流程，暂不手动清理。`)
       return
     }
-    const held = this.catalog.aggregatePrismarineItems(this.bot.inventory.items())
-    if (!held.length) {
-      this.msg(username, `${botName} 背包空空的，没有需要清理的物品。`)
+    // 窗口、光标和 2×2 合成格里的物品也算机器人身上的：先按服务器确认收进背包，再随
+    // 背包一并入库。服务器不确认时不动它们，只清背包并如实提示。背包放不下的物品留
+    // 在原地，背包入库腾出空位后再收一次。
+    const heldItems = () => this.catalog.aggregatePrismarineItems(this.bot.inventory.items())
+    const collectOutside = async () => {
+      // 本地背包有东西、背包之外没有残留时不必问服务器；本地背包看起来是空的则一定
+      // 先让服务器重发菜单——本地视图可能把服务器写进快捷栏的物品记到了别的格子上。
+      if (heldItems().length && !this.hasResidueOutsideBackpack()) return { blocked: false, failed: false }
+      try {
+        const collected = await this.getCraftController().collectNonBackpackResidue(() => this.warehouse.assertConnectionHealthy?.())
+        if (collected.collected.length) {
+          this.msg(username, `${botName} 已把窗口、光标和合成格里的物品收回背包：${this.formatItemList(collected.collected)}。`)
+        }
+        return { blocked: collected.blocked, failed: false }
+      } catch (error) {
+        const left = this.hasResidueOutsideBackpack()
+        this.msg(username, `${botName} 清理窗口、光标或合成格残留未完成（${error.message}）${left ? '，这些物品保持原样' : ''}。`)
+        return { blocked: left, failed: true }
+      }
+    }
+    let state = await collectOutside()
+    if (!heldItems().length) {
+      this.msg(username, state.blocked
+        ? `${botName} 背包空空的；窗口、光标或合成格里的物品没能收回背包，请稍后重试或人工核对。`
+        : `${botName} 背包空空的，没有需要清理的物品。`)
       return
     }
     // 清背包前先打开离 bot 最近的已登记容器一次：开箱会迫使服务器下发完整
@@ -1609,24 +1660,36 @@ class CloudStoreService {
     } catch (error) {
       this.msg(username, `${botName} 开最近容器同步失败（${error.message}），继续清背包；如有幻影物品以服务器实际为准。`)
     }
-    // 背包里可能带着已记过 momo 账、还没入库的残留：这部分只入库，不再记一遍。
-    const creditedResidual = new Map(
-      this.creditedResidualItems(this.catalog.aggregatePrismarineItems(this.bot.inventory.items()))
-        .map(item => [item.itemKey, item.amount])
-    )
-    const result = await this.warehouse.depositInventoryForOwner(this.config.momoOwner, 'momo', { alreadyCredited: creditedResidual })
-    // 这次入库的残留销账，没能入库的部分继续保留标记。
-    this.markAccountedResidualStored(result.deposited)
-    if (result.storedWithoutCredit?.length) {
-      this.db.addTransaction('momo_residual_physical_store', 'ok', this.config.momoOwner, 'momo', result.storedWithoutCredit, 'clear backpack, already_accounted_as_momo')
-      console.warn(`[clear-backpack:${this.botId}] ${botName} stored without crediting again: ${this.formatItemList(result.storedWithoutCredit)}`)
+    const depositBackpack = async () => {
+      // 背包里可能带着已记过 momo 账、还没入库的残留：这部分只入库，不再记一遍。
+      const creditedResidual = new Map(
+        this.creditedResidualItems(this.catalog.aggregatePrismarineItems(this.bot.inventory.items()))
+          .map(item => [item.itemKey, item.amount])
+      )
+      const result = await this.warehouse.depositInventoryForOwner(this.config.momoOwner, 'momo', { alreadyCredited: creditedResidual })
+      // 这次入库的残留销账，没能入库的部分继续保留标记。
+      this.markAccountedResidualStored(result.deposited)
+      if (result.storedWithoutCredit?.length) {
+        this.db.addTransaction('momo_residual_physical_store', 'ok', this.config.momoOwner, 'momo', result.storedWithoutCredit, 'clear backpack, already_accounted_as_momo')
+        console.warn(`[clear-backpack:${this.botId}] ${botName} stored without crediting again: ${this.formatItemList(result.storedWithoutCredit)}`)
+      }
+      if (result.deposited.length) {
+        console.warn(`[clear-backpack:${this.botId}] ${botName} cleared: ${this.formatItemList(result.deposited)}`)
+        this.msg(username, `${botName} 背包已清空：${this.formatItemList(result.deposited)} 已存入仓库并记入 momo 兜底账。`)
+      }
+      if (result.leftover?.length) {
+        this.msg(username, `${botName} 还有 ${this.formatItemList(result.leftover)} 未能入库，请检查仓库空间。`)
+      }
     }
-    if (result.deposited.length) {
-      console.warn(`[clear-backpack:${this.botId}] ${botName} cleared: ${this.formatItemList(result.deposited)}`)
-      this.msg(username, `${botName} 背包已清空：${this.formatItemList(result.deposited)} 已存入仓库并记入 momo 兜底账。`)
+    await depositBackpack()
+    // 因背包放不下而留在原地的物品：背包入库腾出空位后再收一次。服务器没确认的那次
+    // 不自动重试，避免对着不回包的服务器反复点击。
+    if (state.blocked && !state.failed) {
+      state = await collectOutside()
+      if (heldItems().length) await depositBackpack()
     }
-    if (result.leftover?.length) {
-      this.msg(username, `${botName} 还有 ${this.formatItemList(result.leftover)} 未能入库，请检查仓库空间。`)
+    if (state.blocked) {
+      this.msg(username, `${botName} 窗口、光标或合成格里还有物品没能收回背包，请人工核对。`)
     }
   }
 
@@ -1731,15 +1794,15 @@ class CloudStoreService {
       const packingRecovery = type !== 'packing' && type !== 'packing_recovery' && pendingPacking
         ? await this.recoverOwnPacking() : null
       if (active.cancelled || active.dead || this.connectionInvalidated) throw new Error('机器人生命周期已变化，任务已取消。')
-      // The task pool already owns this craft's exclusive lease. Recover directly
+      // The task pool already owns this craft's execution lease. Recover directly
       // before invoking the task; the preflight active context keeps death and
       // disconnect cancellation visible while that recovery is awaiting I/O.
-      if (type === 'craft' && this.db.hasPendingCraft?.(this.botId)) {
+      if (type === 'craft' && !extra.resumeOperationId && this.db.hasPendingCraft?.(this.botId)) {
         if (this.connectionInvalidated) throw new Error('连接已失效，合成恢复留待原机器人重连。')
         await this.withBotContext(() => recoverAndResumeCraft(this, this.getCraftController()))
       }
       if (active.cancelled || active.dead || this.connectionInvalidated) throw new Error('机器人生命周期已变化，任务已取消。')
-      if (type !== 'craft_recovery') this.db.assertNoPendingCraft?.('', this.botId)
+      if (type !== 'craft_recovery' && !(type === 'craft' && extra.resumeOperationId)) this.db.assertNoPendingCraft?.('', this.botId)
       const migration = this.db.runDeferredMigrations?.()
       if (migration?.catalogError || migration?.offlineIdentityError) {
         throw new Error('恢复后的库存身份迁移尚未完成，请检查日志并重试。')
@@ -1759,6 +1822,7 @@ class CloudStoreService {
         } catch {}
       }
       if (this.active === active) this.active = null
+      if (this.db.hasPendingCraft?.(this.botId)) this.scheduleCraftAutoRecovery?.()
     }
   }
 
@@ -1770,9 +1834,11 @@ class CloudStoreService {
   }
 
   enqueueTask (username, type, run, options = {}) {
-    if (!this.taskPool) return this.runExclusive(username, type, () => run(this))
+    if (!this.taskPool) return this.runExclusive(username, type, () => run(this), {
+      exclusive: Boolean(options.exclusive), resumeOperationId: options.resumeOperationId
+    })
     const stickyWorker = options.stickyWorker &&
-      (type === 'craft_recovery' || this.taskPool.workers.has(options.stickyWorker))
+      (type === 'craft_recovery' || options.resumeOperationId || this.taskPool.workers.has(options.stickyWorker))
       ? options.stickyWorker
       : null
     return this.taskPool.enqueue({
@@ -1781,8 +1847,10 @@ class CloudStoreService {
       run,
       commandLogId: this.db.currentCommandLogId(),
       exclusive: Boolean(options.exclusive),
+      resumeOperationId: options.resumeOperationId,
       stickyWorker,
       onQueued: position => {
+        if (options.silent) return
         const stickyBusy = stickyWorker && (stickyWorker.active || stickyWorker.recoveringFromDeath)
         if (position > 1 || stickyBusy || ![...this.taskPool.workers].some(worker => worker.ready && !worker.active)) {
           this.msg(username, stickyWorker
@@ -2346,7 +2414,8 @@ class CloudStoreService {
     }
   }
 
-  async runWithdrawFlow ({ username, player, storageOwner, requests, deliveryTarget, deliveryToOther, deliveryMode, continueWithDeposit, trace }) {
+  async runWithdrawFlow (flow) {
+    const { username, player, storageOwner, requests, deliveryTarget, deliveryToOther, deliveryMode, continueWithDeposit, trace, identityRetries = 0 } = flow
     const msgActor = message => {
       this.msg(username, message)
     }
@@ -2381,7 +2450,8 @@ class CloudStoreService {
     await this.flushResidual()
     if (this.isActiveCancelled()) return { status: 'cancelled', delivered: [], missing: [] }
 
-    const plan = this.buildWithdrawPlanForRequest(player, storageOwner, requests)
+    const plan = await this.refineWithdrawPlanForRequest(player, storageOwner, requests, trace)
+    if (this.isActiveCancelled()) return { status: 'cancelled', delivered: [], missing: [] }
     traceEvent(trace, 'plan', 'plan_result', {
       notices: plan.notices,
       allocations: plan.allocations.map(item => ({
@@ -2392,8 +2462,11 @@ class CloudStoreService {
           ? { name: item.sourceShulkerDisplayName || item.sourceShulkerItemKey || '', keyTail: shortKey(item.sourceShulkerItemKey || ''), boxes: item.sourceBoxCount || 0 }
           : undefined,
         keyTail: shortKey(item.itemKey),
-        ownerScope: item.ownerScope || storageOwner.scope || ''
+        ownerScope: item.ownerScope || storageOwner.scope || '',
+        sources: item.sourcePlan?.sources.map(source => ({ chestId: source.chestId, slots: source.slots,
+          amount: source.amount, boxCount: source.boxCount, approach: source.approach }))
       })),
+      sourceSelection: plan.sourceSelection,
       decision: `按账本拆解为 ${plan.allocations.length} 条取货计划（散装/拆盒），预留库存后逐批执行`
     })
     if (!deliveryToOther) {
@@ -2419,6 +2492,7 @@ class CloudStoreService {
     }
 
     const reservationId = `${this.botId}:${this.active?.taskId || Date.now()}`
+    this.assertWithdrawSourceAvailability(plan, player, storageOwner, requests)
     this.db.reserveInventory(reservationId, plan.allocations)
     if (this.active) this.active.reservationId = reservationId
     traceEvent(trace, 'plan', 'reserve_inventory', { reservationId })
@@ -2458,7 +2532,31 @@ class CloudStoreService {
       trace
     })
 
-    let attempt = await runBatches()
+    let attempt
+    try {
+      attempt = await runBatches()
+    } catch (error) {
+      if (error.code !== 'ITEM_IDENTITY_UPDATED' || !error.identityReplanSafe || identityRetries >= 2 ||
+          this.isActiveCancelled() || this.connectionInvalidated) throw error
+      const replacements = new Map()
+      for (const change of error.keyUpdates || []) {
+        if (!eligibleOwnerUuids.includes(change.ownerUuid)) throw error
+        if (replacements.has(change.oldItemKey) && replacements.get(change.oldItemKey) !== change.itemKey) throw error
+        replacements.set(change.oldItemKey, change.itemKey)
+      }
+      if (!replacements.size) throw error
+      const updatedRequests = requests.map(request => replacements.has(request.itemKey)
+        ? { ...request, itemKey: replacements.get(request.itemKey) } : request)
+      this.db.releaseInventoryReservation(reservationId)
+      if (this.active) this.active.reservationId = ''
+      this.db.clearRecoveryTask(this.botId)
+      traceEvent(trace, 'plan', 'item_identity_replan', {
+        changes: error.keyUpdates,
+        attempt: identityRetries + 1,
+        decision: '同格同名物品更新，数量和归属已保留；未搬运或交付，释放旧预留并重新规划'
+      })
+      return this.runWithdrawFlow({ ...flow, requests: updatedRequests, identityRetries: identityRetries + 1 })
+    }
     if (attempt.cancelled || attempt.aborted) return withShortagePlan({ status: attempt.aborted ? 'aborted' : 'cancelled', delivered: [], missing: [] })
 
     let deliveredTotal = this.mergeItems(attempt.allDeducted)
@@ -2483,7 +2581,7 @@ class CloudStoreService {
         // 缺口已现场确认：当场修账（扣 owner 余额 + 留痕），Web 库存立即与实物一致。
         this.autoReconcileConfirmedMissing(storageOwner, missingItems, username)
         msgActor(`账本有库存，但已逐个打开 ${searchedBarrels} 个木桶仍找不到实物：${this.formatItemList(missingItems)}。已自动同步账本并登记库存异常，管理员可在Web管理页复核。`)
-        this.db.clearRecoveryTask(this.botId)
+        if (!held.length) this.db.clearRecoveryTask(this.botId)
         return withShortagePlan({ status: 'failed_no_location', delivered: [], missing: this.mergeItems(missingItems) })
       }
 
@@ -2493,7 +2591,10 @@ class CloudStoreService {
         decision: '一批都没取到：先回仓把残余放回清点，按刚刷新的木桶记录立即重试一轮'
       })
       await this.warehouse.goHome({ requireWarehouse: true })
-      const returned = await this.warehouse.depositInventoryWithoutBalance('withdraw_failed_return', `owner=${storageOwner.uuid}, actor=${username}`)
+      const returned = await this.warehouse.depositInventoryWithoutBalance('withdraw_failed_return', `owner=${storageOwner.uuid}, actor=${username}`, { ownerUuid: storageOwner.uuid, ownersByKey: attempt.ownersByKey || null })
+      if (!returned.leftover.length && batches.some(batch => batch.some(item => item.sourcePlan))) {
+        throw new Error('固定货源取货未确认，已将残余物品回库；原货源位置或指纹可能已变化，请重新发起取货。')
+      }
       if (!returned.leftover.length) {
         msgActor('账本有库存但没有取出任何物品，已逐个木桶核对实际库存，正在按最新记录重试……')
         attempt = await runBatches()
@@ -2504,12 +2605,12 @@ class CloudStoreService {
 
     if (!deliveredTotal.length) {
       traceEvent(trace, 'result', 'task_failed_no_withdraw', {
-        decision: '就地核对并重试后仍然一无所获，本次取货失败（未扣账）'
+        decision: '就地核对并重试后仍未交付，本次取货失败；取出和回存已按实物更新账本'
       })
       await this.warehouse.goHome({ requireWarehouse: true })
-      const returned = await this.warehouse.depositInventoryWithoutBalance('withdraw_failed_return', `owner=${storageOwner.uuid}, actor=${username}`)
+      const returned = await this.warehouse.depositInventoryWithoutBalance('withdraw_failed_return', `owner=${storageOwner.uuid}, actor=${username}`, { ownerUuid: storageOwner.uuid, ownersByKey: attempt.ownersByKey || null })
       if (returned.leftover.length) {
-        msgActor(`机器人身上仍有未能放回仓库的物品：${this.formatItemList(returned.leftover)}`)
+        throw new Error(`取货失败后仍有物品未能回库，已保留原归属等待恢复：${this.formatItemList(returned.leftover)}`)
       }
       if (deliveryMode === 'repair') {
         if (deliveryToOther) msgTarget(`${username} 想给你修装备，但你离开太远或未能成功使用经验瓶，本次已取消。`)
@@ -2521,27 +2622,26 @@ class CloudStoreService {
         // 重试后仍一无所获：缺口就地确认完毕（取到又放回的不计缺失），当场修账。
         // 背包已满导致的少取不是仓库缺货，不修账。
         this.autoReconcileConfirmedMissing(storageOwner, (attempt.allMissing || []).filter(item => !item.inventoryFull), username)
-        this.msg(username, `账本有库存，但按本地木桶记录没有取出：${this.formatItemList(plan.allocations)}。已就地核对各木桶并重试仍未取到，账本已按实物自动修正并登记异常；若持续出现，请管理员在Web管理页检查库存异常。`)
+        this.msg(username, `账本有库存，但按本地木桶记录没有取出：${this.formatItemList(plan.allocations)}。已重试并登记缺口；已可靠读到的木桶按实物更新，未确认的记录保留，请管理员在Web管理页核对库存异常。`)
       }
       this.db.clearRecoveryTask(this.botId)
       return withShortagePlan({ status: 'failed_no_withdraw', delivered: [], missing: this.mergeItems(plan.allocations) })
     }
 
     const missingByItem = this.groupMissingByDisplay(plan.allocations, attempt.allWithdrawn, attempt.allMissing)
-    // 部分交付的缺口当场修账：交付部分稍后按计划扣账，缺失部分现在扣，
-    // 任务结束后账面 = 实物，不再需要管理员补 !同步。
-    // 背包已满导致的少取除外——仓库实物还在，不能扣账。
+    // 实物取出已更新格子账；未确认的缺口只留痕，不再猜测扣账。
+    // 背包已满导致的少取仍在仓库，不属于缺失。
     const reconcilableMissing = (attempt.allMissing || []).filter(item => !item.inventoryFull)
     const reconciledMissing = this.autoReconcileConfirmedMissing(storageOwner, reconcilableMissing, username)
     traceEvent(trace, 'result', 'task_delivered', {
       delivered: deliveredTotal.map(item => ({ name: item.displayName || item.itemId, amount: item.amount, keyTail: shortKey(item.itemKey) })),
       missingNotices: missingByItem,
       reconciledMissing,
-      decision: '实物已交付，交付部分已按计划扣账'
+      decision: '实物已交付并记录流水；库存余额已在取出和回存时更新'
     })
     if (!deliveryToOther) {
       for (const notice of missingByItem) this.msg(username, notice)
-      if (reconciledMissing.length) this.msg(username, '缺失部分已自动同步账本并登记库存异常，管理员可在Web管理页复核。')
+      if (reconciledMissing.length) this.msg(username, '缺口已登记库存异常，未重复扣账；管理员可在Web管理页复核。')
     }
 
     if (deliveryToOther) {
@@ -2566,9 +2666,7 @@ class CloudStoreService {
     return withShortagePlan({ status: 'delivered', delivered: deliveredTotal, missing: attempt.allMissing || [] })
   }
 
-  // 取货任务收尾：把确认取不到的缺口当场修账（扣 owner 余额 + sync_deduct 流水 +
-  // missing 异常留痕）。归属精确到本任务 owner，比 !同步 的按比例估算更可靠；
-  // 失败只告警不阻断任务收尾。
+  // 已回读的格子在取货时更新；未确认的缺口只登记异常，不凭取货失败再次扣余额。
   autoReconcileConfirmedMissing (storageOwner, missingItems, username) {
     if (!missingItems?.length) return []
     try {
@@ -2580,7 +2678,7 @@ class CloudStoreService {
         '取货时确认缺失'
       )
     } catch (error) {
-      console.warn(`[withdraw-auto-reconcile] 确认缺失自动修账失败：${error?.message || error}`)
+      console.warn(`[withdraw-auto-reconcile] 登记取货缺口失败：${error?.message || error}`)
       return []
     }
   }
@@ -2594,12 +2692,15 @@ class CloudStoreService {
     let stayedWithPlayerForDeposit = false
     let cancelled = false
     let aborted = false
+    let ownersByKey = new Map()
     for (let index = 0; index < batches.length; index++) {
       const batch = batches[index]
-      // 幂等键必须带进程盐：任务序号重启归零，裸拼会在重启后与旧任务撞键导致静默跳过扣账。
+      ownersByKey = this.withdrawOwnersByKey(batch, storageOwner)
+      if (this.active) this.active.withdrawOwnersByKey = [...ownersByKey]
+      // 幂等键必须带进程盐：任务序号重启归零，裸拼会与旧任务撞键导致漏记流水。
       const batchId = `withdraw:${this.botId}:${this.active?.taskId || 'legacy'}:${index + 1}:${DEDUCTION_KEY_SALT}`
       this.setWithdrawBatchProgress(index + 1, batches.length, 'withdraw_from_chests')
-      this.saveRecoveryTask('withdraw', username, storageOwner, deliveryTarget, 'withdraw_from_chests', [], batchId)
+      this.saveRecoveryTask('withdraw', username, storageOwner, deliveryTarget, 'withdraw_from_chests', [], batchId, ownersByKey)
       traceEvent(trace, 'batch', 'batch_start', {
         batchId,
         index: index + 1,
@@ -2611,14 +2712,23 @@ class CloudStoreService {
           keyTail: shortKey(item.itemKey)
         }))
       })
-      const physical = await this.withdrawBatchWithQuantityGuard(batch, {
-        username,
-        storageOwner,
-        deliveryTarget,
-        batchIndex: index + 1,
-        totalBatches: batches.length,
-        trace
-      })
+      let physical
+      try {
+        physical = await this.withdrawBatchWithQuantityGuard(batch, {
+          username,
+          storageOwner,
+          deliveryTarget,
+          batchIndex: index + 1,
+          totalBatches: batches.length,
+          trace
+        })
+      } catch (error) {
+        if (error.code === 'ITEM_IDENTITY_UPDATED') {
+          error.identityReplanSafe = index === 0 && !error.identityTransferStarted &&
+            !allWithdrawn.length && !allDeducted.length && !allMissing.length && !this.bot.inventory.items().length
+        }
+        throw error
+      }
       traceEvent(trace, 'batch', 'batch_physical_result', {
         batchId,
         withdrawn: (physical.withdrawn || []).map(item => ({ name: item.displayName || item.itemId, amount: item.amount })),
@@ -2652,11 +2762,12 @@ class CloudStoreService {
       })
       if (!teleported) {
         this.setWithdrawBatchProgress(index + 1, batches.length, 'withdraw_tpa_timeout_return_home')
-        this.saveRecoveryTask('withdraw', username, storageOwner, deliveryTarget, 'withdraw_tpa_timeout_return_home', [], batchId)
+        this.saveRecoveryTask('withdraw', username, storageOwner, deliveryTarget, 'withdraw_tpa_timeout_return_home', [], batchId, ownersByKey)
         await this.warehouse.goHome({ requireWarehouse: true })
-        const result = await this.warehouse.depositInventoryWithoutBalance('withdraw_tpa_timeout', `actor=${username}, target=${deliveryTarget}`)
+        // 格子账下取出的东西已出账，回存落地会自动记回原主名下：按这批物品各自的主人回存
+        const result = await this.warehouse.depositInventoryWithoutBalance('withdraw_tpa_timeout', `actor=${username}, target=${deliveryTarget}`, { ownerUuid: storageOwner.uuid, ownersByKey })
         if (result.leftover.length) {
-          msgActor(`仓库空间不足，机器人身上仍有未放回的物品：${this.formatItemList(result.leftover)}`)
+          throw new Error(`传送取消后仍有物品未能回库，已保留原归属等待恢复：${this.formatItemList(result.leftover)}`)
         }
         const partial = this.mergeItems(allDeducted)
         if (partial.length) {
@@ -2692,7 +2803,7 @@ class CloudStoreService {
       }
       const deliveryPhase = deliveryMode === 'repair' ? 'withdraw_repairing' : 'withdraw_dropping'
       this.setWithdrawBatchProgress(index + 1, batches.length, deliveryPhase)
-      this.saveRecoveryTask('withdraw', username, storageOwner, deliveryTarget, deliveryPhase, delivered, batchId)
+      this.saveRecoveryTask('withdraw', username, storageOwner, deliveryTarget, deliveryPhase, delivered, batchId, ownersByKey)
       const dropped = deliveryMode === 'repair'
         ? await this.warehouse.repairPlayerWithExperienceBottles(deliveryTarget, {
             itemId: REPAIR_BOTTLE_ITEM_ID,
@@ -2714,19 +2825,19 @@ class CloudStoreService {
       traceEvent(trace, 'ledger', 'deduct_plan', {
         batchId,
         deduct: (deduct || []).map(item => ({ name: item.displayName || item.itemId, amount: item.amount })),
-        undeliveredReturned: (dropped || []).length ? undefined : '本轮没有成功丢出任何物品，不扣账'
+        undeliveredReturned: (dropped || []).length ? undefined : '本轮未交付；剩余物品须回存后恢复对应库存余额'
       })
 
       if (deduct.length) {
         this.recordWithdrawDeduction(storageOwner, deduct, `actor=${username}, target=${deliveryTarget}, batch=${index + 1}/${batches.length}`, batchId)
-        this.saveRecoveryTask('withdraw', username, storageOwner, deliveryTarget, 'withdraw_return_home', [], batchId)
+        this.saveRecoveryTask('withdraw', username, storageOwner, deliveryTarget, 'withdraw_return_home', [], batchId, ownersByKey)
         allDeducted.push(...deduct)
       } else {
-        this.saveRecoveryTask('withdraw', username, storageOwner, deliveryTarget, 'withdraw_return_home', [], batchId)
+        this.saveRecoveryTask('withdraw', username, storageOwner, deliveryTarget, 'withdraw_return_home', [], batchId, ownersByKey)
       }
 
       const finalBatch = index === batches.length - 1
-      if (continueWithDeposit && finalBatch) {
+      if (continueWithDeposit && finalBatch && !this.bot.inventory.items().length) {
         stayedWithPlayerForDeposit = true
         continue
       }
@@ -2737,24 +2848,17 @@ class CloudStoreService {
         cancelled = true
         break
       }
-      // 交货后背包里的剩余物品（玩家趁交货塞的杂物、塞回来的多余同款）统一按
-      // 取货 owner 记账入库，与 !存取 一致：玩家塞的同款物品记回 owner 账正好
-      // 抵消其被 drop 计划误扣的部分，账实一致；杂物也不再落成无主实物。
-      // 修装备的经验瓶例外：没用完的瓶来自本单取货计划、从未扣账，无账回收
-      // 才能保持账实一致，记账反而虚增。
-      const residual = (deliveryMode !== 'repair')
-        ? await this.warehouse.depositInventoryForOwner(storageOwner.uuid, storageOwner.username)
-        : await this.warehouse.depositInventoryWithoutBalance('withdraw_residual_return', `owner=${storageOwner.uuid}, actor=${username}, target=${deliveryTarget}, batch=${index + 1}/${batches.length}`)
+      // 未交付的计划物品回原主，玩家额外塞入的其他物品归本次取货仓库。
+      const residual = await this.warehouse.depositInventoryForOwner(storageOwner.uuid, storageOwner.username, { ownersByKey })
+      if (residual.leftover?.length) {
+        throw new Error(`取货剩余物品未能回库，已保留原归属等待恢复：${this.formatItemList(residual.leftover)}`)
+      }
       if (residual.deposited.length) {
-        msgActor(continueWithDeposit
-          ? `取货期间收到的物品已先存入${this.ownerScopeName(storageOwner)}：${this.formatDepositSummary(residual.deposited)}。`
-          : (deliveryMode === 'repair'
-              ? `有未用完的经验瓶已回收入库；这部分没有从${this.ownerSubjectName(storageOwner)}扣除。`
-              : `背包剩余的物品已存回${this.ownerScopeName(storageOwner)}并计入${this.ownerSubjectName(storageOwner)}的账单：${this.formatDepositSummary(residual.deposited)}。`))
+        msgActor(`背包剩余物品已按取货归属回收入库，其他物品存入${this.ownerScopeName(storageOwner)}：${this.formatDepositSummary(residual.deposited)}。`)
       }
     }
 
-    return { allWithdrawn, allDeducted, allMissing, allUnlocated, searchedUnlocatedBarrels, stayedWithPlayerForDeposit, cancelled, aborted }
+    return { allWithdrawn, allDeducted, allMissing, allUnlocated, searchedUnlocatedBarrels, stayedWithPlayerForDeposit, cancelled, aborted, ownersByKey }
   }
 
   async dropWithdrawItemsToPlayer (username, requestedItems) {
@@ -2808,6 +2912,7 @@ class CloudStoreService {
   }
 
   async withdrawBatchWithQuantityGuard (batch, context = {}) {
+    const ownersByKey = this.withdrawOwnersByKey(batch, context.storageOwner)
     const maxAttempts = 2
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       let physical
@@ -2853,9 +2958,16 @@ class CloudStoreService {
         decision: transferError ? '取料状态不确定，先全部回库核对再重试，不重复换桶取料' : '背包里多出了计划之外的物品（数量异常），先全部回库再重试'
       })
 
-      const returned = await this.warehouse.depositInventoryWithoutBalance('withdraw_overage_return', details)
+      // 取货时账目已跟着实物扣掉；回库落地会自动记回主人名下，所以要说明这些东西是谁的。
+      const returned = await this.warehouse.depositInventoryWithoutBalance('withdraw_overage_return', details, { ownerUuid: context.storageOwner?.uuid || '', ownersByKey })
       if (returned.leftover?.length) {
         throw new Error(`取货数量异常，且多取物品未能全部回库：${this.formatItemList(returned.leftover)}`)
+      }
+      if (batch.some(item => item.sourcePlan)) {
+        traceEvent(context.trace, 'decision', 'quantity_guard_pinned_stop', {
+          decision: '本批已全部回库，原固定格子和源盒指纹不能复用；停止任务，请按最新库存重新取货'
+        })
+        throw new Error('取货确认异常，已将本批物品全部回库；固定货源已变化，请重新发起取货。')
       }
       if (attempt === maxAttempts) {
         throw new Error(transferError
@@ -2898,7 +3010,8 @@ class CloudStoreService {
 
   // Synthesis (ported from olela bot, 2026-11-02): craft an item using only what the
   // warehouse already holds. No collection chain — the planner rejects orders whose
-  // inputs are missing from storage. Runs as an exclusive task so only one bot crafts.
+  // inputs are missing from storage. The pool serializes crafts while allowing
+  // other bots to keep handling ordinary storage tasks.
   // This is the internal entry point; the web panel and the mods are untouched.
   craftLedger () {
     if (!this._craftLedger) {
@@ -3048,7 +3161,7 @@ class CloudStoreService {
       notify: message => this.msg(username, message)
     }
     this.msg(username, '合成请求已提交：' + parsed.itemName + ' ×' + parsed.quantity + '；开工时重新核对库存。')
-    await this.enqueueTask(username, 'craft', worker => worker.runCraftCommand(request), { exclusive: true })
+    await this.enqueueTask(username, 'craft', worker => worker.runCraftCommand(request))
   }
 
   // Mirrors parseWithdraw's name/quantity grammar so !合成 accepts the same
@@ -3139,24 +3252,33 @@ class CloudStoreService {
     // 背包的清洁检查直接失败（2026-11-05 22:38 矿车合成被"背包 潜影盒×1"打挂）。
     // 必须在控制器取仓库锁之前执行：flushResidual 的入库封装自己会拿同一把
     // 不可重入锁，锁内再调会死锁。窗口/光标/合成格异常不再拦截（所有者拍板）：
-    // 直接关窗归位（settleResidue 幂等），关窗退回的物品随本次清理一并回仓。
+    // 背包之外的残留先收进背包（以服务器菜单为准），随本次清理一并回仓。
     try {
       const residue = this.bot.inventory.items()
-      if (residue.length || this.bot.currentWindow || this.bot.inventory.selectedItem) {
+      if (residue.length || this.hasResidueOutsideBackpack()) {
         this.debugCraft('service.residual_cleanup_start', { items: residue.map(item => {
           const normalized = this.catalog.fromPrismarineItem(item)
           return { itemId: normalized.itemId, amount: normalized.amount, fingerprint: shortKey(normalized.itemKey) }
-        }) })
+        }), outside: this.hasResidueOutsideBackpack() })
         const controller = this.getCraftController()
-        let cursorParkingBlocked = false
-        try {
-          await controller.settleResidue()
-        } catch (error) {
-          if (!error.cursorParkingBlocked) throw error
-          cursorParkingBlocked = true
+        // 只有本地视图显示背包之外有残留时才清理；背包放不下的物品先留在原地，背包
+        // 回存腾出空位后再收一次。任务取消后清理随即中止，和其余的开工前清理一样不提示。
+        const check = () => {
+          if (this.isActiveCancelled()) {
+            const cancelled = new Error('任务已取消，背包外残留清理中止。')
+            cancelled.silent = true
+            throw cancelled
+          }
+          this.warehouse.assertConnectionHealthy?.()
         }
+        const collect = () => this.hasResidueOutsideBackpack()
+          ? controller.collectNonBackpackResidue(check).then(result => result.blocked)
+          : false
+        let blocked = await collect()
         if (this.isActiveCancelled()) return
-        notify('检测到机器人背包残留物品，正在按归属回仓清理，随后自动开工合成。')
+        if (this.catalog.aggregatePrismarineItems(this.bot.inventory.items()).length) {
+          notify('检测到机器人背包残留物品，正在按归属回仓清理，随后自动开工合成。')
+        }
 
         const returnInventory = async () => {
           const beforeReturn = this.catalog.aggregatePrismarineItems(this.bot.inventory.items())
@@ -3169,8 +3291,8 @@ class CloudStoreService {
 
         const beforeReturn = await returnInventory()
         if (this.isActiveCancelled()) return
-        if (cursorParkingBlocked || this.bot.inventory.selectedItem) {
-          await controller.settleResidue()
+        if (blocked || this.hasResidueOutsideBackpack()) {
+          blocked = await collect()
           if (this.isActiveCancelled()) return
           await returnInventory()
           if (this.isActiveCancelled()) return
@@ -3183,9 +3305,11 @@ class CloudStoreService {
         if (this.isActiveCancelled()) return
       }
       this.debugCraft('service.controller_start', { target: command.target })
-      const result = await this.getCraftController().run({
+      const controller = this.getCraftController()
+      let result = await controller.run({
         actor: command.player, owner: command.owner, item: command.target.name, quantity: command.target.quantity
       })
+      if (result.status === 'resumable') result = await recoverAndResumeCraft(this, controller, result)
       this.debugCraft('service.command_complete', {
         status: result.status,
         operationId: result.operationId || null,
@@ -3196,6 +3320,10 @@ class CloudStoreService {
       return result
     } catch (error) {
       this.debugCraft('service.command_failure', { message: error.message, target: command.target })
+      if (this.db.hasPendingCraft?.(this.botId)) {
+        this.scheduleCraftAutoRecovery()
+        notify('合成暂时中断，已保留进度和物品归属，将自动核验并继续重试，无需手动恢复。')
+      }
       // Success already uses the receiving bot's notifier. Failures must use
       // the same sender even when the pool selected a different worker.
       error.craftNotify = notify
@@ -3282,51 +3410,84 @@ class CloudStoreService {
     return { status: stopped.length ? 'aborted' : 'stopping', stopped: stopped.length }
   }
 
-  // Automatic craft recovery: a bot that spawns (first login, reconnect after a
-  // drop, or web-admin restart) with a pending craft journal reconciles it
-  // itself instead of blocking every deposit/withdraw until an admin runs
-  // !合成恢复 manually. Runs through the same exclusive craft_recovery task
-  // as the manual command; admins get a notice with the outcome.
-  scheduleCraftAutoRecovery () {
-    const run = async () => {
-      try {
-        if (this.config.craft?.enabled === false || !this.bot._craftingExecutor) return
-        if (!this.db.hasPendingCraft?.(this.botId)) return
-        const admin = this.db.listAdmins().find(row => row.username)?.username || ''
-        console.log(`[craft:auto-recover] ${this.bot.username} has a pending craft journal; recovering automatically`)
-        const result = await this.enqueueTask(admin, 'craft_recovery', async worker => {
-          const outcome = await recoverAndResumeCraft(worker, worker.getCraftController())
-          return outcome
-        }, { exclusive: true, stickyWorker: this })
-        // recover() 重试失败会按库存差异登记销账（不再锁库），status recovered
-        // 含 diffRegistered=true 时要提示管理员有差异登记待复核。
+  // One watchdog per live bot: retry transient failures without requiring a
+  // reconnect or an administrator. Only reconciliation owns the global lease;
+  // resuming the long craft is a separate, bot-bound ordinary craft task.
+  scheduleCraftAutoRecovery (delayMs = 5000) {
+    if (this.connectionInvalidated || this.config?.craft?.enabled === false || !this.bot._craftingExecutor) return
+    if (this.craftAutoRecoveryRunning) return
+    const dueAt = Date.now() + delayMs
+    if (this.craftAutoRecoveryTimer && this.craftAutoRecoveryDueAt <= dueAt) return
+    clearTimeout(this.craftAutoRecoveryTimer)
+    this.craftAutoRecoveryDueAt = dueAt
+    this.craftAutoRecoveryTimer = setTimeout(() => {
+      this.craftAutoRecoveryTimer = null
+      return this.runCraftAutoRecovery()
+    }, delayMs)
+    this.craftAutoRecoveryTimer.unref?.()
+  }
+
+  async runCraftAutoRecovery () {
+    if (this.craftAutoRecoveryRunning || this.connectionInvalidated) return
+    this.craftAutoRecoveryRunning = true
+    let retry = false
+    try {
+      if (this.config?.craft?.enabled === false || !this.bot._craftingExecutor) return
+      if (!this.db.hasPendingCraft?.(this.botId)) {
+        this.craftAutoRecoveryAttempts = 0
+        this.craftAutoRecoveryLastError = ''
+        return
+      }
+      retry = true
+      // Old network promises and lifecycle cleanup must drain before opening
+      // the same bot's inventory. A later tick retries without holding a lease.
+      if (!this.ready || this.active || this.recoveringFromDeath || this.taskPool?.fused || this.bot._craftingExecutor.isBusy?.() ||
+        this.taskPool?.hasInFlightCraft?.(this.botId) || this.getCraftController().isBusy?.() ||
+        this.taskPool?.queue?.some(task => task.stickyWorker?.botId === this.botId &&
+          (task.type === 'craft_recovery' || task.resumeOperationId))) return
+      const admin = this.db.listAdmins().find(row => row.username)?.username || ''
+      console.log(`[craft:auto-recover] ${this.bot.username} retrying its pending craft journal`)
+      let result = await this.enqueueTask(admin, 'craft_recovery', worker => worker.getCraftController().recover(),
+        { exclusive: true, stickyWorker: this, silent: true })
+      if (result?.status === 'resumable' && result.operationId && !this.connectionInvalidated) {
+        // enqueueTask resolves after recovery has released its pool lease. The
+        // resume is pinned to the original bot, even across a reconnect.
+        const recovery = result
+        result = await this.enqueueTask(admin, 'craft', worker =>
+          recoverAndResumeCraft(worker, worker.getCraftController(), recovery),
+        { stickyWorker: this, resumeOperationId: recovery.operationId, silent: true })
+      }
+      retry = Boolean(this.db.hasPendingCraft?.(this.botId))
+      if (!retry) {
+        this.craftAutoRecoveryAttempts = 0
+        this.craftAutoRecoveryLastError = ''
+        this.taskPool?.dispatch()
         const notice = result?.resumedFromRecovery
-          ? `机器人 ${this.bot.username} 已核对中断时的物品，并从上次确认位置继续完成原合成订单。`
-          : result?.resumeFailedSettled
-          ? (result.diffRegistered
-              ? `机器人 ${this.bot.username} 的合成续跑失败；实物差异已记入 momo 并登记库存异常，恢复记录已释放，可重新提交。`
-              : `机器人 ${this.bot.username} 的合成续跑失败；已按核验后的实物状态记账并释放恢复记录，可重新提交。`)
+          ? `机器人 ${this.bot.username} 已自动核验并继续完成原合成订单。`
           : result?.status === 'recovered'
-          ? (result?.diffRegistered
-              ? `机器人 ${this.bot.username} 启动时自动恢复了一笔中断的合成，物品已回云仓；对账差异已登记库存异常，请管理员在 Web 管理页复核。`
-              : `机器人 ${this.bot.username} 启动时自动恢复了一笔中断的合成，物品已回云仓；可重新提交合成。`)
-          : null
-        if (notice) {
-          for (const row of this.db.listAdmins()) {
-            if (row.username) this.msg(row.username, notice)
-          }
-        }
-      } catch (error) {
-        console.error(`[craft:auto-recover] ${this.bot.username} failed:`, error?.message || error)
-        const notice = `机器人 ${this.bot.username} 启动时自动合成恢复失败：${error?.message || error}；请管理员执行 !合成恢复 核对。`
+            ? `机器人 ${this.bot.username} 已自动恢复中断合成，物品已回仓${result.diffRegistered ? '，差异已登记库存异常' : ''}。`
+            : null
+        if (notice) for (const row of this.db.listAdmins()) if (row.username) this.msg(row.username, notice)
+      }
+      return result
+    } catch (error) {
+      retry = true
+      const message = String(error?.message || error)
+      console.error(`[craft:auto-recover] ${this.bot.username} will retry:`, message)
+      if (this.craftAutoRecoveryLastError !== message) {
+        this.craftAutoRecoveryLastError = message
         for (const row of this.db.listAdmins()) {
-          if (row.username) this.msg(row.username, notice)
+          if (row.username) this.msg(row.username, `机器人 ${this.bot.username} 自动合成恢复暂未完成，将退避重试：${message}`)
         }
       }
+      return { status: 'retrying' }
+    } finally {
+      this.craftAutoRecoveryRunning = false
+      const attempts = retry ? (this.craftAutoRecoveryAttempts || 0) + 1 : 0
+      this.craftAutoRecoveryAttempts = attempts
+      const delayMs = retry ? Math.min(60000, 5000 * 2 ** Math.min(attempts - 1, 4)) : 30000
+      this.scheduleCraftAutoRecovery(delayMs)
     }
-    // Give the world a moment to stream in before walking home and opening
-    // containers; recoverLocked itself re-reads server evidence anyway.
-    setTimeout(() => { run() }, 5000)
   }
 
   async handleCreateCustomWarehouse (username, text) {
@@ -3802,11 +3963,18 @@ class CloudStoreService {
       return
     }
 
-    const removals = this.buildAdminRemovalItems(target.uuid, item.itemId, removeAmount)
-    this.db.removeBalanceItems(target.uuid, removals)
-    this.db.addTransaction('admin_adjust_remove', 'ok', target.uuid, target.username, removals, `admin=${username}, requested=${amount}`)
-    const total = this.db.getOwnerTotalByItemId(target.uuid, item.itemId)
-    this.msg(username, `已从 ${target.username} 减少 ${this.catalog.getDisplayName(item.itemId)} x${removeAmount}，当前剩余 x${total}。`)
+    let total = current
+    let removed = 0
+    this.db.transaction(() => {
+      const removals = this.buildAdminRemovalItems(target.uuid, item.itemId, removeAmount)
+      const before = new Map(removals.map(row => [row.itemKey, this.db.getBalance(target.uuid, row.itemKey)]))
+      this.db.removeBalanceItems(target.uuid, removals)
+      const changed = removals.map(row => ({ ...row, amount: before.get(row.itemKey) - this.db.getBalance(target.uuid, row.itemKey) })).filter(row => row.amount > 0)
+      removed = this.totalAmount(changed)
+      if (removed) this.db.addTransaction('admin_adjust_remove', 'ok', target.uuid, target.username, changed, `admin=${username}, requested=${amount}, actual=${removed}`)
+      total = this.db.getOwnerTotalByItemId(target.uuid, item.itemId)
+    })
+    this.msg(username, `已从 ${target.username} 减少 ${this.catalog.getDisplayName(item.itemId)} x${removed}，当前剩余 x${total}。`)
   }
 
   buildAdminRemovalItems (ownerUuid, itemId, amount) {
@@ -4201,8 +4369,12 @@ class CloudStoreService {
       this.msg(username, `开始同步仓库，半径 ${radius}${force ? '（强制，跳过缩量守卫）' : ''}${legacy ? '（非Servux老路：跑路开箱）' : ''}。`)
       try {
         const result = await this.syncWarehouseWithTeam(worker, radius, trace, { allowShrink: force, servuxDisabled: legacy })
-        const addedAmount = this.totalAmount(result.addedToMomo)
+        // 格子账下每个桶的账本在刷新时已跟着实物走：同步收尾只剩「没实物支撑的无着账被消掉」（缺失）
+        // 和「实物比账面多、有桶记录没刷新到」（多余）两类。
+        const unrefreshedAmount = this.totalAmount(result.unrefreshed)
         const unresolvedAmount = this.totalAmount(result.unresolved)
+        const deductedAmount = this.totalAmount(result.deductedUnlocated)
+        const missingKinds = new Set([...(result.deductedUnlocated || []), ...(result.unresolved || [])].map(item => item.itemKey)).size
         const failureText = result.failures.length ? `，失败${result.failures.length}` : ''
         const parallelText = result.botCount > 1 ? `，${result.botCount}台并行` : ''
         const servuxText = result.servuxRead > 0
@@ -4214,15 +4386,15 @@ class CloudStoreService {
         const driftRepairText = driftRepair?.repaired
           ? `，兜底回填${driftRepair.movedAmount}/${driftRepair.repaired}种`
           : ''
-        this.msg(username, `同步完成：木桶${result.chestCount}，打开${result.openedChestCount}，重读${result.rescanCount || 0}${failureText}${parallelText}${servuxText}，多余${addedAmount}/${this.itemTypeCount(result.addedToMomo)}种，缺失${unresolvedAmount}/${this.itemTypeCount(result.unresolved)}种${driftRepairText}${packingText}${craftText}。详情见Web管理页。`)
+        this.msg(username, `同步完成：木桶${result.chestCount}，打开${result.openedChestCount}，重读${result.rescanCount || 0}${failureText}${parallelText}${servuxText}，多余${unrefreshedAmount}/${this.itemTypeCount(result.unrefreshed)}种，缺失${deductedAmount + unresolvedAmount}/${missingKinds}种${driftRepairText}${packingText}${craftText}。详情见Web管理页。`)
         traceSummary(trace, {
           status: 'ok',
           chests: result.chestCount,
           opened: result.openedChestCount,
           rescan: result.rescanCount || 0,
           bots: result.botCount,
-          addedTotal: addedAmount,
-          unresolvedTotal: unresolvedAmount
+          addedTotal: unrefreshedAmount,
+          unresolvedTotal: deductedAmount + unresolvedAmount
         })
         // 对账分歧明细（诊断）：把"账面≠实物"的 key 分类统计 + top 明细写进 trace 和控制台，
         // 用于定位"哪些 key 在漂移、是盒子还是散货、账面挂谁头上"。
@@ -4376,6 +4548,308 @@ class CloudStoreService {
 
     const counts = this.db.clearInventoryData()
     this.msg(username, `已清空库存记录：库存${counts.balances}条，木桶${counts.chests}个，槽位${counts.chestSlots}条，潜影盒索引${counts.shulkerContents}条，异常${counts.inventoryMismatches || 0}条，记录${counts.transactions}条，物品档案${counts.items}条。`)
+  }
+
+  collectWithdrawSourceContext (player, storageOwner, requests, { snapshotOnly = false, approachOverrides = new Map() } = {}) {
+    const cache = new Map()
+    const read = (name, key, callback) => {
+      const id = `${name}|${key}`
+      if (!cache.has(id)) cache.set(id, callback())
+      return cache.get(id)
+    }
+    const owners = this.withdrawSourceOwners(player, storageOwner)
+    const jobs = []
+    const actions = []
+    const budgets = new Map()
+    const physical = new Map()
+    const chests = new Map()
+    let legacyUnlocated = false
+    const origin = this.bot?.entity?.position || this.warehouse.homePosition || null
+    const approaches = new Map()
+    const approachBudget = { remaining: 20000 }
+    const directedApproaches = new Map()
+    const resolveApproach = (chest, { fromPosition } = {}) => {
+      const key = `${chest.chestId}|${fromPosition?.x},${fromPosition?.y},${fromPosition?.z}`
+      if (approachOverrides.has(key)) return approachOverrides.get(key)
+      if (approachOverrides.has(chest.chestId)) return approachOverrides.get(chest.chestId)
+      if (!directedApproaches.has(key)) directedApproaches.set(key,
+        this.warehouse.resolveContainerApproach(chest, { fromPosition, budget: approachBudget }))
+      return directedApproaches.get(key)
+    }
+    const slotsFor = (ownerUuid, key) => read('slots', `${ownerUuid}|${key}`, () => this.db.listSlotsForItemKey(key, ownerUuid))
+    const add = (job, row, kind, key, capacity, perBox = 1) => {
+      const resource = `${job.owner.uuid}\u0000${key}`
+      budgets.set(resource, Math.max(budgets.get(resource) || 0, capacity))
+      const rows = slotsFor(job.owner.uuid, key)
+      if (snapshotOnly) return
+      const groups = new Map()
+      for (const slot of rows) {
+        if (!Number.isInteger(slot.slot) || !(Number(slot.amount) > 0)) continue
+        const slotId = `${slot.chestId}\u0000${slot.slot}`
+        physical.set(slotId, Math.max(physical.get(slotId) || 0, Number(slot.amount)))
+        const group = groups.get(slot.chestId) || { ...slot, slots: [], capacity: 0 }
+        group.slots.push({ slot: slot.slot, count: Number(slot.amount), resource: slotId })
+        group.capacity += Number(slot.amount)
+        groups.set(slot.chestId, group)
+      }
+      for (const group of groups.values()) {
+        const chest = { chestId: group.chestId, x: group.x, y: group.y, z: group.z, blockName: group.blockName }
+        chests.set(chest.chestId, chest)
+        const source = { ...chest, slots: group.slots.sort((a, b) => a.slot - b.slot), approach: null }
+        const id = `${job.id}|${kind}|${key}|${row.containedItemKey || ''}|${chest.chestId}`
+        actions.push({ id, jobId: job.id, job, kind, row, key, resource, perBox,
+          demand: Number(job.request.amount || 0), capacity: Math.min(capacity, group.capacity), source })
+      }
+    }
+    for (let ownerIndex = 0; ownerIndex < owners.length; ownerIndex++) {
+      const owner = owners[ownerIndex]
+      const quick = read('quick', owner.uuid, () => !this.db.isQuickShulkerExtractionEnabled || this.db.isQuickShulkerExtractionEnabled(owner.uuid))
+      for (let requestIndex = 0; requestIndex < requests.length; requestIndex++) {
+        const request = { ...requests[requestIndex], requestIndex: Number.isInteger(requests[requestIndex].requestIndex) ? requests[requestIndex].requestIndex : requestIndex }
+        const selector = request.itemKey ? `key:${request.itemKey}` : `id:${request.itemId}`
+        const rows = read('stock', `${owner.uuid}|${selector}`, () => request.itemKey
+          ? this.db.getOwnerItemsByItemKey(owner.uuid, request.itemKey)
+          : this.db.getOwnerItemsByItemId(owner.uuid, request.itemId))
+        const boxes = read('boxes', `${owner.uuid}|${selector}`, () => this.resolveShulkerRowsForWithdraw(owner.uuid, request))
+        const job = { id: `${ownerIndex}:${requestIndex}`, owner, ownerIndex, requestIndex, request, quick,
+          displayName: request.displayName || this.catalog.getDisplayName(request.itemId) }
+        jobs.push(job)
+        for (const row of rows) {
+          if (Number(row.amount) > 0) {
+            if (typeof this.db.getUnlocatedAmount === 'function' && read('unlocated', `${owner.uuid}|${row.itemKey}`,
+              () => this.db.getUnlocatedAmount(owner.uuid, row.itemKey)) > 0) legacyUnlocated = true
+            add(job, row, 'loose', row.itemKey, Number(row.amount))
+          }
+        }
+        for (const row of boxes) {
+          const perBox = Number(row.containedAmount || 0)
+          const capacity = Number(row.shulkerAmount || 0)
+          if (!(perBox > 0 && capacity > 0) || (request.itemKey && row.containedItemKey !== request.itemKey)) continue
+          if (!quick || (request.amount >= WHOLE_SHULKER_WITHDRAW_THRESHOLD && this.isFullSingleItemShulkerRow(row))) {
+            add(job, row, 'whole', row.shulkerItemKey, capacity, perBox)
+          }
+          if (quick) add(job, row, 'extract', row.shulkerItemKey, capacity, perBox)
+        }
+      }
+    }
+    if (!snapshotOnly) {
+      // This lower bound only schedules expensive geometry queries; final
+      // source selection always uses verified interaction feet, never centers.
+      const lowerBound = chest => origin && [chest.x, chest.y, chest.z].every(Number.isFinite)
+        ? Math.max(0, Math.hypot(chest.x - origin.x, chest.y - origin.y, chest.z - origin.z) - 7) : Infinity
+      const ordered = [...chests.values()].sort((a, b) => lowerBound(a) - lowerBound(b) || a.chestId.localeCompare(b.chestId))
+      for (const chest of ordered) {
+        approaches.set(chest.chestId, approachBudget.remaining > 0
+          ? resolveApproach(chest, { fromPosition: origin })
+          : { status: 'unknown', reason: 'source_geometry_budget_exhausted' })
+      }
+      for (const action of actions) action.source.approach = approaches.get(action.source.chestId)
+    }
+    // Includes every stock/contents/slot query, not just the eventual winners.
+    const signature = JSON.stringify([...cache].map(([key, rows]) => [key, rows]))
+    return { requests, owners, jobs, actions, budgets, physical, chests, origin, signature, resolveApproach, legacyUnlocated }
+  }
+
+  selectWithdrawSourceActions (context, selected) {
+    const budgets = new Map(context.budgets)
+    const physical = new Map(context.physical)
+    const remaining = context.requests.map(request => Number(request.amount || 0))
+    const coverage = remaining.map(() => 0)
+    const ownerCoverage = context.owners.map(() => 0)
+    const allocations = []
+    let wholeCoverage = 0
+    const byJob = new Map()
+    for (const action of selected) {
+      const group = byJob.get(action.jobId) || []
+      group.push(action)
+      byJob.set(action.jobId, group)
+    }
+    const available = action => Math.min(budgets.get(action.resource) || 0,
+      action.source.slots.reduce((sum, slot) => sum + Math.min(slot.count, physical.get(slot.resource) || 0), 0))
+    const consume = (action, units, amount) => {
+      const job = action.job
+      let left = units
+      const slots = []
+      for (const slot of action.source.slots) {
+        const count = Math.min(left, slot.count, physical.get(slot.resource) || 0)
+        if (count > 0) {
+          slots.push({ slot: slot.slot, count })
+          physical.set(slot.resource, physical.get(slot.resource) - count)
+          left -= count
+        }
+      }
+      if (left > 0) throw new Error('联合取货规划的固定格子预算不足。')
+      budgets.set(action.resource, budgets.get(action.resource) - units)
+      remaining[job.requestIndex] -= amount
+      coverage[job.requestIndex] += amount
+      ownerCoverage[job.ownerIndex] += amount
+      let allocation
+      if (action.kind === 'extract') allocation = this.shulkerRowToExtractionAllocation(action.row, units, job.displayName, job.request, amount)
+      else if (action.kind === 'whole') {
+        allocation = this.shulkerRowToAllocation(action.row, units, job.displayName, job.request, amount)
+        wholeCoverage += amount
+      } else {
+        allocation = { ...action.row, amount, requestIndex: job.request.requestIndex,
+          requestItemKey: job.request.itemKey || '', requestItemId: job.request.itemId || '', requestDisplayName: job.displayName }
+      }
+      allocation.sourcePlanId = action.id
+      allocation.sourcePlan = { sources: [{ ...action.source, slots,
+        ...(action.kind === 'extract' ? { boxCount: units } : { amount: units }) }] }
+      allocations.push(...this.withWithdrawOwner([allocation], job.owner))
+    }
+    for (const job of context.jobs) {
+      const pool = byJob.get(job.id) || []
+      const byDistance = (a, b) => Number(a.source.approach.distance || 0) - Number(b.source.approach.distance || 0) || a.id.localeCompare(b.id)
+      const stages = !job.quick || job.request.amount >= WHOLE_SHULKER_WITHDRAW_THRESHOLD
+        ? ['preferred', 'loose', job.quick ? 'extract' : 'remainder']
+        : ['loose', 'extract']
+      for (const stage of stages) {
+        const kind = stage === 'preferred' || stage === 'remainder' ? 'whole' : stage
+        let looseAllowance = Infinity
+        if (stage === 'loose' && job.quick) {
+          const sameSelector = other => job.request.itemKey
+            ? other.request.itemKey === job.request.itemKey
+            : !other.request.itemKey && other.request.itemId === job.request.itemId
+          const future = context.jobs.filter(other => other.ownerIndex === job.ownerIndex &&
+            other.requestIndex > job.requestIndex && sameSelector(other))
+            .reduce((sum, other) => sum + remaining[other.requestIndex], 0)
+          if (future > 0) {
+            const capacityByResource = kind => {
+              const capacities = new Map()
+              for (const action of pool.filter(action => action.kind === kind)) {
+                const current = capacities.get(action.resource) || { units: 0, perBox: action.perBox }
+                current.units += action.source.slots.reduce((sum, slot) => sum + Math.min(slot.count, physical.get(slot.resource) || 0), 0)
+                capacities.set(action.resource, current)
+              }
+              return [...capacities].reduce((sum, [resource, entry]) => sum +
+                Math.min(entry.units, budgets.get(resource) || 0) * entry.perBox, 0)
+            }
+            const loose = capacityByResource('loose')
+            const inside = capacityByResource('extract')
+            // Identical later requests still need independent boxes. Preserve
+            // loose units that a box already needed by this request can cover,
+            // instead of consuming all loose and stranding a later small job.
+            const preserve = Math.min(future, Math.max(0, loose + inside - remaining[job.requestIndex]))
+            looseAllowance = Math.max(0, loose - preserve)
+          }
+        }
+        const candidates = pool.filter(action => action.kind === kind &&
+          (stage !== 'preferred' || (job.quick ? this.isFullSingleItemShulkerRow(action.row) : this.isSingleItemShulkerRow(action.row))))
+        candidates.sort((a, b) => {
+          if (kind === 'whole') return byDistance(a, b)
+          const wanted = remaining[job.requestIndex]
+          const enoughA = available(a) * a.perBox >= wanted
+          const enoughB = available(b) * b.perBox >= wanted
+          return Number(enoughB) - Number(enoughA) || byDistance(a, b)
+        })
+        for (const action of candidates) {
+          const wanted = remaining[job.requestIndex]
+          if (!(wanted > 0)) break
+          const stock = Math.min(available(action), kind === 'loose' ? looseAllowance : Infinity)
+          const units = kind === 'loose' ? Math.min(wanted, stock)
+            : Math.min(stock, stage === 'preferred' ? Math.floor(wanted / action.perBox) : Math.ceil(wanted / action.perBox))
+          if (!(units > 0)) continue
+          consume(action, units, Math.min(wanted, units * action.perBox))
+          if (kind === 'loose') looseAllowance -= units
+        }
+      }
+    }
+    return { allocations, coverage, ownerCoverage, wholeCoverage }
+  }
+
+  buildWithdrawSourcePlan (context) {
+    const result = planWithdrawSources({ actions: context.actions, fromPosition: context.origin,
+      jobCount: context.jobs.length, resolveApproach: context.resolveApproach,
+      select: selected => this.selectWithdrawSourceActions(context, selected) })
+    const notices = []
+    const supplementNames = [...new Set(result.allocations.filter(item => item.ownerScope === 'custom' && item.ownerUuid !== context.owners[0]?.uuid).map(item => item.ownerVaultName))]
+    if (supplementNames.length) notices.push(`个人仓库库存不足，已自动从组织仓库 ${supplementNames.join('、')} 补取。`)
+    for (let index = 0; index < context.requests.length; index++) {
+      const request = context.requests[index]
+      const amount = result.coverage[index] || 0
+      if (amount < request.amount) {
+        const name = request.displayName || this.catalog.getDisplayName(request.itemId)
+        notices.push(`可定位库存只有 ${amount} 个${name}，${amount > 0 ? '将尽量取出' : `无法取出 ${request.amount} 个`}。`)
+      }
+    }
+    return { notices, allocations: this.mergeAllocations(result.allocations), sourceSelection: { reason: result.reason, ...result.metrics } }
+  }
+
+  async refineWithdrawPlanForRequest (player, storageOwner, requests, trace = null) {
+    if (typeof this.warehouse.resolveContainerApproach !== 'function' || typeof this.db.listSlotsForItemKey !== 'function') {
+      return this.buildWithdrawPlanForRequest(player, storageOwner, requests)
+    }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const overrides = new Map()
+      const context = this.collectWithdrawSourceContext(player, storageOwner, requests, { approachOverrides: overrides })
+      // Unlocated-owner claims from momo are deliberately left to the existing
+      // claim-aware execution path; pins must not pretend these are own slots.
+      if (context.legacyUnlocated) {
+        const legacy = this.buildWithdrawPlanForRequest(player, storageOwner, requests)
+        legacy.sourceSnapshot = context.signature
+        legacy.sourceSelection = { reason: 'legacy_unlocated_owner_claim' }
+        return legacy
+      }
+      let plan = this.buildWithdrawSourcePlan(context)
+      let awaited = false
+      let changed = false
+      const prepared = new Set()
+      // Only finalists with a real geometric target get path probes. Bound the
+      // shortlist to two 40ms probes; unknown evidence never becomes noPath.
+      if (typeof this.warehouse.prepareContainerApproach === 'function') {
+        for (let probe = 0; probe < 2; probe++) {
+          const route = [...new Map(plan.allocations.flatMap(item => item.sourcePlan.sources)
+            .map(source => [source.chestId, source])).values()].sort((a, b) => a.routeIndex - b.routeIndex)
+          const index = route.findIndex(source => !prepared.has(source.chestId))
+          if (index < 0) break
+          const source = route[index]
+          const fromPosition = index ? route[index - 1].approach.position : context.origin
+          prepared.add(source.chestId)
+          const approach = await this.warehouse.prepareContainerApproach(source, { fromPosition, approach: source.approach })
+          awaited = true
+          if (this.isActiveCancelled()) return { notices: [], allocations: [] }
+          const refreshed = this.collectWithdrawSourceContext(player, storageOwner, requests, { snapshotOnly: true })
+          if (refreshed.signature !== context.signature) { changed = true; break }
+          const key = `${source.chestId}|${fromPosition?.x},${fromPosition?.y},${fromPosition?.z}`
+          if (approach?.status === 'ready') overrides.set(key, approach)
+          else if (approach?.status === 'unreachable') overrides.set(source.chestId, approach)
+          // Failed verification invalidates the previous route, not inventory.
+          // Unknown keeps its explicit status; another finalist may still work.
+          else overrides.set(key, approach || { status: 'unknown', reason: 'path_probe_incomplete' })
+          const actions = context.actions.map(action => ({ ...action, source: { ...action.source,
+            approach: context.resolveApproach(action.source, { fromPosition: context.origin }) } }))
+          plan = this.buildWithdrawSourcePlan({ ...context, actions })
+        }
+      }
+      if (changed) {
+        traceEvent(trace, 'plan', 'source_snapshot_changed', { attempt: attempt + 1, decision: '开桶落脚点探测期间库存变化，重新收集所有指纹再规划' })
+        if (attempt === 1) throw new Error('货源规划期间库存持续变化，已停止，未取出任何物品。')
+        continue
+      }
+      // Geometry failures are NOT stock shortages. Refuse before reservation
+      // instead of reporting zero inventory or falling back to arbitrary keys.
+      const stockTarget = this.buildWithdrawPlanForRequest(player, storageOwner, requests.map((request, index) => ({
+        ...request, requestIndex: Number.isInteger(request.requestIndex) ? request.requestIndex : index
+      })))
+      const stockCoverage = this.sumWithdrawCoverageByKey(stockTarget.allocations)
+      const plannedCoverage = this.sumWithdrawCoverageByKey(plan.allocations)
+      if ([...stockCoverage].some(([key, amount]) => amount > Number(plannedCoverage.get(key) || 0))) {
+        const reason = context.actions.some(action => action.source.approach?.status === 'unknown') || awaited
+          ? '开桶落脚点或路径尚未确认' : '没有可达的固定货源'
+        throw new Error(`${reason}，已停止取货；账面库存未扣减，请稍后重试。`)
+      }
+      plan.sourceSnapshot = context.signature
+      return plan
+    }
+    throw new Error('无法确认取货货源，已停止，未取出任何物品。')
+  }
+
+  assertWithdrawSourceAvailability (plan, player, storageOwner, requests) {
+    if (!plan.sourceSnapshot) return
+    // Called synchronously immediately before reserveInventory. The caller
+    // must not insert an await between this check and the DB reservation.
+    const current = this.collectWithdrawSourceContext(player, storageOwner, requests, { snapshotOnly: true })
+    if (current.signature !== plan.sourceSnapshot) throw new Error('取货固定货源已变化，已停止，未取出任何物品。')
   }
 
   buildWithdrawPlan (ownerUuid, requests, ownerLabel = '你当前') {
@@ -4699,7 +5173,7 @@ class CloudStoreService {
         owner: item.ownerUuid || fallbackOwner.uuid,
         keyTail: shortKey(item.itemKey)
       })),
-      decision: '按已确认交付数量扣减账本库存（幂等键防重复扣）'
+      decision: '仅记录已确认交付流水（幂等防重复）；余额已在实物取出和回存时更新'
     })
     const groups = new Map()
     for (const item of items || []) {
@@ -4737,8 +5211,8 @@ class CloudStoreService {
             throw new Error(`扣账物品记录不完整：${item.itemKey}`)
           }
           this.db.upsertItem(complete)
-          this.db.adjustBalance(group.ownerUuid, item.itemKey, -item.amount)
         }
+        // 格子账下取货那一刻账目已跟着实物扣掉，这里只留流水，不再扣一次。
         this.db.addTransaction('withdraw', 'ok', group.ownerUuid, group.username, merged, message)
       }
     })
@@ -4748,10 +5222,27 @@ class CloudStoreService {
     const byKey = new Map()
     for (const item of allocations) {
       const requestIndex = Number.isInteger(item.requestIndex) ? item.requestIndex : ''
-      const key = `${item.withdrawMode || 'item'}|${item.sourceShulkerItemKey || ''}|${item.itemKey}|${this.withdrawCoverageKey(item)}|${requestIndex}`
+      const pinKey = item.sourcePlanId || (item.sourcePlan ? JSON.stringify(item.sourcePlan.sources) : '')
+      const key = `${item.ownerUuid || ''}|${item.withdrawMode || 'item'}|${item.sourceShulkerItemKey || ''}|${item.itemKey}|${this.withdrawCoverageKey(item)}|${requestIndex}|${pinKey}`
       const existing = byKey.get(key)
       if (existing) {
         existing.amount += item.amount
+        if (item.sourcePlan) {
+          const sources = new Map()
+          for (const source of [...existing.sourcePlan.sources, ...item.sourcePlan.sources]) {
+            const previous = sources.get(source.chestId)
+            if (!previous) sources.set(source.chestId, { ...source, slots: source.slots.map(slot => ({ ...slot })) })
+            else {
+              const counts = new Map(previous.slots.map(slot => [slot.slot, slot.count]))
+              for (const slot of source.slots) counts.set(slot.slot, (counts.get(slot.slot) || 0) + slot.count)
+              previous.slots = [...counts].map(([slot, count]) => ({ slot, count }))
+              for (const field of ['amount', 'boxCount']) {
+                if (previous[field] != null || source[field] != null) previous[field] = Number(previous[field] || 0) + Number(source[field] || 0)
+              }
+            }
+          }
+          existing.sourcePlan = { ...existing.sourcePlan, sources: [...sources.values()] }
+        }
         if (item.withdrawMode === 'shulker_extract') {
           existing.sourceBoxCount = Number(existing.sourceBoxCount || 0) + Number(item.sourceBoxCount || 0)
           existing.reservationAmount = Number(existing.reservationAmount || 0) + Number(item.reservationAmount || 0)
@@ -4785,16 +5276,40 @@ class CloudStoreService {
       let remaining = Number.parseInt(item.amount, 10)
       if (!Number.isFinite(remaining) || remaining <= 0) continue
       const stackSize = Math.max(1, this.catalog.getStackSize(item.itemId))
+      let sourceOffset = 0
+      const pinnedExtraction = item.sourcePlan && item.withdrawMode === 'shulker_extract'
+      const perBox = Math.max(1, Number(item.sourceContainedAmountPerBox || 0))
 
       while (remaining > 0) {
         const itemWorkspaceSlots = item.withdrawMode === 'shulker_extract' ? 1 : 0
         const requiredWorkspaceSlots = Math.max(workspaceSlots, itemWorkspaceSlots)
         if (usedSlots >= limit - requiredWorkspaceSlots) pushCurrent()
         workspaceSlots = Math.max(workspaceSlots, itemWorkspaceSlots)
-        const freeSlots = Math.max(1, limit - workspaceSlots - usedSlots)
-        const amount = Math.min(remaining, freeSlots * stackSize)
+        let freeSlots = Math.max(1, limit - workspaceSlots - usedSlots)
+        // An extraction job owns independent source boxes. Never split one
+        // physical box into two batches (its fingerprint changes on return).
+        if (pinnedExtraction && remaining > freeSlots * stackSize && freeSlots * stackSize < Math.min(perBox, remaining)) {
+          pushCurrent()
+          workspaceSlots = 1
+          freeSlots = Math.max(1, limit - workspaceSlots)
+        }
+        let amount = Math.min(remaining, freeSlots * stackSize)
+        if (pinnedExtraction && amount < remaining) {
+          amount = Math.floor(amount / perBox) * perBox
+          if (amount <= 0) throw new Error('取货批次无法容纳一个独立源盒，已停止。')
+        }
         const slots = Math.ceil(amount / stackSize)
-        current.push({ ...item, amount })
+        const part = this.withDeliveredCoverageAmount(item, amount)
+        if (item.sourcePlan) {
+          const units = pinnedExtraction ? Math.ceil(amount / perBox) : amount
+          part.sourcePlan = takeSourcePlan(item.sourcePlan, sourceOffset, units, pinnedExtraction)
+          sourceOffset += units
+          if (pinnedExtraction) {
+            part.sourceBoxCount = units
+            part.reservationAmount = units
+          }
+        }
+        current.push(part)
         usedSlots += slots
         remaining -= amount
         if (usedSlots >= limit - workspaceSlots) pushCurrent()
@@ -4853,7 +5368,7 @@ class CloudStoreService {
     }
     return [...noticesByName.values()].map(entry => entry.full
       ? `${entry.name} 机器人背包已满，少取 ${entry.missing} 个；仓库有货未扣库存，可稍后单独再取。`
-      : `${entry.name} 仓库实际库存不足，少取 ${entry.missing} 个；只扣除实际交付数量。`)
+      : `${entry.name} 仓库实际库存不足，少取 ${entry.missing} 个；库存已按实物更新，确认缺失另作核对。`)
   }
 
   withdrawCoverageKey (item) {
@@ -5437,13 +5952,15 @@ class CloudStoreService {
       const delivered = this.isWithdrawDeliveryPhase(task.phase) && task.items?.length
         ? this.subtractLeftoverFromDelivered(task.items, held)
         : []
-      const result = await this.warehouse.depositInventoryWithoutBalance('withdraw_residual_recovery', `actor=${task.actorUsername}, target=${task.targetUsername}, phase=${task.phase}`)
+      const ownersByKey = this.withdrawOwnersByKey(task.items, owner, task.ownersByKey, pendingRepack)
+      if (delivered.length) {
+        this.recordWithdrawDeduction(owner, delivered, `actor=${task.actorUsername}, target=${task.targetUsername}, phase=${task.phase}, recovery=residual`, this.recoveryDeductionKey(task))
+      }
+      this.saveRecoveryTask('withdraw', task.actorUsername, owner, task.targetUsername, 'withdraw_return_home', [], task.deductionKey, ownersByKey)
+      const result = await this.warehouse.depositInventoryWithoutBalance('withdraw_residual_recovery', `actor=${task.actorUsername}, target=${task.targetUsername}, phase=${task.phase}`, { ownerUuid: owner.uuid, ownersByKey })
       if (result.leftover?.length) {
         throw new Error(`机器人背包里还有上次取货未交付物品未能回收入库：${this.formatItemList(result.leftover)}。请先检查仓库路径或空间。`)
       }
-        if (delivered.length) {
-          this.recordWithdrawDeduction(owner, delivered, `actor=${task.actorUsername}, target=${task.targetUsername}, phase=${task.phase}, recovery=residual`, this.recoveryDeductionKey(task))
-        }
 
       if (pendingRepack) this.commitRecoveredShulkerRepack(result, 'residual')
       this.db.clearRecoveryTask(this.botId)
@@ -5452,7 +5969,7 @@ class CloudStoreService {
 
     if (pendingRepack) {
       console.warn(`[shulker-repack-recovery] returning pending repack without generic task bot=${this.botId}`)
-      const result = await this.warehouse.depositInventoryWithoutBalance('shulker_repack_residual_recovery', `bot=${this.botId}`)
+      const result = await this.warehouse.depositInventoryWithoutBalance('shulker_repack_residual_recovery', `bot=${this.botId}`, { ownerUuid: pendingRepack.ownerUuid || '' })
       this.commitRecoveredShulkerRepack(result, 'residual_without_task')
       return
     }
@@ -5462,7 +5979,8 @@ class CloudStoreService {
       this.accountResidualAsMomo(unaccounted, 'flush residual before task')
     }
 
-    const result = await this.warehouse.depositInventoryWithoutBalance('momo_residual_physical_store', 'already_accounted_as_momo')
+    const alreadyCredited = new Map(this.creditedResidualItems(held).map(item => [item.itemKey, item.amount]))
+    const result = await this.warehouse.depositInventoryWithoutBalance('momo_residual_physical_store', 'already_accounted_as_momo', { ownerUuid: this.config.momoOwner, alreadyCredited })
     if (result.deposited.length) {
       this.markAccountedResidualStored(result.deposited)
       console.warn(`Residual inventory physically stored for momo: ${this.formatItemList(result.deposited)}`)

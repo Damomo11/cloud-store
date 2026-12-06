@@ -4,7 +4,7 @@ const assert = require('node:assert/strict')
 const { BotTaskPool } = require('../../src/taskPool')
 const Service = require('../../src/service')
 
-test('a craft task keeps its global lease until its promise drains, including worker unregister', async () => {
+test('a craft keeps its craft lease after unregister while ordinary work continues', async () => {
   const pool = new BotTaskPool()
   let release
   let started
@@ -21,18 +21,22 @@ test('a craft task keeps its global lease until its promise drains, including wo
   const other = { ...worker, bot: { username: 'B' } }
   pool.register(worker)
   pool.register(other)
-  const first = pool.enqueue({ username: 'Alice', type: 'craft', exclusive: true, run: async () => { started(); await pending } })
+  const first = pool.enqueue({ username: 'Alice', type: 'craft', run: async () => { started(); await pending } })
   await entered
   worker.active = null
   pool.unregister(worker)
   let secondStarted = false
-  const second = pool.enqueue({ username: 'Alice', type: 'withdraw', run: async () => { secondStarted = true } })
+  const second = pool.enqueue({ username: 'Alice', type: 'craft', run: async () => { secondStarted = true } })
+  let ordinaryStarted = false
+  const ordinary = pool.enqueue({ username: 'Bob', type: 'withdraw', run: async () => { ordinaryStarted = true } })
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(secondStarted, false)
+  assert.equal(ordinaryStarted, true)
   assert.equal(pool.hasInFlightCraft(), true)
   release()
   await first
   await second
+  await ordinary
   assert.equal(secondStarted, true)
   assert.equal(pool.hasInFlightCraft(), false)
 })
@@ -152,11 +156,13 @@ test('respawn waits for the cancelled craft lease and then attempts recovery', a
 
 test('respawn completion dispatches a queued task after the craft lease has drained', async () => {
   const pool = new BotTaskPool()
+  // 身上挂着未恢复的合成记录时，这台机器人不接普通任务；恢复完成后记录清掉。
+  let pendingCraft = true
   const service = {
     botId: 'A', ready: true, bot: { username: 'A' }, deathContext: { type: 'craft' },
-    db: { hasPendingCraft: () => true }, taskPool: pool,
+    db: { hasPendingCraft: () => pendingCraft }, taskPool: pool,
     craftController: { cancel: () => {}, isBusy: () => false },
-    getCraftController: () => ({ recover: async () => {} }),
+    getCraftController: () => ({ recover: async () => { pendingCraft = false } }),
     runExclusive: async (username, type, fn) => fn(), handleCommandError: () => {}
   }
   pool.register(service)

@@ -387,22 +387,30 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
   // Close does not guarantee a content/cursor packet. A PICKUP at slot -1 is a
   // valid no-op, even with a carried item (-999 is the drop slot). Request a
   // full player menu after close so recovery never parks a stale local cursor.
-  click.close = window => new Promise(resolve => {
+  // The reread also reports whether the server answered: a caller that moves
+  // cursor or crafting-slot items must not act on a menu the server never sent.
+  // Closing the player's own menu makes the server return grid and cursor items
+  // to the backpack and drop what does not fit. A caller that decides what to
+  // move from the answer therefore reads it with closeMenu: false.
+  const rereadPlayerMenu = (window, { answerWhenResponded = false, closeMenu = true } = {}) => new Promise(resolve => {
     const startedAt = performance.now()
     let responseCount = 0
     let finished = false
     let confirmed = false
+    let responded = false
     let snapshot = null
     let timer
+    let answerTimer
     const offhand = window === bot.inventory ? null : captureOffhand()
+    const closed = closeMenu || window !== bot.inventory
     const invalidate = () => { confirmed = false; snapshot = null }
     const finish = accepted => {
       if (finished) return
       finished = true
       clearTimeout(timer)
       for (const [name, listener] of listeners) bot._client.removeListener(name, listener)
-      debug('executor.window_close_confirmed', { windowId: window.id, confirmed: accepted, elapsedMs: performance.now() - startedAt, responseCount })
-      resolve(accepted)
+      debug('executor.window_close_confirmed', { windowId: window.id, closed, confirmed: accepted, elapsedMs: performance.now() - startedAt, responseCount })
+      resolve({ responded, clean: accepted })
     }
     const content = packet => {
       if (windowId(packet) !== 0) return
@@ -417,10 +425,15 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
         decoded.forEach((value, slot) => bot.inventory.updateSlot(slot, copy(value)))
         window.selectedItem = copy(carried)
         bot.inventory.selectedItem = copy(carried)
+        responded = true
         confirmed = (!offhand || !offhand.mismatch) && !carried && !decoded.slice(0, 5).some(Boolean)
         if (confirmed) snapshot = { rawSlots: deserialize(serialize(slots)), rawCarried: deserialize(serialize(packet.carriedItem)) }
-        // Keep observing the rest of this response burst before resolving.
+        // Keep observing the rest of this response burst before resolving. A
+        // caller that acts on the residue does not wait out the clean timeout.
         if (confirmed) queueMicrotask(() => { if (confirmed) finish(true) })
+        else if (answerWhenResponded && !answerTimer) {
+          answerTimer = setTimeout(() => { if (responded) finish(false) }, 0)
+        }
       } catch { /* Recovery must reread an undecodable window. */ }
     }
     const listeners = [
@@ -430,11 +443,15 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
     for (const [name, listener] of listeners) bot._client.on(name, listener)
     timer = setTimeout(() => finish(false), Math.max(1, Number(config?.craft?.confirmTimeoutMs) || 5000))
     try {
-      bot.closeWindow(window)
+      // A container menu must close before the server answers for the player's
+      // own menu; the player's own menu is only closed when the caller wants it.
+      if (closed) bot.closeWindow(window)
       bot._client.write('window_click', { windowId: 0, stateId: -1, slot: -1, mouseButton: 0, mode: 0,
         changedSlots: [], cursorItem: emptyClickCursor })
     } catch { finish(false) }
   })
+  click.close = async window => (await rereadPlayerMenu(window)).clean
+  click.reread = window => rereadPlayerMenu(window, { answerWhenResponded: true, closeMenu: false })
   return click
 }
 

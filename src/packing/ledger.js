@@ -312,17 +312,17 @@ class PackingLedger {
       const canonical = this.validateProduct(op, product, packedInputs)
       const batch = op.plan.boxes[batchIndex]
       const consume = [...totals(packedInputs), { itemKey: batch.box.itemKey, amount: 1 }]
+      // Physical takes/returns already update balances. These reservations
+      // validate logical batch coverage, not a second debit against held stock.
       for (const row of consume) {
         const reservation = this.db.db.prepare('SELECT amount FROM inventory_reservations WHERE reservation_id=? AND owner_uuid=? AND item_key=?').get(id, op.owner.uuid, row.itemKey)
-        if (!reservation || reservation.amount < row.amount || this.db.getBalance(op.owner.uuid, row.itemKey) < row.amount) throw new Error('Packing owner stock/reservation shortage')
+        if (!reservation || reservation.amount < row.amount) throw new Error('Packing owner stock/reservation shortage')
       }
       this.db.upsertItem(canonical)
       for (const row of consume) {
-        this.db.adjustBalance(op.owner.uuid, row.itemKey, -row.amount)
         this.db.db.prepare('DELETE FROM inventory_reservations WHERE reservation_id=? AND owner_uuid=? AND item_key=? AND amount=?').run(id, op.owner.uuid, row.itemKey, row.amount)
         this.db.db.prepare('UPDATE inventory_reservations SET amount=amount-? WHERE reservation_id=? AND owner_uuid=? AND item_key=?').run(row.amount, id, op.owner.uuid, row.itemKey)
       }
-      this.db.adjustBalance(op.owner.uuid, canonical.itemKey, 1)
       const full = sameItems(packedInputs, batch.inputs)
       this.db.db.prepare('INSERT INTO packing_batches(operation_id,batch_index,product_json,inputs_json,proof_json,full) VALUES(?,?,?,?,?,?)')
         .run(id, batchIndex, JSON.stringify(product), JSON.stringify(packedInputs), JSON.stringify(op.data), full ? 1 : 0)
