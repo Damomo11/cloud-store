@@ -3,8 +3,11 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const { EventEmitter } = require('node:events')
+const { AsyncLocalStorage, AsyncResource } = require('node:async_hooks')
 const ItemCatalog = require('../../src/itemCatalog')
+const Warehouse = require('../../src/warehouse')
 const { createConfirmedWindowClicker } = require('../../src/craft/confirmed-window')
+const { createConfirmedDepositor } = require('../../src/craft/confirmed-deposit')
 const catalog = new ItemCatalog('1.21.11')
 const registry = catalog.mcData
 const Item = require('prismarine-item')(registry)
@@ -36,6 +39,31 @@ function fixture (container = false, { table = false, allowPacking = false, resy
   if (container) accepted.items[0] = Item.toNotch(stone)
   const emit = packet => bot._client.emit('window_items', packet)
   return { bot, window, source, click, accepted, emit, events }
+}
+
+for (const foreignOnly of [false, true]) {
+  test(`deposit confirmation keeps its task lease identity when socket replies outside that task (${foreignOnly ? 'foreign destination rejected' : 'own destination accepted'})`, async t => {
+    const f = fixture(true)
+    const taskContext = new AsyncLocalStorage()
+    const socket = new AsyncResource('test-minecraft-socket')
+    t.after(() => socket.emitDestroy())
+    const task = {}, peer = {}
+    const chestId = '0,64,0'
+    f.window.updateSlot(1, new Item(registry.itemsByName.stone.id, 3))
+    f.accepted.items[1] = notch(new Item(registry.itemsByName.stone.id, foreignOnly ? 4 : 3))
+    if (foreignOnly) f.accepted.items[0] = notch(null)
+    f.window.slots[f.source].windowSlot = f.source
+    const warehouse = Object.assign(Object.create(Warehouse.prototype), {
+      bot: f.bot, catalog, config: { craft: { confirmTimeoutMs: 30 } },
+      warehouseState: { taskContext, barrelSlotLeases: new Map([[chestId, new Map([[task, new Set([0])], [peer, new Set([1])]])]]) },
+      containerFreeSpaceFor: () => 64
+    })
+    f.bot._client.write = () => setImmediate(() => socket.runInAsyncScope(() => f.emit(f.accepted)))
+    const result = taskContext.run(task, () => createConfirmedDepositor(warehouse, () => {}, f.window, undefined, { chestId })(f.window, f.window.slots[f.source]))
+    if (foreignOnly) await assert.rejects(result, { recoveryRequired: true, uncertainTransfer: true })
+    else assert.equal(await result, 1)
+    assert.equal(f.bot._client.listenerCount('set_cursor_item'), 0)
+  })
 }
 
 for (const container of [false, true]) {

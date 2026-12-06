@@ -1,6 +1,7 @@
 'use strict'
 
 const { isDeepStrictEqual } = require('node:util')
+const { AsyncResource } = require('node:async_hooks')
 const { serialize, deserialize } = require('node:v8')
 const { shortKey } = require('../traceLog')
 const { isEmptySlot } = require('../packing/protocol')
@@ -342,7 +343,9 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
       // validated separately after the whole wave is staged.
       ...incrementalListeners(window, () => confirmed, invalidate,
         previewSlot >= 0 ? new Set([previewSlot]) : new Set(), offhand, toleratedSlot)
-    ]
+    // Socket events arrive outside the order's async task. Lease checks must
+    // retain the task that sent this click, including for incremental replies.
+    ].map(([name, listener]) => [name, AsyncResource.bind(listener)])
     for (const [name, listener] of listeners) bot._client.on(name, listener)
     const expires = Date.now() + timeoutMs
     try {
