@@ -152,7 +152,10 @@ class CraftLedger {
   normalizeData (data, defaults = {}, strict = false) {
     const validObject = data && typeof data === 'object' && !Array.isArray(data)
     if (strict && !validObject) throw new Error('craft operation data must be an object')
-    const withLedger = !strict && validObject && Array.isArray(data.physicalTotals)
+    // Held/phase checkpoints reuse a persisted physical baseline. Keep its
+    // paired ledger snapshot; only a fresh physical read captures a new pair.
+    const withLedger = !strict && validObject && Array.isArray(data.physicalTotals) &&
+      (data.physicalTotals.peerMoves || !Array.isArray(data.physicalLedgerTotals))
       ? { ...data, ...(data.physicalTotals.peerMoves ? { physicalPeerMoves: data.physicalTotals.peerMoves } : {}), physicalLedgerTotals: this.db.getLedgerTotals() }
       : data
     const source = validObject ? clone(strict ? data : compactCraftSnapshots(withLedger, this.db.db)) : {}

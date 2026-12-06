@@ -11,6 +11,61 @@ const Warehouse = require('../src/warehouse')
 const ItemCatalog = require('../src/itemCatalog')
 const { DEFAULT_CONFIG } = require('../src/config')
 
+test('a leased shulker return reconciles foreign receipts before depositing under an exclusive barrel lease', async t => {
+  const config = structuredClone(DEFAULT_CONFIG)
+  config.debug = false
+  config.timing.containerSettleMs = 0
+  const catalog = new ItemCatalog(config.server.version)
+  const Item = require('prismarine-item')(catalog.mcData)
+  const db = new StoreDb(':memory:', config)
+  t.after(() => db.close())
+  const chest = { chestId: '0,64,0', x: 0, y: 64, z: 0, blockName: 'barrel' }
+  const stone = new Item(catalog.mcData.itemsByName.stone.id, 4)
+  const box = new Item(catalog.mcData.itemsByName.blue_shulker_box.id, 1)
+  box.slot = 9
+  const stoneInfo = catalog.fromPrismarineItem(stone)
+  const boxInfo = catalog.fromPrismarineItem(box)
+  db.upsertChest(chest)
+  db.replaceChestSlots(chest.chestId, [{ ...stoneInfo, slot: 0, amount: 5 }], { cause: 'deposit', owner: 'bob' })
+  db.markSlotLedgerPending(chest.chestId, { cause: 'withdraw',
+    takes: [{ slot: 0, ownerUuid: 'bob', itemKey: stoneInfo.itemKey, amount: 1 }] }, 'other')
+  let inventory = [box]
+  const bot = new EventEmitter()
+  bot._client = new EventEmitter()
+  bot.inventory = { items: () => inventory, slots: Array(46).fill(null), selectedItem: null }
+  const warehouse = new Warehouse(bot, db, catalog, config)
+  warehouse.botId = 'returner'
+  const peer = new Warehouse({}, db, catalog, config, null, warehouse.warehouseState)
+  peer.botId = 'other'
+  let id = 0
+  warehouse.openContainerAt = async () => {
+    assert.ok(warehouse.warehouseState.barrelLeases.get(chest.chestId) === warehouse.leaseOwner)
+    const slots = Array(63).fill(null)
+    slots[0] = stone
+    inventory.forEach((item, n) => { slots[27 + n] = item })
+    const container = { id: ++id, inventoryStart: 27, inventoryEnd: 63, slots,
+      close: () => { bot.currentWindow = null } }
+    bot.currentWindow = container
+    bot._client.emit('open_window', { windowId: container.id })
+    bot._client.emit('window_items', { windowId: container.id, items: slots.map(item => Item.toNotch(item)), carriedItem: Item.toNotch(null) })
+    return container
+  }
+  warehouse.tryDepositOwnedInto = async container => {
+    assert.equal(db.listSlotLedgerPending().filter(row => row.botId !== warehouse.botId).length, 0)
+    assert.throws(() => peer.leaseBarrel(chest.chestId), /其他任务占用/)
+    container.slots[27] = null
+    container.slots[1] = box
+    box.slot = 1
+    inventory = []
+    return 1
+  }
+  await warehouse.returnShulkerToChest(chest, box, { lease: true, ownerUuid: 'alice' })
+  assert.equal(db.getBalance('bob', stoneInfo.itemKey), 4)
+  assert.equal(db.getBalance('alice', boxInfo.itemKey), 1)
+  assert.deepEqual(db.listSlotLedgerPending(), [])
+  assert.equal(warehouse.warehouseState.barrelLeases.size, 0)
+})
+
 function createPlanningService ({ loose = 0, boxes = 1, perBox = 64, singleItem = true } = {}) {
   const target = {
     itemKey: 'target-key',
@@ -543,6 +598,22 @@ test('a transient changed frame still allows rechecking the current source box a
   const warehouse = new Warehouse(bot, {}, catalog, config)
 
   assert.equal(await warehouse.waitForChangedShulkerItem('old', itemId, 18, 'target', 3), original)
+})
+
+test('taking the last target item from a mixed box waits through a transient empty fingerprint', async () => {
+  const itemId = 'minecraft:shulker_box'
+  const target = { itemKey: 'quartz_pillar' }
+  const other = { itemKey: 'white_concrete' }
+  const oldBox = { itemKey: 'old', itemId, contents: [{ item: target, amount: 108 }, { item: other, amount: 17 }] }
+  const empty = { slot: 18, count: 1, normalized: { itemKey: 'empty', itemId, contents: [] } }
+  const changed = { ...empty, normalized: { itemKey: 'mixed-remainder', itemId, contents: [{ item: other, amount: 17 }] } }
+  let reads = 0
+  const bot = { inventory: { items: () => [reads++ === 0 ? empty : changed] } }
+  const catalog = { fromPrismarineItem: item => item.normalized, extractShulkerContents: box => box.contents }
+  const warehouse = new Warehouse(bot, {}, catalog, structuredClone(DEFAULT_CONFIG))
+  assert.throws(() => warehouse.verifyShulkerExtraction(empty.normalized, target.itemKey, 108, 108, oldBox), /目标物品之外/)
+  assert.equal(await warehouse.waitForChangedShulkerItem('old', itemId, 18, target.itemKey, 0, oldBox), changed)
+  assert.ok(reads >= 2)
 })
 
 test('quick shulker opening returns the cursor box and retries when no window opens', async () => {

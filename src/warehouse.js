@@ -3178,7 +3178,8 @@ class Warehouse {
                 sourceItem.itemId,
                 sourceSlot,
                 allocation.itemKey,
-                Math.max(0, Number(available) - Number(moved))
+                Math.max(0, Number(available) - Number(moved)),
+                sourceItem
               )
               newBox = this.catalog.fromPrismarineItem(boxToReturn)
               this.trace('result', 'shulker_box_after', {
@@ -3188,7 +3189,7 @@ class Warehouse {
                 decision: `取完后盒子内容已变化（新短码 ${shortKey(newBox.itemKey)}），按 NBT 校验剩余数量`
               })
               if (newBox.itemKey === sourceKey) throw new Error('潜影盒仍显示取物前的内容，需要复核。')
-              this.verifyShulkerExtraction(newBox, allocation.itemKey, available, moved)
+              this.verifyShulkerExtraction(newBox, allocation.itemKey, available, moved, sourceItem)
             } catch (verifyError) {
               // 更新包超时与 NBT 校验失败共用复核路径：关容器、重开盒子、按窗口实物
               // 对账（2026-12-03 生产两连炸：内容已取出但收不到盒子更新 → 整单回滚）。
@@ -3537,6 +3538,20 @@ class Warehouse {
     if (!item) throw new Error('机器人背包中找不到待放回的潜影盒。')
     const normalized = this.catalog.fromPrismarineItem(item)
     if (!this.catalog.isShulkerBox(normalized.itemId)) throw new Error(`待放回物品不是潜影盒：${normalized.displayName}`)
+    if (lease) {
+      // The destination of a returned box is chosen only after opening. Keep
+      // this short read/return section exclusive and settle earlier receipts
+      // from an independent server snapshot before recording our own return.
+      await this.waitBarrelSlotsFree(chest.chestId)
+      return this.withBarrelLeases([chest.chestId], async () => {
+        if ((this.db.listSlotLedgerPending?.() || []).some(row => row.chestId === chest.chestId && row.botId !== this.botId)) {
+          const snapshot = await readServerContainer(this, chest, this.catalog, this.bot, { validateOffhand: true })
+          this.replaceSyncedChestSlots(chest.chestId, snapshot.chestSlots)
+          this.noteChestMutation(chest.chestId)
+        }
+        return this.returnShulkerToChest(chest, item, { ownerUuid })
+      })
+    }
     // 盒子放回桶里落地即入账：格子账把这只（拆完后指纹变了的）盒子记回原主人名下
     const returnContext = { cause: 'return', owner: String(ownerUuid || this.config.momoOwner || '') }
 
@@ -3546,10 +3561,8 @@ class Warehouse {
       boxContents: this.snapshotShulkerContents(normalized),
       decision: `把盒子（短码 ${shortKey(normalized.itemKey)}）放回 ${this.describeChest(chest)}`
     })
-    // 任务占用：回盒的落点由服务器选择（空槽或同盒合并槽），不预占空槽；
-    // 开桶前仍要等他 bot 的整桶独占租约（异常回存等）放租，本流程自身不再
-    // 整桶独占、也不登记槽位占用。
-    if (lease) await this.waitBarrelLeaseRelease(chest.chestId)
+    // Caller-held barrel leases cover the full return; non-leased callers keep
+    // the existing per-slot ownership checks in tryDepositOwnedInto.
     const settleMs = Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250))
     let container
     try {
@@ -3568,8 +3581,6 @@ class Warehouse {
         })
       }
       await sleep(settleMs)
-      // 刷新前先等其他任务交还槽位，仍占用的格子保留原账。
-      if (lease) await this.waitBarrelSlotsFree(chest.chestId, [], 2000)
       this.refreshChestSnapshot(chest, container, returnContext)
       if (moved !== 1) {
         // 木桶窗口开着时背包视图不会更新，关窗那一刻才与服务器同步，所以上面按背包
@@ -3581,11 +3592,9 @@ class Warehouse {
         let landed = false
         if (!this.findInventoryItemByKey(normalized.itemKey)) {
           try {
-            if (lease) await this.waitBarrelLeaseRelease(chest.chestId)
             container = await this.openContainerAt(chest)
             landed = before !== null &&
               this.countContainerItem(container, normalized.itemKey) >= before + Number(item.count || 1)
-            if (lease) await this.waitBarrelSlotsFree(chest.chestId, [], 2000)
             this.refreshChestSnapshot(chest, container, returnContext)
           } catch (error) {
             // 复核只是给放回结果多一次机会；复核自己出错时仍按放回失败处理，报错不变。
@@ -3676,10 +3685,11 @@ class Warehouse {
     return item?.count === 1 && this.catalog.fromPrismarineItem(item).itemId === itemId ? item : null
   }
 
-  async waitForChangedShulkerItem (oldItemKey, itemId, sourceSlot, targetItemKey = '', expectedTargetAmount = null) {
+  async waitForChangedShulkerItem (oldItemKey, itemId, sourceSlot, targetItemKey = '', expectedTargetAmount = null, oldBox = null) {
     const timeoutMs = Math.max(500, Number(this.config.timing?.inventoryUpdateTimeoutMs || 2000))
     const deadline = Date.now() + timeoutMs
     let receivedChange = false
+    let contentError = null
     while (Date.now() < deadline) {
       const item = this.findInventoryShulkerAt(sourceSlot, itemId)
       if (item && this.catalog.fromPrismarineItem(item).itemKey !== oldItemKey) {
@@ -3689,16 +3699,26 @@ class Warehouse {
         const amount = this.catalog.extractShulkerContents(normalized)
           .filter(entry => entry.item.itemKey === targetItemKey)
           .reduce((sum, entry) => sum + Number(entry.amount || 0), 0)
-        if (amount === expectedTargetAmount) return item
+        if (amount === expectedTargetAmount) {
+          try {
+            this.verifyShulkerExtraction(normalized, targetItemKey, expectedTargetAmount, 0, oldBox)
+            return item
+          } catch (error) {
+            // A content-free intermediate update is not the changed mixed box.
+            // Keep waiting; the final validation error remains visible on timeout.
+            contentError = error
+          }
+        }
       }
       await sleep(50)
     }
     const item = this.findInventoryShulkerAt(sourceSlot, itemId)
+    if (contentError) throw contentError
     if (item && (receivedChange || this.catalog.fromPrismarineItem(item).itemKey !== oldItemKey)) return item
     throw new Error('快捷潜影盒内容已取出，但客户端没有收到盒子内容更新。')
   }
 
-  verifyShulkerExtraction (newBox, targetItemKey, before, moved) {
+  verifyShulkerExtraction (newBox, targetItemKey, before, moved, oldBox = null) {
     if (!newBox?.itemKey) throw new Error('无法读取变化后的潜影盒指纹。')
     const after = this.catalog.extractShulkerContents(newBox)
       .filter(entry => entry.item.itemKey === targetItemKey)
@@ -3706,6 +3726,15 @@ class Warehouse {
     const expected = Math.max(0, Number(before || 0) - Number(moved || 0))
     if (after !== expected) {
       throw new Error(`潜影盒内容校验失败：目标物品应剩 ${expected} 个，实际索引为 ${after} 个。`)
+    }
+    if (oldBox) {
+      const others = box => new Map(this.catalog.extractShulkerContents(box)
+        .filter(entry => entry.item.itemKey !== targetItemKey).map(entry => [entry.item.itemKey, entry.amount]))
+      const oldContents = others(oldBox)
+      const newContents = others(newBox)
+      if (oldContents.size !== newContents.size || [...oldContents].some(([key, amount]) => newContents.get(key) !== amount)) {
+        throw new Error('潜影盒内容校验失败：目标物品之外的内容发生变化，等待完整盒子更新。')
+      }
     }
   }
 
@@ -3884,6 +3913,7 @@ class Warehouse {
         if (nbtAmount !== finalWindowAmount) {
           return { resolved: false, reason: `复核后盒子 NBT 与窗口读数不一致：NBT ${nbtAmount}，窗口 ${finalWindowAmount}` }
         }
+        this.verifyShulkerExtraction(newBox, allocation.itemKey, available, finalMoved, sourceItem)
         this.trace('result', 'shulker_recheck_resolved', {
           sourceBox: { key: boxKey, keyTail: shortKey(boxKey) },
           newBox: { key: newBox.itemKey, keyTail: shortKey(newBox.itemKey) },

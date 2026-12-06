@@ -4,6 +4,7 @@ const test = require('node:test')
 const assert = require('node:assert/strict')
 const StoreDb = require('../../src/db')
 const ItemCatalog = require('../../src/itemCatalog')
+const Warehouse = require('../../src/warehouse')
 const { CraftController } = require('../../src/craft/controller')
 const { planToCraftCommand } = require('../../src/craft')
 const { DEFAULT_CONFIG } = require('../../src/config')
@@ -110,6 +111,82 @@ function targetChestReconciledError (f, recordedItem) {
     }
   })
 }
+
+function interruptedBoxExtraction (f, boxReturned, amount = 32) {
+  const catalog = f.controller.catalog
+  const Item = require('prismarine-item')(catalog.mcData)
+  f.warehouse.verifyShulkerExtraction = Warehouse.prototype.verifyShulkerExtraction.bind({ catalog })
+  const box = count => {
+    const value = f.make('blue_shulker_box', 1)
+    value.components = [{ type: 'container', data: { contents: [Item.toNotch(f.make('ink_sac', count))] } }]
+    return value
+  }
+  f.db.setCatalog(catalog)
+  const source = box(64)
+  const changed = box(32)
+  const oldBox = catalog.fromPrismarineItem(source)
+  const newBox = catalog.fromPrismarineItem(changed)
+  const extracted = catalog.fromPrismarineItem(f.make('ink_sac', 32))
+  f.stored.set(oldBox.itemKey, source)
+  f.warehouse.refreshChestSnapshot()
+  const owner = { uuid: 'alice', username: 'Alice' }
+  const planned = planToCraftCommand({ item: 'black_dye', quantity: 32,
+    available: f.controller.availableStock(owner.uuid), config: f.controller.config, forceCraft: true })
+  assert.equal(planned.ok, true)
+  const allocations = f.controller.allocate(planned.command.inventoryUses, f.controller.availableItems(owner.uuid))
+  const id = 'craft:interrupted-box'
+  let operation = f.controller.ledger.begin({ id, botId: 'bot-a', owner, allocations,
+    target: { name: 'black_dye', quantity: 32 }, data: { held: [], pending: null, stepIndex: 0,
+      progress: { stepIndex: 0, nextTrigger: 0 }, physicalTotals: f.controller.physicalTotals(),
+      plan: planned.command, inputs: allocations, boxReservations: f.controller.ledger.boxReservations(allocations) } })
+  f.db.beginShulkerRepackRecovery('bot-a', { ownerUuid: owner.uuid, oldBoxItemKey: oldBox.itemKey,
+    sourceChestId: '0,64,0', targetItem: extracted, beforeAmount: 64, requestedAmount: 32,
+    reservationContext: { reservationId: id, sourceBox: true } })
+  f.stored.delete(oldBox.itemKey)
+  if (boxReturned) f.stored.set(newBox.itemKey, changed)
+  else {
+    const empty = box(32)
+    empty.count = 0
+    f.stored.set(newBox.itemKey, empty)
+  }
+  f.setInventory([...(boxReturned ? [] : [changed]), f.make('ink_sac', amount)])
+  f.warehouse.refreshChestSnapshot()
+  f.db.markShulkerRepackPhysicalChange('bot-a', newBox, [extracted])
+  operation = f.controller.ledger.markRecovery(id, 'box return interrupted', {
+    ...operation.data, held: f.controller.inventory(), recoveryPhase: 'withdrawing'
+  })
+  return { id, oldBox, newBox, extracted, operation }
+}
+
+for (const boxReturned of [false, true]) {
+  test(`craft recovery confirms the interrupted extraction before returning inputs (box returned=${boxReturned})`, async () => {
+    const f = fixture()
+    try {
+      const { id, oldBox, newBox, extracted } = interruptedBoxExtraction(f, boxReturned)
+      const result = await f.controller.recoverLocked(() => {})
+      assert.equal(result.status, 'resumable')
+      assert.equal(f.db.getShulkerRepackRecovery('bot-a'), null)
+      assert.equal(f.db.getBalance('alice', oldBox.itemKey), 0)
+      assert.equal(f.db.getBalance('alice', newBox.itemKey), 1)
+      assert.equal(f.db.getBalance('alice', extracted.itemKey), 32)
+      assert.deepEqual(f.bot.inventory.items(), [])
+      assert.deepEqual(f.controller.ledger.get(id).data.progress, { stepIndex: 0, nextTrigger: 0 })
+      assert.equal(f.controller.ledger.listCraftReservations(id).find(row => row.itemKey === extracted.itemKey).amount, 32)
+    } finally { f.close() }
+  })
+}
+
+test('an unproven extraction keeps both recovery journals and cannot settle as an ordinary craft difference', async () => {
+  const f = fixture()
+  try {
+    const { id } = interruptedBoxExtraction(f, true, 31)
+    await assert.rejects(f.controller.recoverLocked(() => {}), /拆盒恢复/)
+    assert.equal(f.db.getShulkerRepackRecovery('bot-a').state, 'physical_changed')
+    assert.equal(f.controller.ledger.pending('bot-a')[0].id, id)
+    assert.equal(f.controller.canSettleRecoveryFailure({ recoveryMismatch: true }), false)
+    assert.equal(f.deposits(), 0)
+  } finally { f.close() }
+})
 
 test('automatic recovery returns held materials without reacquiring its own warehouse lock', async () => {
   const f = fixture()

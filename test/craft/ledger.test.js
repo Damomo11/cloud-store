@@ -67,6 +67,22 @@ function prepare (f, stepId = 'step-1', before = [qty(plank, 4)], consumed = [qt
 const stepData = () => ({ held: [qty(plank, 2), qty(stick, 4)], pending: null, stepIndex: 1 })
 const confirm = f => f.ledger.confirm('craft:1', 'step-1', [qty(plank, 2)], [qty(stick, 4)], stepData())
 
+test('held-only checkpoints retain the ledger paired with the physical baseline until a fresh read', () => {
+  const f = fixture()
+  try {
+    let op = f.ledger.begin(input({ data: { held: [], pending: null, physicalTotals: [qty(plank, 8), qty(named, 3)] } }))
+    const baseline = op.data.physicalLedgerTotals
+    f.store(owner.uuid, [qty(plank, 4)], { cause: 'withdraw', takes: [{ slot: 0, ownerUuid: owner.uuid, itemKey: plank.itemKey, amount: 4 }] })
+    op = f.ledger.markRecovery(op.id, 'interrupted', { ...op.data, held: [qty(plank, 4)] })
+    assert.deepEqual(op.data.physicalLedgerTotals, baseline)
+    const fresh = [qty(plank, 8), qty(named, 3)]
+    Object.defineProperty(fresh, 'peerMoves', { value: {} })
+    op = f.ledger.checkpoint(op.id, 'withdrawing', { ...op.data, physicalTotals: fresh })
+    assert.deepEqual(op.data.physicalLedgerTotals, f.db.getLedgerTotals())
+    assert.notDeepEqual(op.data.physicalLedgerTotals, baseline)
+  } finally { f.close() }
+})
+
 test('begin reserves the exact owner and itemKey without changing balances', () => {
   const f = fixture()
   try {

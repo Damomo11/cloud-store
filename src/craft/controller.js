@@ -1331,7 +1331,8 @@ class CraftController {
   canSettleRecoveryFailure (error) {
     const operation = this.ledger.pending(this.botId)[0]
     const baseline = operation?.data?.recoveryIntent?.baseline || operation?.data?.recoveryBaseline || operation?.data?.physicalTotals
-    return Boolean(error?.recoveryMismatch && !error?.cancelled && this.ledger.pending(this.botId).length === 1 &&
+    return Boolean(error?.recoveryMismatch && !error?.cancelled && !this.db.getShulkerRepackRecovery?.(this.botId) &&
+      this.ledger.pending(this.botId).length === 1 &&
       Array.isArray(baseline) && (operation?.data?.recoveryIntent || operation?.data?.recoveryBaseline) &&
       Array.isArray(this.recoveryLedgerBaseline(operation)) && operation?.data?.pendingReturnChestId == null && !this.inventory().length &&
       !this.hasInventoryResidue() && this.db.listChests().length)
@@ -1473,6 +1474,38 @@ class CraftController {
     return this.ledger.checkpoint(operation.id, operation.phase, data)
   }
 
+  reconcileCraftExtraction (operation) {
+    let repack = this.db.getShulkerRepackRecovery?.(this.botId)
+    if (!repack) return operation
+    if (repack.ownerUuid !== operation.owner.uuid || repack.reservationContext?.reservationId !== operation.id ||
+      repack.reservationContext?.sourceBox !== true) throw new Error('拆盒恢复记录与当前合成订单不符，已保留记录。')
+    if (repack.state === 'prepared') {
+      this.warehouse.resolvePreparedShulkerRepackFromInventory?.()
+      repack = this.db.getShulkerRepackRecovery(this.botId)
+      if (!repack) return operation
+    }
+    const data = operation.data
+    const intent = data.recoveryIntent
+    if (repack.state !== 'physical_changed' || (intent?.phase || data.recoveryPhase || operation.phase) !== 'withdrawing' ||
+      intent?.pending || data.pending) throw new Error('拆盒恢复尚未确认原料转换，已保留记录。')
+    const baseline = intent?.baseline || data.recoveryBaseline || data.physicalTotals
+    const peers = intent ? intent.peerMoves : data.recoveryBaseline ? data.recoveryPeerMoves : data.physicalPeerMoves
+    const source = this.db.getItemByKey(repack.oldBoxItemKey)
+    const moved = repack.extractedItems.reduce((sum, item) => sum + item.amount, 0)
+    this.warehouse.verifyShulkerExtraction(repack.newBoxItem, repack.targetItem?.itemKey, repack.beforeAmount, moved, source)
+    const produced = [{ ...repack.newBoxItem, amount: 1 }, ...repack.extractedItems]
+    const expected = converted(baseline, [{ ...source, amount: 1 }], produced)
+    // Include the new shell even when it already landed before the interruption.
+    const proof = { ...operation, data: { ...data, held: [...data.held, ...produced] } }
+    if (!this.sameRecoveryTotals(proof, this.physicalTotals(), expected, peers ?? null)) {
+      throw new Error('拆盒恢复实物与已确认的换盒记录不一致，已保留两份恢复记录。')
+    }
+    this.db.commitShulkerRepackRecovery(this.botId)
+    this.debug('controller.recovery_extraction_confirmed', { operationId: operation.id, oldBox: repack.oldBoxItemKey,
+      newBox: repack.newBoxItem.itemKey, extracted: this.summarizeItems(repack.extractedItems) })
+    return this.ledger.get(operation.id)
+  }
+
   async recoverLocked (check, { finalAttempt = false } = {}) {
     check()
     const operations = this.ledger.pending(this.botId)
@@ -1489,9 +1522,9 @@ class CraftController {
       stepId: operation.data.pending?.stepId || null
     })
     this.db.assertNoPendingCraft(operation.id)
-    const saved = operation.data.recoveryIntent
-    const baseline = saved?.baseline || operation.data.recoveryBaseline || operation.data.physicalTotals
-    const peers = saved ? saved.peerMoves : operation.data.recoveryBaseline ? operation.data.recoveryPeerMoves : operation.data.physicalPeerMoves
+    let saved = operation.data.recoveryIntent
+    let baseline = saved?.baseline || operation.data.recoveryBaseline || operation.data.physicalTotals
+    let peers = saved ? saved.peerMoves : operation.data.recoveryBaseline ? operation.data.recoveryPeerMoves : operation.data.physicalPeerMoves
     if (!baseline) throw new Error('恢复记录缺少实物基线，需要人工核对。')
     await this.assertSettledResidue(check)
     check()
@@ -1500,6 +1533,13 @@ class CraftController {
     const pendingChestIds = operation.data.pendingReturnChestId == null ? [] : [operation.data.pendingReturnChestId]
     await this.warehouse.reconcilePendingSlotLedger?.({ excludeChestIds: pendingChestIds })
     check()
+    // Prove and commit box -> changed shell + inputs before any return checkpoint
+    // replaces the pre-extraction baseline. Ordinary recovery then sees the same
+    // representation as the real inventory instead of treating inputs as gains.
+    operation = this.reconcileCraftExtraction(operation)
+    saved = operation.data.recoveryIntent
+    baseline = saved?.baseline || operation.data.recoveryBaseline || operation.data.physicalTotals
+    peers = saved ? saved.peerMoves : operation.data.recoveryBaseline ? operation.data.recoveryPeerMoves : operation.data.physicalPeerMoves
     const chests = this.db.listChests()
     if (!chests.length) throw new Error('恢复没有可用的入库木桶；请先登记可用容器。')
     if (operation.data.pendingReturnChestId != null) {
