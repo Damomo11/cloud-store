@@ -1266,7 +1266,13 @@ class StoreDb {
       FROM json_each(${data}, '${source}') h WHERE json_extract(h.value, '$.itemKey') = r0.item_key), 0)`
     if (hasTable('craft_operations')) {
       joins.push("LEFT JOIN craft_operations ec ON ec.id = r0.reservation_id AND ec.state NOT IN ('completed', 'complete', 'failed') AND json_valid(ec.data_json) AND json_valid(ec.owner_json) AND json_extract(ec.owner_json, '$.uuid') = r0.owner_uuid")
-      terms.push(heldSum("COALESCE(ec.data_json, '{}')", '$.held'))
+      // During a return, held may still be the pre-deposit backpack while the
+      // physical slots have already been credited and await verification.
+      // Keep the full reservation until the journal confirms the return.
+      terms.push(`CASE WHEN ec.phase = 'storing' OR json_extract(ec.data_json, '$.returning') = 1
+        OR json_extract(ec.data_json, '$.recoveryPhase') = 'storing'
+        OR json_extract(ec.data_json, '$.recoveryIntent.phase') = 'storing' THEN 0
+        ELSE ${heldSum("COALESCE(ec.data_json, '{}')", '$.held')} END`)
     }
     if (hasTable('packing_operations')) {
       joins.push("LEFT JOIN packing_operations ep ON ep.id = r0.reservation_id AND ep.state NOT IN ('completed', 'failed') AND json_valid(ep.data_json) AND json_valid(ep.owner_json) AND json_extract(ep.owner_json, '$.uuid') = r0.owner_uuid")
@@ -1325,7 +1331,7 @@ class StoreDb {
       : this.db.prepare('SELECT 1 FROM inventory_reservations WHERE reservation_id = ? LIMIT 1').get(id))
   }
 
-  adjustInventoryReservation (reservationId, ownerUuid, itemKey, delta) {
+  adjustInventoryReservation (reservationId, ownerUuid, itemKey, delta, { inInventory = false } = {}) {
     const id = String(reservationId || '')
     const owner = String(ownerUuid || '')
     const key = String(itemKey || '')
@@ -1333,11 +1339,21 @@ class StoreDb {
     if (!id || !owner || !key || !Number.isSafeInteger(change) || change === 0) {
       throw new Error('invalid inventory reservation adjustment')
     }
+    if (inInventory) {
+      const operation = id.startsWith('craft:') && this.db.prepare(`
+        SELECT owner_json AS ownerJson FROM craft_operations
+        WHERE id = ? AND state NOT IN ('completed', 'complete', 'failed')
+      `).get(id)
+      if (!operation || JSON.parse(operation.ownerJson).uuid !== owner) {
+        throw new Error('held craft reservation requires its active owner operation')
+      }
+    }
     const row = this.db.prepare(`
       SELECT amount FROM inventory_reservations
       WHERE reservation_id = ? AND owner_uuid = ? AND item_key = ?
     `).get(id, owner, key)
     const next = Number(row?.amount || 0) + change
+    if (!Number.isSafeInteger(next)) throw new Error('inventory reservation amount exceeds safe integer range')
     if (next < 0) throw new Error(`inventory reservation would become negative: ${key}`)
     if (next === 0) {
       this.db.prepare(`
@@ -1346,7 +1362,7 @@ class StoreDb {
       `).run(id, owner, key)
       return 0
     }
-    if (change > 0) {
+    if (change > 0 && !inInventory) {
       const available = this.db.prepare(`
         SELECT b.amount - COALESCE(SUM(r.amount), 0) AS available
         FROM balances b
@@ -3378,6 +3394,10 @@ class StoreDb {
     }
 
     this.upsertItem(newBoxItem)
+    for (const item of extracted) {
+      if (!Number.isSafeInteger(Number(item.amount)) || Number(item.amount) <= 0) throw new Error('invalid extracted craft item amount')
+      this.upsertItem(item)
+    }
     // 格子账下这里不动账面：旧盒子离开格子，在取盒那一刻账本就已跟着实物扣了；
     // 拆完的盒子放回桶里，落地时自动记回主人名下；拆出来的东西在机器人手上、不在任何格里，
     // 送到玩家手里或回库落地时才由实物决定账目。这里只整理预留和流水。
@@ -3391,11 +3411,12 @@ class StoreDb {
       if (reservationContext?.sourceBox === true) {
         // 合成取料：拆后的盒子还是本单的源盒，预留从旧指纹换到新指纹。
         // 盒子可能还在机器人手上（中断恢复），所以直接改预留行，不做余额校验。
-        this.db.prepare(`
-          INSERT INTO inventory_reservations (reservation_id, owner_uuid, item_key, amount)
-          VALUES (?, ?, ?, 1)
-          ON CONFLICT(reservation_id, owner_uuid, item_key) DO UPDATE SET amount = amount + 1
-        `).run(reservationId, ownerUuid, newBoxItem.itemKey)
+        this.adjustInventoryReservation(reservationId, ownerUuid, newBoxItem.itemKey, 1, { inInventory: true })
+        for (const item of extracted) {
+          // These inputs are physically held, not a new deposit. Their logical
+          // reservation is required by conversion settlement and recovery.
+          this.adjustInventoryReservation(reservationId, ownerUuid, item.itemKey, Number(item.amount), { inInventory: true })
+        }
         this.recordCraftBoxSourceChange(reservationId, ownerUuid, oldBoxItemKey, newBoxItem.itemKey)
         this.rebaseCraftExtraction(reservationId, ownerUuid, oldBoxItemKey, newBoxItem, extracted)
       }
@@ -4721,6 +4742,12 @@ class StoreDb {
       if (!picks) throw new Error('一格只能属于一个主人，无法按此数量精确划转整格；请选择整格数量，原账未改。')
       const located = picks.reduce((sum, row) => sum + Number(row.amount), 0)
       const unlocated = need - located
+      for (const slot of picks) {
+        const chestId = `${slot.x},${slot.y},${slot.z}`
+        if (this.db.prepare('SELECT 1 FROM slot_ledger_pending WHERE chest_id = ? LIMIT 1').get(chestId)) {
+          throw new Error('木桶仍有机器人未确认的实物操作，请等待完成或同步后再转移；原账未改。')
+        }
+      }
       if (unlocated) {
         this.adjustUnlocated(from, key, -unlocated)
         this.adjustUnlocated(to, key, unlocated)
@@ -5324,20 +5351,27 @@ class StoreDb {
     return this.transactionContext.run({ ...context, craftOperationId: operationId }, () => this.reconcileTotalsToMomoAllowed(actualTotals))
   }
 
-  reconcileRecoveryDeltaToMomo (baselineTotals, actualTotals, allowedOperationId = '') {
+  reconcileRecoveryDeltaToMomo (baselineTotals, actualTotals, allowedOperationId = '', { itemKeys, ownerUuid = '' } = {}) {
     if (!Array.isArray(baselineTotals) || !Array.isArray(actualTotals)) throw new Error('recovery reconciliation requires baseline and current totals')
     const operationId = String(allowedOperationId || '')
+    if (itemKeys !== undefined) {
+      if (!Array.isArray(itemKeys) || itemKeys.some(key => typeof key !== 'string' || !key) || !ownerUuid) {
+        throw new Error('scoped craft reconciliation requires exact keys and owner')
+      }
+      const operation = this.db.prepare('SELECT owner_json AS ownerJson FROM craft_operations WHERE id = ?').get(operationId)
+      if (!operation || JSON.parse(operation.ownerJson).uuid !== ownerUuid) throw new Error('craft reconciliation owner does not match operation')
+    }
     this.assertNoPendingCraft(operationId)
     const context = this.transactionContext.getStore() || {}
     return this.transactionContext.run({ ...context, craftOperationId: operationId }, () =>
-      this.reconcileTotalsToMomoAllowed(actualTotals, baselineTotals))
+      this.reconcileTotalsToMomoAllowed(actualTotals, baselineTotals, { itemKeys, ownerUuid }))
   }
 
   // 对账（!同步 / 合成恢复收尾）。格子账下每个桶的账本在刷新时已跟着实物走，这里不再按物品总量
   // 去猜该扣谁、也不再往 momo 划账。账面（格子账 + 无着账的汇总）和实物剩下的差别只有两种：
   //  - 账面比实物多：多出来的只可能是无着账（账上有、实物没有）——消掉它并留缺失痕迹；
   //  - 账面比实物少：说明有桶的记录没被刷新过——只留诊断，不动账，重新同步即可。
-  reconcileTotalsToMomoAllowed (actualTotals, baselineTotals = null) {
+  reconcileTotalsToMomoAllowed (actualTotals, baselineTotals = null, { itemKeys, ownerUuid = '' } = {}) {
     this.assertNoPendingCraft(this.transactionContext.getStore()?.craftOperationId || '')
     const deferredKeys = this.pendingPackingReconciliationKeys()
     const context = this.transactionContext.getStore() || {}
@@ -5346,7 +5380,8 @@ class StoreDb {
     const craftDeferredKeys = this.pendingCraftReconciliationKeys({
       excludeOperationId: String(context.craftOperationId || '')
     })
-    const deferKeys = row => !deferredKeys.has(row.itemKey) && !craftDeferredKeys.has(row.itemKey)
+    const scopeKeys = itemKeys === undefined ? null : new Set(itemKeys)
+    const deferKeys = row => (!scopeKeys || scopeKeys.has(row.itemKey)) && !deferredKeys.has(row.itemKey) && !craftDeferredKeys.has(row.itemKey)
     const ledgerRows = this.getLedgerTotals().filter(deferKeys)
     const ledger = new Map(ledgerRows.map(row => [row.itemKey, row]))
     const actual = new Map(actualTotals.filter(deferKeys).map(row => [row.itemKey, row]))
@@ -5400,6 +5435,7 @@ class StoreDb {
           SELECT owner_uuid AS ownerUuid, amount FROM slot_ledger_unlocated
           WHERE item_key = ? AND amount > 0 ORDER BY amount DESC, owner_uuid
         `).all(key)) {
+          if (scopeKeys && holder.ownerUuid !== ownerUuid) continue
           if (remaining <= 0) break
           const used = Math.min(remaining, Number(holder.amount))
           this.adjustUnlocated(holder.ownerUuid, key, -used)

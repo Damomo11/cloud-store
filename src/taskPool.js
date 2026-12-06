@@ -347,11 +347,14 @@ class BotTaskPool {
 
   dispatch () {
     if (this.fused) return
+    // A queued exclusive request may be bypassed, but a running one owns the
+    // pool until its original promise drains (including disconnect cleanup).
+    if ([...this.inFlight.values()].some(task => task.exclusive)) return
     for (let index = 0; index < this.queue.length; index++) {
       const task = this.queue[index]
       const worker = this.eligibleWorkerForTask(task)
-      // exclusive 任务只互斥 exclusive：起跑前仍要求全池空闲，但拿不到就
-      // 跳过排队等待，不再作为全局屏障饿死后面的普通任务。
+      // Pending exclusive requests do not starve ordinary tasks while waiting
+      // for the pool to become idle. Once started, the guard above protects it.
       if (task.exclusive) {
         if (this.inFlight.size || [...this.workers].some(current => current.active) || !worker) continue
         this.queue.splice(index, 1)
