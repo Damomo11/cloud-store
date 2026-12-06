@@ -1576,6 +1576,14 @@ class StoreDb {
     const keys = [...new Set((itemKeys || []).filter(Boolean))]
     const result = new Map()
     if (!keys.length) return result
+    if (keys.length > 500) {
+      const merged = new Map()
+      for (let offset = 0; offset < keys.length; offset += 500) {
+        const chunk = keys.slice(offset, offset + 500)
+        for (const [key, value] of this.getGlobalAliasesForItems(chunk, playerUuid)) merged.set(key, value)
+      }
+      return merged
+    }
     const placeholders = keys.map(() => '?').join(',')
     const rows = this.db.prepare(`
       SELECT a.item_key AS itemKey, a.alias
@@ -1752,6 +1760,14 @@ class StoreDb {
   getPlayerItemAliases (playerUuid, itemKeys = []) {
     const uniqueKeys = [...new Set((itemKeys || []).filter(Boolean))]
     if (!playerUuid || !uniqueKeys.length) return new Map()
+    if (uniqueKeys.length > 500) {
+      const merged = new Map()
+      for (let offset = 0; offset < uniqueKeys.length; offset += 500) {
+        const chunk = uniqueKeys.slice(offset, offset + 500)
+        for (const [key, value] of this.getPlayerItemAliases(playerUuid, chunk)) merged.set(key, value)
+      }
+      return merged
+    }
     const placeholders = uniqueKeys.map(() => '?').join(',')
     const rows = this.db.prepare(`
       SELECT item_key AS itemKey, alias
@@ -1770,6 +1786,14 @@ class StoreDb {
   getPlayerItemDisplayNames (playerUuid, itemKeys = []) {
     const keys = [...new Set((itemKeys || []).filter(Boolean))]
     if (!playerUuid || !keys.length) return new Map()
+    if (keys.length > 500) {
+      const merged = new Map()
+      for (let offset = 0; offset < keys.length; offset += 500) {
+        const chunk = keys.slice(offset, offset + 500)
+        for (const [key, value] of this.getPlayerItemDisplayNames(playerUuid, chunk)) merged.set(key, value)
+      }
+      return merged
+    }
     const placeholders = keys.map(() => '?').join(',')
     const rows = this.db.prepare(`
       SELECT item_key AS itemKey, display_name AS displayName
@@ -3622,6 +3646,22 @@ class StoreDb {
       return this.isCustomWarehouseMember(ownerUuid.slice(6), user.uuid)
     }
     return false
+  }
+
+  getWebItemDetails (ownerUuid, itemKeys) {
+    const keys = [...new Set(itemKeys)]
+    if (!keys.length) return []
+    const rows = this.db.prepare(`
+      SELECT i.item_key AS itemKey, i.item_id AS itemId, i.display_name AS displayName,
+             i.nbt_json AS nbtJson, i.meta_json AS metaJson
+      FROM items i WHERE i.item_key IN (${keys.map(() => '?').join(',')}) AND (
+        EXISTS (SELECT 1 FROM balances b WHERE b.owner_uuid = ? AND b.item_key = i.item_key AND b.amount > 0)
+        OR EXISTS (SELECT 1 FROM shulker_contents sc JOIN balances b ON b.item_key = sc.shulker_item_key
+          WHERE sc.contained_item_key = i.item_key AND b.owner_uuid = ? AND b.amount > 0)
+      )
+    `).all(...keys, ownerUuid, ownerUuid)
+    const contents = this.getShulkerContentsByBox(rows.filter(row => row.itemId.endsWith('shulker_box')).map(row => row.itemKey))
+    return rows.map(row => ({ ...this.rowToItem(row), shulkerContents: contents.get(row.itemKey) || [] }))
   }
 
   getWebInventory (ownerUuid, viewerUuid = '') {

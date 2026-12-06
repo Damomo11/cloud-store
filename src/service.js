@@ -1938,13 +1938,20 @@ class CloudStoreService {
 
   // Read-only withdrawal planning shared by Web previews and the execution path.
   // It deliberately stops before reservation, deduction, or any other mutation.
-  previewWithdrawShortage (user, ownerUuid, webRequests) {
+  previewWithdrawShortage (user, ownerUuid, webRequests, { stockOnly = false } = {}) {
     const owner = this.resolveWebStorageOwner(user, ownerUuid)
     const requests = this.normalizeWebWithdrawRequests(user, webRequests)
     const player = { uuid: user.uuid, username: user.username }
     const plan = this.buildWithdrawPlanForRequest(player, owner, requests)
     const eligibleOwnerUuids = this.withdrawSourceOwners(player, owner).map(source => source.uuid)
-    const shortage = this.buildShortageCraftPlan(owner, requests, plan.allocations, { eligibleOwnerUuids })
+    const shortage = stockOnly
+      ? planShortages({ requests, allocations: plan.allocations, stockOnly: true })
+      : this.buildShortageCraftPlan(owner, requests, plan.allocations, { eligibleOwnerUuids })
+    if (stockOnly) return {
+      ownerUuid: owner.uuid,
+      requests: requests.map(({ itemId, amount }) => ({ itemId, amount })),
+      notices: plan.notices || [], ...shortage, shortage: shortage.shortages, stockOnly: true
+    }
     return {
       owner,
       requests,
