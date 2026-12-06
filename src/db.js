@@ -2854,6 +2854,13 @@ class StoreDb {
     })
   }
 
+  assertOwnerHasNoReservations (ownerUuid) {
+    if (this.db.prepare(`SELECT 1 FROM ${this.effectiveInventoryReservationsSql()} r
+      WHERE r.owner_uuid = ? AND r.amount > 0 LIMIT 1`).get(ownerUuid)) {
+      throw new Error('仓库仍有任务预留库存，请等待取货结束后重试。')
+    }
+  }
+
   deleteOwnerWarehouseToMomo (ownerUuid, ownerUsername, warehouseType, adminUsername, deleteWarehouse) {
     this.assertNoPendingCraftStrict()
     this.assertPackingOwnerMutable(ownerUuid)
@@ -2861,6 +2868,7 @@ class StoreDb {
     const items = this.getOwnerBalances(ownerUuid)
     const totalAmount = items.reduce((sum, item) => sum + Number(item.amount || 0), 0)
     this.transaction(() => {
+      this.assertOwnerHasNoReservations(ownerUuid)
       // 格子账下是整批换主：格子只改主人、无着账并入 momo，balances 由触发器自动跟着变。
       this.moveOwnerLedger(ownerUuid, this.momoOwner)
       const message = `admin=${adminUsername}; deletedOwner=${ownerUuid}; warehouseType=${warehouseType}`
@@ -2913,6 +2921,8 @@ class StoreDb {
     this.assertPackingOwnerMutable(oldOwner)
     this.assertPackingOwnerMutable(newOwner)
     this.transaction(() => {
+      this.assertOwnerHasNoReservations(oldOwner)
+      this.assertOwnerHasNoReservations(newOwner)
       this.db.prepare(`
         INSERT INTO custom_warehouses (name_lower, name, creator_uuid, creator_username, created_at)
         SELECT ?, ?, creator_uuid, creator_username, created_at FROM custom_warehouses WHERE name_lower = ?
@@ -3336,6 +3346,7 @@ class StoreDb {
         throw new Error(`账实不符：「${name}」在 ${ownerUuid} 账面只有 ${current} 个，不够扣 ${need} 个（差 ${need - current} 个）。已中止并保留原账，请联系管理员核对归属。`)
       }
       if (ownerUuid === this.momoOwner) {
+        this.transferableLocatedAmount(ownerUuid, itemKey, need)
         if (this.getUnlocatedAmount(ownerUuid, itemKey) < need) throw new Error('momo 的已定位实物不能直接减账，请先核对木桶实物或转移整格归属；原账未改。')
         this.adjustUnlocated(ownerUuid, itemKey, -need)
       } else {
@@ -4724,6 +4735,16 @@ class StoreDb {
     return null
   }
 
+  // 给已接任务留下可定位的货。只有无着账的预留继续按账面数量保护。
+  transferableLocatedAmount (owner, key, amount) {
+    const { reserved } = this.db.prepare(`SELECT COALESCE(SUM(r.amount), 0) AS reserved
+      FROM ${this.effectiveInventoryReservationsSql()} r WHERE r.owner_uuid = ? AND r.item_key = ?`).get(owner, key)
+    if (!reserved) return amount
+    const balance = this.getBalance(owner, key)
+    if (balance - amount < reserved) throw new Error('库存已被任务预留，请等待取货结束后重试。')
+    return Math.min(amount, Math.max(0, balance - this.getUnlocatedAmount(owner, key) - reserved))
+  }
+
   // 精确划转：整格之和可用无着账补齐，但绝不多划、少划或凭空造无着账找零。
   transferBalance (fromOwnerUuid, toOwnerUuid, itemKey, amount) {
     const from = String(fromOwnerUuid || '')
@@ -4746,7 +4767,8 @@ class StoreDb {
         SELECT x, y, z, slot, amount FROM slot_ledger
         WHERE owner_uuid = ? AND item_key = ? ORDER BY amount DESC, x, y, z, slot
       `).all(from, key)
-      const picks = this.pickWholeSlots(slots, need, { minimum: need - availableUnlocated })
+      const maxLocated = this.transferableLocatedAmount(from, key, need)
+      const picks = this.pickWholeSlots(slots, maxLocated, { minimum: need - availableUnlocated })
       if (!picks) throw new Error('一格只能属于一个主人，无法按此数量精确划转整格；请选择整格数量，原账未改。')
       const located = picks.reduce((sum, row) => sum + Number(row.amount), 0)
       const unlocated = need - located
@@ -4903,6 +4925,7 @@ class StoreDb {
         throw new Error('无着账数量不足，转移已回滚，请刷新后重试。')
       }
       const total = located + unlocated
+      if (located > this.transferableLocatedAmount(from, key, total)) throw new Error('所选格子有任务预留，请等待取货结束后重试。')
       if (!Number.isSafeInteger(total) || !Number.isSafeInteger(this.getBalance(to, key) + total)) {
         throw new Error('划转后数量超出安全整数范围。')
       }

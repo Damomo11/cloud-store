@@ -312,3 +312,35 @@ test('rendered client slot matcher and bulk flattener work accurately in a JS VM
   assert.equal(bulk[0].locatedAmount, 8)
   assert.equal(bulk[0].unlocatedAmount, 2)
 })
+
+test('ordinary reservations protect owner changes and both transfer modes in their transactions', t => {
+  const f = createFixture(t)
+  const { stone, dirt } = seedItemsAndChests(f)
+  const { db, server } = f
+  const owner = 'alice-uuid', other = 'bob-uuid'
+  db.createCustomWarehouse('Team', owner, 'Alice')
+  db.addBalanceItems('vault:team', [{ ...stone, amount: 10 }])
+  db.reserveInventory('ordinary:team', [{ ownerUuid: 'vault:team', ...stone, amount: 6 }])
+  assert.throws(() => db.renameCustomWarehouse('Team', 'NewTeam'), /预留/)
+  assert.throws(() => db.deleteCustomWarehouseToMomo('Team'), /预留/)
+  assert.equal(db.getOwnerItemsByItemKey('vault:team', stone.itemKey)[0].amount, 4)
+  db.reserveInventory('ordinary:alice', [{ ownerUuid: owner, ...stone, amount: 100 }])
+  assert.throws(() => db.deletePersonalWarehouseToMomo(owner), /预留/)
+  const entry = { fromOwnerUuid: owner, itemKey: stone.itemKey }
+  assert.throws(() => server.apiAdminTransfer({}, { ...entry, toOwnerUuid: other, amount: 111 }), /预留/)
+  assert.throws(() => server.apiAdminTransfer({}, { ...entry, toOwnerUuid: other, slots: [{ chestId: '10,64,-5', slot: 0 }] }), /预留/)
+  db.addBalanceItems(owner, [{ ...dirt, amount: 2 }])
+  assert.throws(() => server.apiAdminTransfer({}, { toOwnerUuid: other, items: [
+    { fromOwnerUuid: owner, itemKey: dirt.itemKey, amount: 2 }, { ...entry, amount: 111 }
+  ] }), /预留/)
+  assert.equal(db.getBalance(owner, dirt.itemKey), 2)
+  assert.equal(db.getBalance(other, stone.itemKey), 0)
+  db.releaseInventoryReservation('ordinary:team')
+  db.renameCustomWarehouse('Team', 'NewTeam')
+  assert.equal(db.getBalance('vault:newteam', stone.itemKey), 10)
+  db.releaseInventoryReservation('ordinary:alice')
+  assert.equal(db.transferSlots(owner, other, stone.itemKey, { slots: [{ chestId: '10,64,-5', slot: 0 }] }).total, 64)
+  server.apiAdminAdjust({}, { ownerUuid: owner, itemKey: stone.itemKey, action: 'add', amount: 2 })
+  db.rebuildBalancesFromSlotLedger()
+  assert.equal(db.getBalance(owner, stone.itemKey), 49)
+})

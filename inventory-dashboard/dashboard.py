@@ -542,7 +542,7 @@ HTML = r"""<!doctype html>
 
     function renderStats(stats) {
       el.stats.innerHTML = [
-        ["物品总数", stats.totalAmount || 0],
+        ["账面总数", stats.totalAmount || 0],
         ["物品种类", stats.itemTypes || 0],
         ["折合格数", stats.usedSlots || 0],
         ["潜影盒", stats.shulkerBoxes || 0]
@@ -1382,7 +1382,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         return inventory_payload(self.server.db_path, owner_uuid)
 
     def admin_html(self) -> str:
-        return ADMIN_VIEWER.HTML.replace('"/api/', '"/admin/api/')
+        return ADMIN_VIEWER.viewer_html(self.server.db_path).replace('"/api/', '"/admin/api/')
 
     def arg(self, params: dict[str, list[str]], name: str, default: str = "") -> str:
         return (params.get(name, [default])[0] or "").strip()

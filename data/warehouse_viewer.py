@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import html
 import json
 import sqlite3
 import sys
@@ -252,6 +253,7 @@ HTML = r"""<!doctype html>
     </nav>
   </header>
   <main>
+    <!-- main-inventory-panel -->
     <section id="inventory" class="view">
       <div class="toolbar">
         <input id="invOwner" placeholder="玩家名 / 仓库名 / 玩家:名字 / 仓库:名字 / momo">
@@ -496,7 +498,7 @@ HTML = r"""<!doctype html>
         showInventoryResult("");
         const data = await api("/api/inventory", params);
         qs("invStats").innerHTML = `
-          <div class="stat"><span class="muted">总物品数</span><strong>${n(data.stats.totalAmount)}</strong></div>
+          <div class="stat"><span class="muted">账面总数</span><strong>${n(data.stats.totalAmount)}</strong></div>
           <div class="stat"><span class="muted">物品种类</span><strong>${n(data.stats.itemTypes)}</strong></div>
           <div class="stat"><span class="muted">归属数量</span><strong>${n(data.stats.owners)}</strong></div>
           <div class="stat"><span class="muted">筛选行数</span><strong>${n(data.rows.length)}</strong></div>
@@ -963,16 +965,45 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def connect_db(db_path: Path, query_only: bool = True) -> sqlite3.Connection:
+def connect_db(db_path: Path, query_only: bool = True, *, legacy_inventory_write: bool = False) -> sqlite3.Connection:
     if not db_path.exists():
       raise FileNotFoundError(f"找不到数据库文件：{db_path}")
     conn = sqlite3.connect(str(db_path), timeout=5)
     conn.row_factory = sqlite3.Row
+    if legacy_inventory_write:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if has_slot_ledger(conn):
+                raise ValueError("当前仓库使用槽位账，请前往云仓主面板的管理员页面操作。")
+        except Exception:
+            conn.close()
+            raise
     if not query_only:
         ensure_viewer_schema(conn)
     if query_only:
         conn.execute("PRAGMA query_only = ON")
     return conn
+
+
+def has_slot_ledger(conn: sqlite3.Connection) -> bool:
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='slot_ledger'").fetchone() is not None
+
+
+def viewer_html(db_path: Path) -> str:
+    with connect_db(db_path) as conn:
+        if not has_slot_ledger(conn):
+            return HTML
+    web = CONFIG.get("web", {})
+    url = str(web.get("dashboardUrl") or "")
+    if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+        host = web.get("host") or "127.0.0.1"
+        host = "127.0.0.1" if host in ("0.0.0.0", "::", "[::]") else host
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        url = f"http://{host}:{int(web.get('port') or 8787)}/"
+    notice = f'<p>库存调账、归属划转和异常转移请在管理员页面办理。<a href="{html.escape(url, quote=True)}">前往云仓主面板</a></p>'
+    hidden = '<style>#manage .grid3 > :nth-child(-n+2), #manage .stats, [data-owner-target], [data-owner-set], [data-amount-input], [data-amount-set], [data-mm-target], [data-mm-transfer] {display:none}</style>'
+    return HTML.replace("<!-- main-inventory-panel -->", notice + hidden)
 
 
 def ensure_viewer_schema(conn: sqlite3.Connection) -> None:
@@ -1589,7 +1620,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
         params = urllib.parse.parse_qs(parsed.query)
         try:
             if path == "/":
-                self.send_html(HTML)
+                self.send_html(viewer_html(self.db_path))
             elif path == "/api/inventory":
                 self.send_json(self.api_inventory(params))
             elif path == "/api/mismatches":
@@ -1765,7 +1796,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
         if not to_text:
             raise ValueError("请填写目标归属")
 
-        with connect_db(self.db_path, query_only=False) as conn:
+        with connect_db(self.db_path, query_only=False, legacy_inventory_write=True) as conn:
             row = conn.execute(
                 """
                 SELECT id, kind, status, item_key AS itemKey, item_id AS itemId,
@@ -1832,7 +1863,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
         if amount < 0:
             raise ValueError("数量不能小于 0")
 
-        with connect_db(self.db_path, query_only=False) as conn:
+        with connect_db(self.db_path, query_only=False, legacy_inventory_write=True) as conn:
             owner_uuid, owner_name = resolve_owner(conn, owner_text)
             item_ref = resolve_item_ref(conn, item_text)
             item = canonical_item_for_ref(conn, item_ref)
@@ -1881,7 +1912,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
             if amount_limit <= 0:
                 raise ValueError("转移数量必须大于 0")
 
-        with connect_db(self.db_path, query_only=False) as conn:
+        with connect_db(self.db_path, query_only=False, legacy_inventory_write=True) as conn:
             from_uuid, from_name = resolve_owner(conn, from_text)
             to_uuid, to_name = resolve_owner(conn, to_text)
             if from_uuid == to_uuid:
