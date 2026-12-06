@@ -120,13 +120,17 @@ class BotTaskPool {
   acceptIncoming (username, message, source = '') {
     if (!String(message || '').trim().startsWith('!')) return true
     const now = Date.now()
-    const ttl = Math.max(500, Number(this.config.timing?.commandDedupeMs || 1500))
+    const localTtl = Math.max(500, Number(this.config.timing?.commandDedupeMs || 1500))
+    // Public broadcasts can reach different bots several seconds apart. Keep
+    // their shared claim longer without delaying private command retries.
+    const ttl = source === 'public'
+      ? Math.max(localTtl, Number(this.config.timing?.publicCommandDedupeMs || 10000))
+      : localTtl
     const key = `${String(username).toLowerCase()}|${source}|${String(message).trim()}`
-    const seenAt = this.seenMessages.get(key) || 0
-    if (now - seenAt < ttl) return false
-    this.seenMessages.set(key, now)
-    for (const [entry, timestamp] of this.seenMessages) {
-      if (now - timestamp > ttl * 4) this.seenMessages.delete(entry)
+    if (now < (this.seenMessages.get(key) || 0)) return false
+    this.seenMessages.set(key, now + ttl)
+    for (const [entry, expiresAt] of this.seenMessages) {
+      if (now >= expiresAt) this.seenMessages.delete(entry)
     }
     return true
   }
@@ -352,6 +356,9 @@ class BotTaskPool {
     if ([...this.inFlight.values()].some(task => task.exclusive)) return
     for (let index = 0; index < this.queue.length; index++) {
       const task = this.queue[index]
+      // Only one craft runs at a time, but its long execution must not hold
+      // the whole pool. Recovery/admin tasks can still request full exclusion.
+      if (task.type === 'craft' && this.hasInFlightCraft()) continue
       const worker = this.eligibleWorkerForTask(task)
       // Pending exclusive requests do not starve ordinary tasks while waiting
       // for the pool to become idle. Once started, the guard above protects it.
