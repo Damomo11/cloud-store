@@ -1,5 +1,6 @@
 const crypto = require('node:crypto')
 const NetworkTime = require('./networkTime')
+const { parseTslcCents } = require('./utils')
 
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000
 
@@ -31,9 +32,7 @@ const PAYMENT_OUTGOING_PATTERN = new RegExp(String.raw`已?向\s*(?!你)(?:[「�
 const HEURISTIC_PLAYER_PATTERN = /^[A-Za-z0-9_\-]{1,16}$/
 
 function amountToCents (text) {
-  const raw = String(text || '').trim().replace(/^\+/, '')
-  if (!/^\d+(?:\.\d{1,2})?$/.test(raw)) return null
-  const cents = Number.parseInt(raw.replace('.', '').padEnd(3, '0'), 10)
+  const cents = parseTslcCents(String(text ?? '').trim().replace(/^\+/, ''))
   return cents > 0 ? cents : null
 }
 
@@ -465,6 +464,7 @@ class SubscriptionManager {
     this.ensureWallet(playerUuid, username)
     const before = this.getWallet(playerUuid, username)
     const afterCents = before.balanceCents + amountCents
+    if (!Number.isSafeInteger(afterCents)) throw new Error('TSLC 余额超出安全整数范围。')
     if (afterCents < 0) throw new Error('TSLC 余额不足。')
     this.db.db.prepare(`
       UPDATE wallet_accounts SET username = ?, balance_cents = ?, updated_at = CURRENT_TIMESTAMP

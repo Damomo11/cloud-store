@@ -261,3 +261,30 @@ test('payment regex list matches per line and skips broken lines at runtime', ()
   assert.equal(probe.amountCents, 500)
   context.close(manager)
 })
+
+test('all receipt formats credit two decimal places consistently in wallets, ledgers and notices', t => {
+  const context = createContext()
+  const manager = new SubscriptionManager(context.db, context.config, { disableNetworkTime: true })
+  t.after(() => context.close(manager))
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  context.db.upsertPlayer('uuid-a', 'Alice')
+  manager.updateSettings({ ...manager.getSettings(), paymentRegex: String.raw`^paid (?<player>\w+) (?<amount>\d+(?:\.\d{1,2})?)$` })
+  const notices = []
+  for (const [message, cents] of [
+    ['paid Alice 12', 1200], ['收到「Alice」转来的 12.3 C', 1230],
+    ['收到来自 Alice 的 12.30 TSLC', 1230], ['paid Alice 0.05', 5]
+  ]) {
+    const result = manager.handleSystemMessage(message, 'BotOne', (player, text) => notices.push(text))
+    assert.equal(result.amountCents, cents)
+  }
+  assert.equal(manager.handleSystemMessage('paid Alice 0', 'BotOne').matched, false)
+  assert.equal(manager.handleSystemMessage('paid Alice 9007199254740992', 'BotOne').matched, false)
+  assert.equal(manager.getWallet('uuid-a').balanceCents, 3665)
+  assert.deepEqual(context.db.db.prepare('SELECT amount_cents AS cents FROM wallet_ledger ORDER BY id').all().map(row => row.cents), [1200, 1230, 1230, 5])
+  t.mock.timers.tick(manager.getSettings().paymentSummaryWindowMs)
+  assert.match(notices[0], /4 笔，共 36\.65 TSLC，当前余额 36\.65/)
+  const web = require('../src/webServer').prototype
+  assert.equal(web.parseTsclCents(0), 0)
+  assert.equal(web.parseTsclCents('12.3'), 1230)
+  assert.throws(() => web.parseTsclCents('12.345'))
+})

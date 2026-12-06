@@ -3,6 +3,7 @@ const https = require('node:https')
 const crypto = require('node:crypto')
 const fs = require('node:fs')
 const path = require('node:path')
+const { parseTslcCents } = require('./utils')
 const { parseLitematicData } = require('../scripts/litematic-materials')
 const { signCloudStoreToken } = require('./botPlatformSso')
 const { logLocalError } = require('./localErrorLog')
@@ -1495,11 +1496,8 @@ class CloudStoreWebServer {
   }
 
   parseTsclCents (value) {
-    const text = String(value ?? '').trim()
-    if (!/^\d+(?:\.\d{1,2})?$/.test(text)) throw new Error('TSLC 金额必须是非负数，最多两位小数。')
-    const [whole, fraction = ''] = text.split('.')
-    const cents = (Number.parseInt(whole, 10) * 100) + Number.parseInt(fraction.padEnd(2, '0') || '0', 10)
-    if (!Number.isSafeInteger(cents) || cents < 0) throw new Error('TSLC 金额无效。')
+    const cents = parseTslcCents(value)
+    if (cents === null) throw new Error('TSLC 金额必须是安全范围内的非负数，最多两位小数。')
     return cents
   }
 
