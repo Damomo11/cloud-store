@@ -20,7 +20,7 @@ function fixture (t) {
   const operation = { id: 'craft:original', botId: 'owner', actor: 'Alice', target: { name: 'compass', quantity: 1728 } }
   const controller = {
     isBusy: () => false,
-    ledger: { get: () => operation },
+    ledger: { get: () => operation, pending: () => (pending ? [operation] : []) },
     recover: async () => ({ status: 'resumable', operationId: operation.id }),
     resume: async id => { pending = false; return { status: 'complete', operationId: id } }
   }
@@ -219,4 +219,55 @@ test('a standalone bot resumes once without recursively recovering its pending j
   assert.equal(result.status, 'complete')
   assert.equal(recoveries, 1)
   assert.equal(resumes, 1)
+})
+
+test('auto-recovery failures deduplicate admin notices without triggering handleCommandError spam', async t => {
+  const f = fixture(t)
+  let attempts = 0
+  f.controller.recover = async () => {
+    attempts++
+    if (attempts <= 3) throw new Error('合成回库复核失败')
+    f.setPending(false)
+    return { status: 'recovered', operationId: f.operation.id }
+  }
+  await f.service.runCraftAutoRecovery()
+  await f.timers.at(-1).fn()
+  await f.timers.at(-1).fn()
+  assert.deepEqual(f.failures, [], 'auto-recovery errors must not invoke handleCommandError on the pool username')
+  const retryNotices = f.messages.filter(row => /自动合成恢复暂未完成/.test(row.message))
+  assert.equal(retryNotices.length, 1, 'identical errors across retries send only one admin notice')
+  await f.timers.at(-1).fn()
+  assert.equal(attempts, 4)
+  assert.equal(f.pending(), false)
+  assert.equal(f.service.craftAutoRecoveryLastError, '')
+})
+
+test('silent auto-recovery cancellations do not broadcast admin warnings', async t => {
+  const f = fixture(t)
+  f.controller.recover = async () => {
+    const err = new Error('连接已断开')
+    err.silent = true
+    throw err
+  }
+  await f.service.runCraftAutoRecovery()
+  assert.deepEqual(f.failures, [])
+  assert.equal(f.messages.length, 0)
+})
+
+test('auto-recovery messages go 1-on-1 only to the task actor instead of broadcasting to all admins', async t => {
+  const f = fixture(t)
+  f.service.db.listAdmins = () => [{ username: 'AdminA' }, { username: 'AdminB' }, { username: 'AdminC' }]
+  let attempts = 0
+  f.controller.recover = async () => {
+    attempts++
+    if (attempts === 1) throw new Error('server did not confirm the craft window click and cursor')
+    f.setPending(false)
+    return { status: 'recovered', operationId: f.operation.id }
+  }
+  await f.service.runCraftAutoRecovery()
+  await f.timers.at(-1).fn()
+  assert.equal(f.messages.length, 2)
+  assert.ok(f.messages.every(row => row.username === 'Alice'), 'only the task actor Alice receives retry and recovered notices')
+  assert.match(f.messages[0].message, /自动合成恢复暂未完成/)
+  assert.match(f.messages[1].message, /已自动恢复中断合成/)
 })

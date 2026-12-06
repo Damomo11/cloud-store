@@ -17,7 +17,7 @@ function workstationFromConfig (config) {
 }
 // Olela supplies planning. Warehouse and CraftLedger own all physical storage
 // and accounting; internal movements do not create deposit/withdraw balances.
-function planToCraftCommand ({ item, quantity, available, config, forceCraft = false, bot }) {
+function planToCraftCommand ({ item, quantity, available, config, forceCraft = false, allowMixedPlanks = false, bot }) {
   if (!Number.isSafeInteger(quantity) || quantity <= 0 || quantity > MAX_CRAFT_QUANTITY) {
     return { ok: false, reason: 'invalid_quantity' }
   }
@@ -46,7 +46,9 @@ function planToCraftCommand ({ item, quantity, available, config, forceCraft = f
       planQuantity += seed
     }
   }
-  const plan = new CraftPlanner(graph).plan(cleanName, planQuantity, { available: planAvailable })
+  // 普通取货的缺料提示也复用此入口；木板混用只由合成命令显式启用。
+  const planner = new CraftPlanner(graph, allowMixedPlanks ? {} : { mixedBudget: 0 })
+  const plan = planner.plan(cleanName, planQuantity, { available: planAvailable })
   if (!plan.ok) return { ok: false, reason: 'plan_unreachable', plan }
   if (plan.collectGaps?.length) return { ok: false, reason: 'needs_collection', plan }
   if (!plan.craftSteps?.length) return { ok: false, reason: 'already_in_warehouse', plan }

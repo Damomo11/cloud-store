@@ -30,14 +30,21 @@ function samePosition (a, b) {
   return Boolean(a && b && a.x === b.x && a.y === b.y && a.z === b.z)
 }
 
-function context (warehouse, budget) {
+function createGeometryCache (warehouse) {
+  return { warehouse, blocks: new Map() }
+}
+
+function context (warehouse, budget, geometryCache = null) {
   const allowance = budget && typeof budget === 'object' ? budget : { remaining: DEFAULT_BUDGET }
   if (!Number.isFinite(allowance.remaining)) allowance.remaining = DEFAULT_BUDGET
-  const cache = new Map()
+  const cache = geometryCache?.warehouse === warehouse && geometryCache.blocks instanceof Map
+    ? geometryCache.blocks
+    : new Map()
   return {
     warehouse,
     budget: allowance,
     exhausted: false,
+    geometryCache,
     consume () {
       if (allowance.remaining <= 0) {
         this.exhausted = true
@@ -302,7 +309,7 @@ function resolveContainerApproach (warehouse, chest, options = {}) {
   if (options.budget && Number.isFinite(options.budget.remaining) && options.budget.remaining <= 0) return result('unknown', 'budget_exhausted')
   const origin = vector(options.fromPosition ?? warehouse.bot.entity?.position)
   if (!origin) return result('unknown', 'origin_unavailable')
-  const ctx = context(warehouse, options.budget)
+  const ctx = context(warehouse, options.budget, options.geometryCache)
   const targets = targetsFor(ctx, chest)
   if (targets.status !== 'ready') return targets
   const excluded = options.excluded || new Set()
@@ -342,7 +349,7 @@ function validateContainerApproach (warehouse, chest, approach, options = {}) {
   const origin = vector(options.fromPosition ?? warehouse.bot.entity?.position)
   const position = vector(approach?.position)
   if (approach?.status !== 'ready' || !origin || !position || !approach.click) return result('unknown', 'planned_approach_invalid')
-  const ctx = context(warehouse, options.budget)
+  const ctx = context(warehouse, options.budget, options.geometryCache)
   const targets = targetsFor(ctx, chest)
   if (targets.status !== 'ready') return targets
   const block = targets.blocks.find(block => samePosition(block.position, approach.click.blockPosition))
@@ -411,5 +418,7 @@ module.exports = {
   cylinderCandidates,
   standingAt,
   surfacesAt,
-  context
+  context,
+  createGeometryCache,
+  navigationActive
 }

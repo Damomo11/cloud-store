@@ -141,6 +141,20 @@ test('availableCraftStock sums balances by base name and excludes reservations',
   }
 })
 
+test('handleCraft opts into mixed planks when shared shortage planning would reject the stock', async () => {
+  const fixture = createFixture()
+  try {
+    giveStock(fixture, 'uuid-alice', 'minecraft:oak_planks', 4)
+    giveStock(fixture, 'uuid-alice', 'minecraft:spruce_planks', 4)
+
+    await fixture.service.handleCraft('Alice', '!合成 chest 1', { uuid: 'uuid-alice', scope: 'personal' })
+
+    assert.equal(fixture.tasks.length, 1)
+    assert.equal(fixture.tasks[0].type, 'craft')
+    assert.ok(fixture.sent.some(reply => /合成请求已提交/.test(reply.text)))
+  } finally { fixture.close() }
+})
+
 test('availableCraftStock includes located shulker contents and lets handleCraft queue the recipe', async () => {
   const fixture = createFixture()
   try {

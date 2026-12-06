@@ -1849,6 +1849,7 @@ class CloudStoreService {
       exclusive: Boolean(options.exclusive),
       resumeOperationId: options.resumeOperationId,
       stickyWorker,
+      rejectOnError: Boolean(options.rejectOnError),
       onQueued: position => {
         if (options.silent) return
         const stickyBusy = stickyWorker && (stickyWorker.active || stickyWorker.recoveringFromDeath)
@@ -1957,6 +1958,16 @@ class CloudStoreService {
   }
 
   buildShortageCraftPlan (owner, requests, allocations = [], options = {}) {
+    return planShortages({
+      requests,
+      allocations,
+      loadAvailableCraftStockByOwner: () => this.buildShortageCraftStock(owner, allocations, options),
+      config: this.config,
+      catalog: this.catalog
+    })
+  }
+
+  buildShortageCraftStock (owner, allocations = [], options = {}) {
     const reservationsAlreadyApplied = Boolean(options?.reservationsAlreadyApplied)
     const primaryOwnerUuid = typeof owner === 'string' ? owner : owner?.uuid
     const ownerUuids = new Set()
@@ -2024,14 +2035,7 @@ class CloudStoreService {
       stockByOwner.set(ownerUuid, availableCraftStock)
     }
 
-    return planShortages({
-      requests,
-      allocations,
-      availableCraftStock: {},
-      availableCraftStockByOwner: stockByOwner,
-      config: this.config,
-      catalog: this.catalog
-    })
+    return stockByOwner
   }
 
   resolveWebStorageOwner (user, ownerUuid) {
@@ -3131,7 +3135,7 @@ class CloudStoreService {
     const resolved = this.catalog.resolveName(alias.item?.itemId || parsed.itemName)
     const planned = require('./craft').planToCraftCommand({
       item: resolved.name, quantity: parsed.quantity,
-      available: this.availableCraftStock(owner.uuid), config: this.config, forceCraft: true, bot: this.bot
+      available: this.availableCraftStock(owner.uuid), config: this.config, forceCraft: true, allowMixedPlanks: true, bot: this.bot
     })
     if (!planned.ok) {
       this.debugCraft('service.plan_rejected', {
@@ -3431,6 +3435,8 @@ class CloudStoreService {
     if (this.craftAutoRecoveryRunning || this.connectionInvalidated) return
     this.craftAutoRecoveryRunning = true
     let retry = false
+    let recipient = ''
+    let admin = ''
     try {
       if (this.config?.craft?.enabled === false || !this.bot._craftingExecutor) return
       if (!this.db.hasPendingCraft?.(this.botId)) {
@@ -3445,17 +3451,27 @@ class CloudStoreService {
         this.taskPool?.hasInFlightCraft?.(this.botId) || this.getCraftController().isBusy?.() ||
         this.taskPool?.queue?.some(task => task.stickyWorker?.botId === this.botId &&
           (task.type === 'craft_recovery' || task.resumeOperationId))) return
-      const admin = this.db.listAdmins().find(row => row.username)?.username || ''
+      const controller = this.getCraftController()
+      const opActor = op => String(op?.actor || op?.actorUsername || op?.owner?.username || '').trim()
+      const pendingOp = controller.ledger?.pending?.(this.botId)?.[0] ||
+        (this.db.pendingCraftOperations?.() || []).find(row => row.botId === this.botId)
+      admin = this.db.listAdmins().find(row => row.username)?.username || ''
+      recipient = opActor(pendingOp)
+      const taskUsername = recipient || admin
       console.log(`[craft:auto-recover] ${this.bot.username} retrying its pending craft journal`)
-      let result = await this.enqueueTask(admin, 'craft_recovery', worker => worker.getCraftController().recover(),
-        { exclusive: true, stickyWorker: this, silent: true })
+      let result = await this.enqueueTask(taskUsername, 'craft_recovery', worker => worker.getCraftController().recover(),
+        { exclusive: true, stickyWorker: this, silent: true, rejectOnError: true })
+      if (result?.operationId) {
+        recipient = opActor(controller.ledger?.get?.(result.operationId)) || recipient
+      }
       if (result?.status === 'resumable' && result.operationId && !this.connectionInvalidated) {
         // enqueueTask resolves after recovery has released its pool lease. The
         // resume is pinned to the original bot, even across a reconnect.
         const recovery = result
-        result = await this.enqueueTask(admin, 'craft', worker =>
+        result = await this.enqueueTask(recipient || taskUsername, 'craft', worker =>
           recoverAndResumeCraft(worker, worker.getCraftController(), recovery),
-        { stickyWorker: this, resumeOperationId: recovery.operationId, silent: true })
+        { stickyWorker: this, resumeOperationId: recovery.operationId, silent: true, rejectOnError: true })
+        recipient = opActor(controller.ledger?.get?.(result?.operationId || recovery.operationId)) || recipient
       }
       retry = Boolean(this.db.hasPendingCraft?.(this.botId))
       if (!retry) {
@@ -3467,18 +3483,18 @@ class CloudStoreService {
           : result?.status === 'recovered'
             ? `机器人 ${this.bot.username} 已自动恢复中断合成，物品已回仓${result.diffRegistered ? '，差异已登记库存异常' : ''}。`
             : null
-        if (notice) for (const row of this.db.listAdmins()) if (row.username) this.msg(row.username, notice)
+        const target = recipient || admin
+        if (notice && target) this.msg(target, notice)
       }
       return result
     } catch (error) {
       retry = true
       const message = String(error?.message || error)
       console.error(`[craft:auto-recover] ${this.bot.username} will retry:`, message)
-      if (this.craftAutoRecoveryLastError !== message) {
+      const target = recipient || admin
+      if (!error?.silent && target && this.craftAutoRecoveryLastError !== message) {
         this.craftAutoRecoveryLastError = message
-        for (const row of this.db.listAdmins()) {
-          if (row.username) this.msg(row.username, `机器人 ${this.bot.username} 自动合成恢复暂未完成，将退避重试：${message}`)
-        }
+        this.msg(target, `机器人 ${this.bot.username} 自动合成恢复暂未完成，将退避重试：${message}`)
       }
       return { status: 'retrying' }
     } finally {
@@ -4567,13 +4583,14 @@ class CloudStoreService {
     const origin = this.bot?.entity?.position || this.warehouse.homePosition || null
     const approaches = new Map()
     const approachBudget = { remaining: 20000 }
+    const geometryCache = this.warehouse.createContainerGeometryCache?.()
     const directedApproaches = new Map()
     const resolveApproach = (chest, { fromPosition } = {}) => {
       const key = `${chest.chestId}|${fromPosition?.x},${fromPosition?.y},${fromPosition?.z}`
       if (approachOverrides.has(key)) return approachOverrides.get(key)
       if (approachOverrides.has(chest.chestId)) return approachOverrides.get(chest.chestId)
       if (!directedApproaches.has(key)) directedApproaches.set(key,
-        this.warehouse.resolveContainerApproach(chest, { fromPosition, budget: approachBudget }))
+        this.warehouse.resolveContainerApproach(chest, { fromPosition, budget: approachBudget, geometryCache }))
       return directedApproaches.get(key)
     }
     const slotsFor = (ownerUuid, key) => read('slots', `${ownerUuid}|${key}`, () => this.db.listSlotsForItemKey(key, ownerUuid))
@@ -4647,7 +4664,12 @@ class CloudStoreService {
     }
     // Includes every stock/contents/slot query, not just the eventual winners.
     const signature = JSON.stringify([...cache].map(([key, rows]) => [key, rows]))
-    return { requests, owners, jobs, actions, budgets, physical, chests, origin, signature, resolveApproach, legacyUnlocated }
+    return { requests, owners, jobs, actions, budgets, physical, chests, origin, signature, resolveApproach, legacyUnlocated,
+      resetGeometryCache: () => {
+        geometryCache?.blocks.clear()
+        directedApproaches.clear()
+        approaches.clear()
+      } }
   }
 
   selectWithdrawSourceActions (context, selected) {
@@ -4816,6 +4838,8 @@ class CloudStoreService {
           // Failed verification invalidates the previous route, not inventory.
           // Unknown keeps its explicit status; another finalist may still work.
           else overrides.set(key, approach || { status: 'unknown', reason: 'path_probe_incomplete' })
+          // A path probe yielded to the event loop; don't reuse planning geometry afterward.
+          context.resetGeometryCache?.()
           const actions = context.actions.map(action => ({ ...action, source: { ...action.source,
             approach: context.resolveApproach(action.source, { fromPosition: context.origin }) } }))
           plan = this.buildWithdrawSourcePlan({ ...context, actions })

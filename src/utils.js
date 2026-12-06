@@ -56,11 +56,45 @@ function notchPitchDeg (pitch) {
   return -pitch * 180 / Math.PI
 }
 
+function physicalComponentState (item, itemsWithComponents = false) {
+  const components = Array.isArray(item?.components) ? item.components : []
+  const removedComponents = Array.isArray(item?.removedComponents) ? item.removedComponents : []
+  if (itemsWithComponents || components.length || removedComponents.length) {
+    const sortedComponents = [...components]
+      .sort((a, b) => String(a?.type || '').localeCompare(String(b?.type || '')))
+    const sortedRemoved = [...removedComponents].sort((a, b) => String(a).localeCompare(String(b)))
+    return stableStringify({ components: sortedComponents, removedComponents: sortedRemoved })
+  }
+  return stableStringify({ metadata: item?.metadata ?? null, nbt: item?.nbt ?? null })
+}
+
+// 同一物品指纹在剥离 custom_data / block_state 等波动组件后仍可能是异构堆（例如带
+// craftengine:network_data 的线与普通线），Minecraft 服务端不会把原生组件不同的堆
+// 并到同一格；需要按真实组件一致才判定可物理叠堆。
+function canStackPhysically (a, b, catalog = null) {
+  if (!a || !b) return false
+  if ((a.name ?? null) !== (b.name ?? null)) return false
+  if (a.type != null && b.type != null && a.type !== b.type) return false
+  const stackSize = Number(a.stackSize || b.stackSize || catalog?.getStackSize?.(`minecraft:${a.name}`) || 64)
+  if (stackSize <= 1) return false
+  const itemsWithComponents = Boolean(catalog?.mcData?.supportFeature?.('itemsWithComponents'))
+  return physicalComponentState(a, itemsWithComponents) === physicalComponentState(b, itemsWithComponents)
+}
+
+function physicalStackKey (item, catalog) {
+  if (!item) return ''
+  const normalized = catalog.fromPrismarineItem(item)
+  const itemsWithComponents = Boolean(catalog?.mcData?.supportFeature?.('itemsWithComponents'))
+  return `${normalized.itemKey}#${physicalComponentState(item, itemsWithComponents)}`
+}
+
 module.exports = {
+  canStackPhysically,
   clampInt,
   formatItemList,
   notchPitchDeg,
   notchYawDeg,
+  physicalStackKey,
   sanitizeChatText,
   sha1,
   sleep,

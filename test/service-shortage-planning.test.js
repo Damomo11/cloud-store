@@ -183,3 +183,21 @@ test('preview uses the database craft snapshot without lazily creating a craft l
 
   assert.equal(result.craft[0].status, 'planned')
 })
+
+test('fully allocated pickups skip warehouse craft stock reads, including whole-box coverage', () => {
+  const { service } = createFixture()
+  let stockReads = 0
+  service.craftAvailableRows = () => { stockReads++; return [] }
+  const requests = [{ itemId: 'minecraft:stick', amount: 4, requestIndex: 0 }]
+  for (const allocation of [
+    { itemId: 'minecraft:stick', amount: 4 },
+    { itemId: 'minecraft:shulker_box', amount: 1, coverageAmount: 4, requestIndex: 0 }
+  ]) {
+    const result = service.buildShortageCraftPlan({ uuid: 'uuid-alice' }, requests, [allocation])
+    assert.deepEqual(result.shortages, [])
+    assert.deepEqual(result.craft, [])
+    assert.equal(result.requested[0].amount, 4)
+    assert.equal(result.allocated[0].amount, 4)
+  }
+  assert.equal(stockReads, 0, 'full pickup must not load craft stock')
+})

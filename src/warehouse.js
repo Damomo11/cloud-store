@@ -6,7 +6,7 @@ const { distanceBetween } = require('./path/cushion-candidate-planner')
 const { CushionLeaseRegistry } = require('./path/cushion-lease-registry')
 const { CushionTravelController } = require('./path/cushion-travel-controller')
 const Vec3 = require('vec3')
-const { sleep, sumBy, notchYawDeg, notchPitchDeg, stableStringify } = require('./utils')
+const { sleep, sumBy, notchYawDeg, notchPitchDeg, stableStringify, canStackPhysically } = require('./utils')
 const { logLocalError } = require('./localErrorLog')
 const { isFatalProtocolReadError } = require('./botConnection')
 const { traceEvent, shortKey } = require('./traceLog')
@@ -1161,22 +1161,7 @@ class Warehouse {
   }
 
   canStackPhysicallyInWindow (a, b) {
-    if (!a || !b) return false
-    if (a.name !== b.name) return false
-    if (a.type != null && b.type != null && a.type !== b.type) return false
-    const stackSize = Number(a.stackSize || b.stackSize || this.catalog?.getStackSize?.(`minecraft:${a.name}`) || 64)
-    if (stackSize <= 1) return false
-    const componentsA = Array.isArray(a.components) ? a.components : []
-    const componentsB = Array.isArray(b.components) ? b.components : []
-    const removedA = Array.isArray(a.removedComponents) ? a.removedComponents : []
-    const removedB = Array.isArray(b.removedComponents) ? b.removedComponents : []
-    if (this.catalog?.mcData?.supportFeature?.('itemsWithComponents') ||
-        componentsA.length || componentsB.length || removedA.length || removedB.length) {
-      return stableStringify({ components: componentsA, removedComponents: removedA }) ===
-        stableStringify({ components: componentsB, removedComponents: removedB })
-    }
-    return (a.metadata ?? null) === (b.metadata ?? null) &&
-      stableStringify(a.nbt ?? null) === stableStringify(b.nbt ?? null)
+    return canStackPhysically(a, b, this.catalog)
   }
 
   currentDepositSpaceByItemKey () {
@@ -1614,7 +1599,7 @@ class Warehouse {
 
   // 窗口背包区里同类型的未满堆：找能整份收下 amount 个的堆（余量最大者优先）。
   // 左键把光标上的同类型物品点上去、右键逐个放上去，服务器都按合并处理。
-  windowMergeSlotForItem (window, itemKey, amount) {
+  windowMergeSlotForItem (window, itemKey, amount, sourceItem = null) {
     if (!Number.isFinite(amount) || amount <= 0) return null
     let bestSlot = null
     let bestFree = 0
@@ -1623,6 +1608,7 @@ class Warehouse {
       if (!item) continue
       const normalized = this.catalog.fromPrismarineItem(item)
       if (normalized.itemKey !== itemKey) continue
+      if (sourceItem && !this.canStackPhysicallyInWindow(item, sourceItem)) continue
       const stackSize = item.stackSize || this.catalog.getStackSize(`minecraft:${item.name}`)
       const free = Math.max(0, stackSize - Number(item.count || 0))
       if (free >= amount && free > bestFree) {
@@ -1638,7 +1624,7 @@ class Warehouse {
   // 实际占格会远超分批预算的 ceil(数量/堆叠上限)，把背包提前撑满。
   withdrawDestinationSlot (window, sourceItem, amount) {
     const normalized = this.catalog.fromPrismarineItem(sourceItem)
-    const mergeSlot = this.windowMergeSlotForItem(window, normalized.itemKey, amount)
+    const mergeSlot = this.windowMergeSlotForItem(window, normalized.itemKey, amount, sourceItem)
     if (mergeSlot !== null) return mergeSlot
     return this.firstEmptyWindowInventorySlot(window)
   }
@@ -1816,11 +1802,16 @@ class Warehouse {
     }
   }
 
+  createContainerGeometryCache () {
+    return containerApproach.createGeometryCache(this)
+  }
+
   containerRouteResolver (budget = { remaining: 20000 }) {
     const cache = new Map()
+    const geometryCache = this.createContainerGeometryCache()
     return (chest, { fromPosition } = {}) => {
       const key = `${chest.chestId || `${chest.x},${chest.y},${chest.z}`}|${fromPosition?.x},${fromPosition?.y},${fromPosition?.z}`
-      if (!cache.has(key)) cache.set(key, this.resolveContainerApproach(chest, { fromPosition, budget }))
+      if (!cache.has(key)) cache.set(key, this.resolveContainerApproach(chest, { fromPosition, budget, geometryCache }))
       return cache.get(key)
     }
   }
@@ -4279,7 +4270,7 @@ class Warehouse {
         // Craft batches budget fully packed inputs. Fill existing headroom
         // before opening another slot, even when the source does not fit whole.
         if (options.requireServerEvidence || options.packStacks) {
-          const mergeSlot = this.windowMergeSlotForItem(container, itemKey, 1)
+          const mergeSlot = this.windowMergeSlotForItem(container, itemKey, 1, item)
           if (mergeSlot !== null) {
             const target = container.slots[mergeSlot]
             const stackSize = target.stackSize || this.catalog.getStackSize(`minecraft:${target.name}`)
@@ -4466,7 +4457,7 @@ class Warehouse {
     if (!container.selectedItem) return true
     // 光标物品优先并回同类型未满堆（整份收得下才点），其次找空格
     const cursor = this.catalog.fromPrismarineItem(container.selectedItem)
-    let destSlot = this.windowMergeSlotForItem(container, cursor.itemKey, Number(container.selectedItem.count || 0))
+    let destSlot = this.windowMergeSlotForItem(container, cursor.itemKey, Number(container.selectedItem.count || 0), container.selectedItem)
     if (destSlot === null) destSlot = this.firstEmptyWindowInventorySlot(container)
     if (destSlot === null) return false
     try {
@@ -5491,9 +5482,21 @@ class Warehouse {
 
   async gotoContainerApproach (chest, { excluded, usePlanned, onSelected }) {
     const origin = this.bot.entity.position
+    const planned = usePlanned ? chest.approach : null
+    const alreadyAtPlannedFeet = planned?.status === 'ready' && planned.position && !this.bot.vehicle &&
+      !containerApproach.navigationActive(this) &&
+      Math.hypot(origin.x - planned.position.x, origin.y - planned.position.y, origin.z - planned.position.z) <= 0.001
+    if (alreadyAtPlannedFeet) {
+      const arrived = containerApproach.resolveContainerApproach(this, chest, { fromPosition: origin, currentOnly: true })
+      if (arrived.status === 'ready') {
+        onSelected(arrived)
+        this.traceContainerApproach(chest, arrived, origin)
+        return arrived
+      }
+    }
     // A route's chosen feet/click descriptor wins while still valid. Never swap
     // it for a barrel center or a generic GoalNear during execution.
-    let approach = containerApproach.validateContainerApproach(this, chest, usePlanned ? chest.approach : null, { fromPosition: origin })
+    let approach = containerApproach.validateContainerApproach(this, chest, planned, { fromPosition: origin })
     if (approach.status !== 'ready') approach = this.resolveContainerApproach(chest, { fromPosition: origin, excluded })
     else this.traceContainerApproach(chest, approach, origin)
     if (approach.status !== 'ready') throw this.containerApproachError(approach)

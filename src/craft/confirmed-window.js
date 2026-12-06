@@ -4,6 +4,7 @@ const { isDeepStrictEqual } = require('node:util')
 const { serialize, deserialize } = require('node:v8')
 const { shortKey } = require('../traceLog')
 const { isEmptySlot } = require('../packing/protocol')
+const { canStackPhysically } = require('../utils')
 const { repeatsPlayerState } = require('./server-container-evidence')
 
 // Scoped to crafting. Modern menu clicks do not acknowledge correctly predicted
@@ -26,7 +27,11 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
   const equal = (a, b) => !a || !b
     ? !a && !b
     : a.count === b.count && catalog.fromPrismarineItem(a).itemKey === catalog.fromPrismarineItem(b).itemKey
-  const sameItem = (a, b) => a && b && catalog.fromPrismarineItem(a).itemKey === catalog.fromPrismarineItem(b).itemKey
+  const sameItem = (a, b) => Boolean(
+    a && b &&
+    catalog.fromPrismarineItem(a).itemKey === catalog.fromPrismarineItem(b).itemKey &&
+    canStackPhysically(a, b, catalog)
+  )
   const boxShell = value => {
     if (!value || value.count !== 1 || !value.name?.endsWith('shulker_box')) return null
     const shell = copy(value)

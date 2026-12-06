@@ -9,6 +9,7 @@ const { shortKey } = require('../traceLog')
 const { createConfirmedWindowClicker } = require('./confirmed-window')
 const { planTransfer } = require('./transfer-plan')
 const { findCraftRecipes } = require('./live-recipes')
+const { canStackPhysically, physicalStackKey } = require('../utils')
 
 // A fragmented source stack can be split with right-clicks, but each click is
 // a separate server window action.  Keep small legacy batches compatible while
@@ -213,33 +214,74 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
   // member of an item tag (for example oak planks), while the planner may have
   // reserved another member (for example cherry planks). Keep this equivalence
   // deliberately narrow: only the vanilla planks family is interchangeable.
+  // A family declared with several members (4 oak and 4 spruce planks for a
+  // chest) shares that family's recipe cells: each member owns its declared
+  // per-trigger cell count, taken in declared order, so a cell still holds one
+  // material and the amounts stay comparable by family.
   function ingredientFamily (id) {
     const name = registry.items[id]?.name
     return name && /^[a-z0-9_]+_planks$/.test(name) ? 'minecraft:planks' : `minecraft:item:${id}`
   }
 
-  function normalizeRecipeVariants (recipe, declaredInputs) {
+  function normalizeRecipeVariants (recipe, declaredInputs, triggers = 1) {
+    const idOf = input => input.id ?? input.type
     const declaredByFamily = new Map()
     for (const input of declaredInputs) {
-      const family = ingredientFamily(input.id ?? input.type)
+      const family = ingredientFamily(idOf(input))
       const ids = declaredByFamily.get(family) || new Set()
-      ids.add(input.id ?? input.type)
+      ids.add(idOf(input))
       declaredByFamily.set(family, ids)
     }
+    const recipeCells = recipe.inShape?.flat() || recipe.ingredients || []
     const recipeInputFamilies = new Set()
-    for (const value of recipe.inShape?.flat() || recipe.ingredients || []) {
+    for (const value of recipeCells) {
       if (validItem(value)) recipeInputFamilies.add(ingredientFamily(value.id))
     }
+    const ownersByFamily = new Map()
+    for (const [family, ids] of declaredByFamily) {
+      if (ids.size < 2) continue
+      const owners = []
+      for (const input of declaredInputs) {
+        if (ingredientFamily(idOf(input)) !== family) continue
+        const cells = input.amount / triggers
+        if (!Number.isSafeInteger(cells) || cells <= 0) return recipe
+        for (let index = 0; index < cells; index++) owners.push(idOf(input))
+      }
+      const familyCells = recipeCells.filter(value => validItem(value) && ingredientFamily(value.id) === family).length
+      const consumed = (recipe.delta || []).reduce((total, value) =>
+        validItem(value) && value.count < 0 && ingredientFamily(value.id) === family ? total - value.count : total, 0)
+      // A declaration that does not cover exactly this family's cells is not a
+      // mix; leave the recipe untouched so the amount checks reject it.
+      if (owners.length !== familyCells || owners.length !== consumed) return recipe
+      ownersByFamily.set(family, owners)
+    }
+    let cursor = new Map()
     const replace = value => {
       if (!validItem(value)) return value
-      const ids = declaredByFamily.get(ingredientFamily(value.id))
+      const family = ingredientFamily(value.id)
+      const owners = ownersByFamily.get(family)
+      if (owners) {
+        const index = cursor.get(family) || 0
+        cursor.set(family, index + 1)
+        return { ...value, id: owners[index] }
+      }
+      const ids = declaredByFamily.get(family)
       return ids?.size === 1 ? { ...value, id: ids.values().next().value } : value
     }
     const normalized = { ...recipe }
     if (recipe.inShape) normalized.inShape = recipe.inShape.map(row => row.map(replace))
     if (recipe.ingredients) normalized.ingredients = recipe.ingredients.map(replace)
-    if (recipe.delta) normalized.delta = recipe.delta.map(value =>
-      value.count < 0 && recipeInputFamilies.has(ingredientFamily(value.id)) ? replace(value) : value)
+    if (recipe.delta) {
+      cursor = new Map()
+      normalized.delta = recipe.delta.flatMap(value => {
+        if (!(value.count < 0) || !validItem(value) || !recipeInputFamilies.has(ingredientFamily(value.id))) return [value]
+        // A mixed family consumes a different material per cell; its grouped
+        // consumption entry is split so each cell names its own material.
+        return ownersByFamily.has(ingredientFamily(value.id))
+          ? Array.from({ length: -value.count }, () => replace({ ...value, count: -1 }))
+          : [replace(value)]
+      })
+    }
     return normalized
   }
 
@@ -277,7 +319,7 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
       }
       let executable
       try {
-        executable = withStandardRecipeOutputs(registry, normalizeRecipeVariants(recipe, declared.inputs))
+        executable = withStandardRecipeOutputs(registry, normalizeRecipeVariants(recipe, declared.inputs, declared.triggers))
       } catch (cause) {
         candidates.push({ ...candidate, rejection: 'invalid_standard_recipe', message: cause.message })
         continue
@@ -415,9 +457,10 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
         const normalized = catalog.fromPrismarineItem(value)
         const stackSize = Math.max(1, Number(value.stackSize || catalog.getStackSize(normalized.itemId) || 1))
         if (stackSize <= 1) continue
-        const entries = groups.get(normalized.itemKey) || []
+        const stackKey = physicalStackKey(value, catalog)
+        const entries = groups.get(stackKey) || []
         entries.push({ slot, count: Number(value.count) || 0, stackSize, itemKey: normalized.itemKey })
-        groups.set(normalized.itemKey, entries)
+        groups.set(stackKey, entries)
       }
       let selected = null
       for (const entries of groups.values()) {
@@ -486,7 +529,11 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
     const remaining = new Map()
     for (let slot = window.inventoryStart; slot < window.inventoryEnd; slot++) {
       const value = window.slots[slot]
-      if (value) remaining.set(slot, { count: Number(value.count) || 0, itemKey: catalog.fromPrismarineItem(value).itemKey })
+      if (value) remaining.set(slot, {
+        count: Number(value.count) || 0,
+        itemKey: catalog.fromPrismarineItem(value).itemKey,
+        stackKey: physicalStackKey(value, catalog)
+      })
     }
     const plan = []
     const groups = new Map()
@@ -504,29 +551,30 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
         const value = window.slots[slot]
         if (!value || source.count <= 0 || value.type !== group.ingredient.id ||
           (group.ingredient.metadata != null && value.metadata !== group.ingredient.metadata)) continue
-        const candidate = candidatesByKey.get(source.itemKey) || { total: 0, maxStack: 0, entries: [] }
+        const candidate = candidatesByKey.get(source.stackKey) || { itemKey: source.itemKey, total: 0, maxStack: 0, entries: [] }
         candidate.total += source.count
         candidate.maxStack = Math.max(candidate.maxStack, Number(value.stackSize || 1))
         candidate.entries.push({ slot, count: source.count, stackSize: Number(value.stackSize || 1) })
-        candidatesByKey.set(source.itemKey, candidate)
+        candidatesByKey.set(source.stackKey, candidate)
       }
       const selectedKeys = []
       const candidates = [...candidatesByKey.entries()]
         .filter(([, candidate]) => candidate.maxStack >= triggers && candidate.total >= triggers)
         .sort((left, right) => right[1].total - left[1].total)
-      for (const [itemKey, candidate] of candidates) {
+      for (const [stackKey, candidate] of candidates) {
         const availableCells = Math.floor(candidate.total / triggers)
         for (let index = 0; index < availableCells && selectedKeys.length < group.cells.length; index++) {
-          selectedKeys.push(itemKey)
+          selectedKeys.push(stackKey)
         }
       }
       if (selectedKeys.length < group.cells.length) return null
       for (const [index, cellIndex] of group.cells.entries()) {
         const cell = cells[cellIndex]
         const selectedKey = selectedKeys[index]
+        const candidate = candidatesByKey.get(selectedKey)
         let needed = triggers
         const sources = []
-        const matching = [...(candidatesByKey.get(selectedKey)?.entries || [])]
+        const matching = [...(candidate?.entries || [])]
         matching.sort((left, right) => {
           const leftCount = remaining.get(left.slot)?.count || 0
           const rightCount = remaining.get(right.slot)?.count || 0
@@ -540,7 +588,7 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
           const current = remaining.get(source.slot)
           if (!current || current.count <= 0) continue
           const count = Math.min(needed, current.count)
-          sources.push({ slot: source.slot, count, sourceCount: current.count, itemKey: selectedKey })
+          sources.push({ slot: source.slot, count, sourceCount: current.count, itemKey: candidate.itemKey })
           remaining.set(source.slot, { ...current, count: current.count - count })
           needed -= count
         }
@@ -1096,7 +1144,7 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
     for (let slot = 9; slot < 45; slot++) {
       const value = bot.inventory.slots[slot]
       if (!value) { if (empty < 0) empty = slot; continue }
-      if (value.count >= value.stackSize || catalog.fromPrismarineItem(value).itemKey !== key) continue
+      if (value.count >= value.stackSize || catalog.fromPrismarineItem(value).itemKey !== key || !canStackPhysically(value, item, catalog)) continue
       if (value.count + item.count <= value.stackSize) return slot
       if (partial < 0) partial = slot
     }

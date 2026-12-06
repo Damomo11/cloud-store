@@ -3226,8 +3226,8 @@ class StoreDb {
   // 未终结的合成记录列表（!合成清空用）：跨机器人，按 bot+订单号排序
   pendingCraftOperations () {
     if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='craft_operations'").get()) return []
-    return this.db.prepare("SELECT id, bot_id AS botId, state, phase FROM craft_operations WHERE state NOT IN ('completed','complete','failed') ORDER BY bot_id, id")
-      .all().map(row => ({ ...row, botId: String(row.botId || '') }))
+    return this.db.prepare("SELECT id, bot_id AS botId, actor, state, phase FROM craft_operations WHERE state NOT IN ('completed','complete','failed') ORDER BY bot_id, id")
+      .all().map(row => ({ ...row, botId: String(row.botId || ''), actor: String(row.actor || '') }))
   }
 
   // 在途合成/恢复记录仍占用的物品键集合 = 该记录可能还在动的账：
@@ -3481,17 +3481,24 @@ class StoreDb {
 
   getOwnerItemsByItemId (ownerUuid, itemId) {
     return this.db.prepare(`
-      SELECT b.owner_uuid AS ownerUuid, b.item_key AS itemKey,
-             b.amount - COALESCE((SELECT SUM(r.amount) FROM ${this.effectiveInventoryReservationsSql()} r
-               WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) AS amount,
-             i.item_id AS itemId, i.display_name AS displayName,
-             i.nbt_json AS nbtJson, i.meta_json AS metaJson
-      FROM balances b
-      JOIN items i ON i.item_key = b.item_key
-      WHERE b.owner_uuid = ? AND i.item_id = ?
-        AND b.amount - COALESCE((SELECT SUM(r.amount) FROM ${this.effectiveInventoryReservationsSql()} r
-          WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) > 0
-      ORDER BY i.nbt_json = '' DESC, i.created_at ASC
+      -- Materialize the target identities before evaluating reservation JSON.
+      -- Otherwise SQLite may calculate availability for the whole owner first,
+      -- repeatedly parsing an unrelated interrupted order's large journal.
+      WITH candidates AS MATERIALIZED (
+        SELECT b.owner_uuid AS ownerUuid, b.item_key AS itemKey, b.amount AS balance,
+               i.item_id AS itemId, i.display_name AS displayName,
+               i.nbt_json AS nbtJson, i.meta_json AS metaJson, i.created_at AS createdAt
+        FROM balances b JOIN items i ON i.item_key = b.item_key
+        WHERE b.owner_uuid = ? AND i.item_id = ? AND b.amount > 0
+      ), available AS MATERIALIZED (
+        SELECT c.*, c.balance - COALESCE((SELECT SUM(r.amount)
+          FROM ${this.effectiveInventoryReservationsSql()} r
+          WHERE r.owner_uuid = c.ownerUuid AND r.item_key = c.itemKey), 0) AS amount
+        FROM candidates c
+      )
+      SELECT ownerUuid, itemKey, amount, itemId, displayName, nbtJson, metaJson
+      FROM available WHERE amount > 0
+      ORDER BY nbtJson = '' DESC, createdAt ASC
     `).all(ownerUuid, itemId)
   }
 

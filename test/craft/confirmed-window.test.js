@@ -170,8 +170,12 @@ function serverFixture (target, triggers, options = {}) {
   const cells = recipe.inShape
     ? recipe.inShape.flatMap((row, y) => row.flatMap((value, x) => value.id >= 0 ? [{ slot: 1 + x + width * y, id: value.id }] : []))
     : recipe.ingredients.map((value, index) => ({ slot: width * width - index, id: value.id }))
-  const counts = new Map()
-  for (const cell of cells) counts.set(cell.id, (counts.get(cell.id) || 0) + 1)
+  // A declared mix supplies per-trigger cell counts per material instead of
+  // the recipe's own single ingredient (4 oak and 4 spruce planks for a chest).
+  const counts = options.materials
+    ? new Map(options.materials.map(material => [registry.itemsByName[material.name].id, material.count]))
+    : new Map()
+  if (!options.materials) for (const cell of cells) counts.set(cell.id, (counts.get(cell.id) || 0) + 1)
   const step = { requiresTable: recipe.requiresTable, result: { name: target, count: recipe.result.count },
     inputs: [...counts].map(([id, count]) => ({ names: [registry.items[id].name], count })) }
   const bot = new EventEmitter()
@@ -208,7 +212,12 @@ function serverFixture (target, triggers, options = {}) {
   }
   const content = () => ({ windowId: menu.id, stateId: ++stateId,
     items: menu.slots.map(value => Item.toNotch(copy(value))), carriedItem: Item.toNotch(copy(menu.selectedItem)) })
-  const matches = () => cells.every(cell => menu.slots[cell.slot]?.type === cell.id) &&
+  // Vanilla tag rule: with taggedPlanks a plank cell of the recipe accepts any
+  // plank material; every other cell must hold exactly the recipe ingredient.
+  const accepts = (cell, value) => Boolean(value) && (options.taggedPlanks && registry.items[cell.id].name.endsWith('_planks')
+    ? /^[a-z0-9_]+_planks$/.test(registry.items[value.type]?.name || '')
+    : value.type === cell.id)
+  const matches = () => cells.every(cell => accepts(cell, menu.slots[cell.slot])) &&
     menu.slots.slice(1, width * width + 1).every((value, index) => !value || cells.some(cell => cell.slot === index + 1))
   const result = () => menu.updateSlot(0, matches() ? new Item(recipe.result.id, recipe.result.count) : null)
   const add = value => {
@@ -491,6 +500,50 @@ test('confirmed crafting preserves component identity through partial-stack spli
   assert.equal(f.shifts, 1)
 })
 
+for (const [target, materials, grid, expected] of [
+  ['chest', [{ name: 'spruce_planks', count: 4 }, { name: 'oak_planks', count: 4 }],
+    ['spruce_planks', 'spruce_planks', 'spruce_planks', 'spruce_planks', null, 'oak_planks', 'oak_planks', 'oak_planks', 'oak_planks'],
+    [['minecraft:chest', 1]]],
+  ['stick', [{ name: 'oak_planks', count: 1 }, { name: 'spruce_planks', count: 1 }],
+    ['oak_planks', null, 'spruce_planks', null],
+    [['minecraft:stick', 4]]]
+]) {
+  test(`single confirmed ${target} trigger places each plank cell from its declared material`, async t => {
+    // The independent server accepts any plank in a plank cell, as the vanilla
+    // tag does, and refuses to craft from any other grid.
+    const f = serverFixture(target, 1, { materials, taggedPlanks: true })
+    t.after(f.close)
+    const result = await f.executor.execute({ step: f.step, triggers: 1 })
+    assert.deepEqual(result.produced.map(value => [value.itemId, value.amount]).sort(), expected)
+    assert.deepEqual(f.totals(), expected)
+    assert.equal(f.shifts, 1)
+    const shift = f.clicks.find(click => click.slot === 0 && click.mode === 1)
+    assert.deepEqual(shift.grid.map(value => value?.name || null), grid)
+    assert.equal(f.bot.inventory.selectedItem, null)
+  })
+}
+
+test('a chest planned from two plank materials executes as planned through the confirmed window', async t => {
+  const { planToCraftCommand } = require('../../src/craft/index')
+  const planned = planToCraftCommand({ item: 'chest', quantity: 1, available: { oak_planks: 4, spruce_planks: 4 },
+    config: { server: { version: '1.21.11' } }, forceCraft: true, allowMixedPlanks: true })
+  assert.equal(planned.ok, true, planned.reason)
+  assert.deepEqual(planned.plan.inventoryUses,
+    [{ name: 'oak_planks', quantity: 4 }, { name: 'spruce_planks', quantity: 4 }])
+  const step = planned.command.craftSteps[0]
+  // The independent server accepts any plank in a plank cell, as the vanilla tag does.
+  const f = serverFixture('chest', 1, { taggedPlanks: true,
+    materials: step.inputs.map(input => ({ name: input.names[0], count: input.count })) })
+  t.after(f.close)
+  const result = await f.executor.execute({ step, triggers: step.times })
+  assert.deepEqual(result.produced.map(value => [value.itemId, value.amount]), [['minecraft:chest', 1]])
+  assert.deepEqual(result.consumed.map(value => [value.itemId, value.amount]).sort(),
+    [['minecraft:oak_planks', 4], ['minecraft:spruce_planks', 4]])
+  assert.deepEqual(f.totals(), [['minecraft:chest', 1]])
+  assert.equal(f.shifts, 1)
+  assert.equal(f.bot.inventory.selectedItem, null)
+})
+
 test('crafting stops without another click when the server never confirms a window action', async t => {
   const f = serverFixture('piston', 100, { noConfirmation: true })
   t.after(f.close)
@@ -769,4 +822,88 @@ test('close still waits for a clean menu and keeps answering with a boolean', as
   assert.ok(performance.now() - startedAt >= 150, 'close still gives the server time to return the items')
   const clean = rereadFixture({})
   assert.equal(await clean.click.close(clean.bot.inventory), true)
+})
+
+test('confirmed click swaps instead of expecting a merge when raw components differ', async () => {
+  const player = windows.createWindow(0, 'minecraft:inventory', 'Inventory')
+  const ceString = new Item(registry.itemsByName.string.id, 2)
+  ceString.components = [{ type: 'custom_data', data: { 'craftengine:network_data': [1, 2, 3] } }]
+  const plainString = new Item(registry.itemsByName.string.id, 3)
+  player.updateSlot(9, ceString)
+  player.selectedItem = plainString
+  const client = new EventEmitter()
+  client.write = (name, packet) => {
+    if (name !== 'window_click') return
+    // Vanilla/Paper swaps mismatched-component items instead of stacking.
+    const prevSlot = player.slots[packet.slot]
+    const prevCursor = player.selectedItem
+    player.updateSlot(packet.slot, prevCursor)
+    player.selectedItem = prevSlot
+    client.emit('window_items', {
+      windowId: 0,
+      stateId: 1,
+      items: player.slots.map(v => Item.toNotch(v)),
+      carriedItem: Item.toNotch(player.selectedItem)
+    })
+  }
+  const bot = { registry, supportFeature: registry.supportFeature, inventory: player, _client: client, currentWindow: null }
+  const catalog = new ItemCatalog('1.21.11', {}, { serverEnchantmentsFile: '/missing-test-mappings.json' })
+  const click = createConfirmedWindowClicker(bot, catalog, { craft: { confirmTimeoutMs: 50 } })
+
+  await click(player, 9, 0, 0, () => {})
+  assert.equal(player.slots[9].count, 3)
+  assert.equal(player.selectedItem.count, 2)
+})
+
+test('compaction skips merging same-itemKey stacks with differing raw components', async () => {
+  const player = windows.createWindow(0, 'minecraft:inventory', 'Inventory')
+  const ceString = new Item(registry.itemsByName.string.id, 40)
+  ceString.components = [{ type: 'custom_data', data: { 'craftengine:network_data': [1, 2, 3] } }]
+  const plainString = new Item(registry.itemsByName.string.id, 1)
+  player.updateSlot(9, ceString)
+  player.updateSlot(10, plainString)
+  const stick = new Item(registry.itemsByName.stick.id, 2)
+  const stick2 = new Item(registry.itemsByName.stick.id, 3)
+  player.updateSlot(11, stick)
+  player.updateSlot(12, stick2)
+  const client = new EventEmitter()
+  let clickCount = 0
+  client.write = (name, packet) => {
+    if (name !== 'window_click') return
+    clickCount++
+    player.acceptClick({ ...packet, item: player.slots[packet.slot] })
+    client.emit('window_items', {
+      windowId: 0,
+      stateId: clickCount,
+      items: player.slots.map(v => Item.toNotch(v)),
+      carriedItem: Item.toNotch(player.selectedItem)
+    })
+  }
+  const bot = {
+    registry,
+    supportFeature: registry.supportFeature,
+    inventory: player,
+    _client: client,
+    currentWindow: null,
+    moveSlotItem: async () => {}
+  }
+  const catalog = new ItemCatalog('1.21.11', {}, { serverEnchantmentsFile: '/missing-test-mappings.json' })
+  const executor = createInventoryExecutor(bot, catalog, { craft: { confirmTimeoutMs: 50 } }, {})
+  // Only the two identical stick stacks should compact; the mismatched string stacks must stay in slots 9 and 10.
+  await assert.rejects(
+    executor.execute({
+      step: {
+        requiresTable: false,
+        result: { name: 'bow', count: 1 },
+        inputs: [{ names: ['stick'], count: 5 }, { names: ['string'], count: 41 }]
+      },
+      triggers: 1
+    }),
+    () => true
+  )
+  assert.ok(clickCount >= 2, 'compaction executed server-confirmed clicks for identical stick stacks')
+  assert.equal(player.slots[9].count, 40)
+  assert.equal(player.slots[10].count, 1)
+  assert.equal(player.slots[11], null)
+  assert.equal(player.slots[12].count, 5)
 })
