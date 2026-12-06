@@ -241,13 +241,14 @@ class CloudStoreService {
     })
 
     this.bot.on('respawn', () => {
-      this.withBotContext(() => this.handleRespawn()).catch(error => {
+      if (!this.deathContext) return
+      this.withLifecycleRecovery(() => this.handleRespawn()).catch(error => {
         console.error('[death-recovery] failed:', error)
       })
     })
 
     setTimeout(() => {
-      this.withBotContext(() => this.recoverPersistedTaskOnSpawn()).catch(error => {
+      this.withLifecycleRecovery(() => this.recoverPersistedTaskOnSpawn()).catch(error => {
         console.error('[disconnect-recovery] failed:', error)
       }).finally(() => {
         this.ready = !this.connectionInvalidated
@@ -1156,8 +1157,9 @@ class CloudStoreService {
 
   cancelActiveTask (reason = 'admin task fuse') {
     this.abortCushionTravel(reason)
-    if (!this.active) return false
-    this.active.cancelled = true
+    const recovering = this.craftController?.isBusy?.() || this.packingController?.isBusy?.()
+    if (!this.active && !recovering) return false
+    if (this.active) this.active.cancelled = true
     this.craftController?.cancel(reason)
     this.packingController?.cancel(reason)
     try { this.bot.pathfinder?.stop() } catch {}
@@ -1607,7 +1609,7 @@ class CloudStoreService {
   // 物理入库同时刷新对应木桶的库存记录。用于清理机器人意外捡拾的杂物。
   async handleClearBackpack (username) {
     const botName = this.bot.username || this.botId
-    if (this.active || this.recoveringFromDeath) {
+    if (this.active || this.deathContext || this.recoveringFromDeath || this.taskPool?.isWorkerDraining?.(this)) {
       this.msg(username, `${botName} 正在执行任务，先让它干完活再清背包。`)
       return
     }
@@ -1824,6 +1826,11 @@ class CloudStoreService {
       if (this.active === active) this.active = null
       if (this.db.hasPendingCraft?.(this.botId)) this.scheduleCraftAutoRecovery?.()
     }
+  }
+
+  withLifecycleRecovery (fn) {
+    const recover = () => this.withBotContext(fn)
+    return this.taskPool?.withLifecycleRecovery ? this.taskPool.withLifecycleRecovery(this, recover) : recover()
   }
 
   withBotContext (fn) {
@@ -4037,7 +4044,8 @@ class CloudStoreService {
     const cap = Number(this.config.warehouse.maxParallelSyncBots || 0)
     const idle = [...this.taskPool.workers].filter(candidate =>
       candidate !== coordinator &&
-      candidate.ready && !candidate.active && !candidate.recoveringFromDeath && !candidate.emergencyRescueActive)
+      candidate.ready && !candidate.active && !candidate.deathContext && !candidate.recoveringFromDeath &&
+      !candidate.emergencyRescueActive && !this.taskPool.isWorkerDraining?.(candidate))
     const picked = cap > 0 ? idle.slice(0, cap - 1) : idle
     return [coordinator, ...picked]
   }
