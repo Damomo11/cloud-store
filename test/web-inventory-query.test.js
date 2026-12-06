@@ -76,6 +76,10 @@ test('stock-only preview counts boxed coverage in units, strips metadata, and ne
   assert.deepEqual(result.craft, [])
   assert.equal(JSON.stringify(result).includes('private metadata'), false)
   assert.equal(result.allocations, undefined)
+  const covered = Service.prototype.previewWithdrawShortage.call(context, { uuid: 'alice', username: 'Alice' }, 'alice', [{ item: 'minecraft:stone', amount: 32 }])
+  assert.deepEqual(covered.shortages, [])
+  assert.deepEqual(covered.craft, [])
+  assert.ok(covered.allocations.length)
 })
 
 test('material query bounds inputs, preserves access checks, and forwards only requested IDs', () => {

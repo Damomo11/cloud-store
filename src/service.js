@@ -1944,8 +1944,9 @@ class CloudStoreService {
     const player = { uuid: user.uuid, username: user.username }
     const plan = this.buildWithdrawPlanForRequest(player, owner, requests)
     const eligibleOwnerUuids = this.withdrawSourceOwners(player, owner).map(source => source.uuid)
-    const shortage = stockOnly
-      ? planShortages({ requests, allocations: plan.allocations, stockOnly: true })
+    const coverage = planShortages({ requests, allocations: plan.allocations, stockOnly: true })
+    const shortage = stockOnly || !coverage.shortages.length
+      ? coverage
       : this.buildShortageCraftPlan(owner, requests, plan.allocations, { eligibleOwnerUuids })
     if (stockOnly) return {
       ownerUuid: owner.uuid,
