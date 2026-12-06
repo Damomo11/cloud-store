@@ -14,6 +14,7 @@ class NetworkTime {
     this.source = ''
     this.lastSyncedAt = 0
     this.lastError = ''
+    this.liveSample = false
     this.timer = null
     this.syncing = null
     this.restore()
@@ -81,6 +82,8 @@ class NetworkTime {
       sources: [...this.sources],
       intervalMs: this.intervalMs,
       lastSyncedAt: this.lastSyncedAt,
+      sampleAgeMs: this.trusted ? Math.max(0, Date.now() - this.lastSyncedAt) : null,
+      sampleState: !this.trusted ? 'unavailable' : (this.liveSample && !this.lastError ? 'synced' : 'cached'),
       lastError: this.lastError
     }
   }
@@ -98,6 +101,7 @@ class NetworkTime {
         const sample = await this.query(source)
         this.offsetMs = sample.networkNow - sample.receivedAt
         this.trusted = true
+        this.liveSample = true
         this.source = source
         this.lastSyncedAt = sample.receivedAt
         this.lastError = ''

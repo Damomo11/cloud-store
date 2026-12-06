@@ -145,6 +145,8 @@ class StoreDb {
         updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
       );
 
+      CREATE INDEX IF NOT EXISTS idx_transactions_owner_id ON transactions (player_uuid, id);
+
       CREATE TABLE IF NOT EXISTS item_name_overrides (
         short_code TEXT PRIMARY KEY,
         item_key TEXT,
@@ -5065,9 +5067,9 @@ class StoreDb {
   // 存入选桶用：每个木桶用了几格，以及这位主人自己的格子（只并能并自己的半堆）。
   listDepositCandidates (ownerUuid = '') {
     const chests = new Map(this.listChests().map(chest => [chest.chestId, { ...chest, usedSlots: 0, ownSlots: [] }]))
-    for (const row of this.db.prepare('SELECT chest_id AS chestId FROM slot_ledger').all()) {
+    for (const row of this.db.prepare('SELECT chest_id AS chestId, COUNT(*) AS usedSlots FROM slot_ledger GROUP BY chest_id').all()) {
       const chest = chests.get(row.chestId)
-      if (chest) chest.usedSlots++
+      if (chest) chest.usedSlots = row.usedSlots
     }
     const owner = String(ownerUuid || '')
     if (owner) {
@@ -5085,9 +5087,9 @@ class StoreDb {
   listDepositCandidatesFor (keys = [], ownerFor = () => '') {
     const wanted = [...new Set((keys || []).filter(Boolean))]
     const chests = new Map(this.listChests().map(chest => [chest.chestId, { ...chest, usedSlots: 0, mergeSlots: [], foreignSameKey: false }]))
-    for (const row of this.db.prepare('SELECT chest_id AS chestId FROM slot_ledger').all()) {
+    for (const row of this.db.prepare('SELECT chest_id AS chestId, COUNT(*) AS usedSlots FROM slot_ledger GROUP BY chest_id').all()) {
       const chest = chests.get(row.chestId)
-      if (chest) chest.usedSlots++
+      if (chest) chest.usedSlots = row.usedSlots
     }
     if (!wanted.length) return [...chests.values()]
     const placeholders = wanted.map(() => '?').join(',')

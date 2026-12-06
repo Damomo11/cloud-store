@@ -288,3 +288,17 @@ test('all receipt formats credit two decimal places consistently in wallets, led
   assert.equal(web.parseTsclCents('12.3'), 1230)
   assert.throws(() => web.parseTsclCents('12.345'))
 })
+
+test('重复读取同名钱包不写库，玩家改名时更新一次并保留余额', t => {
+  const context = createContext()
+  const manager = new SubscriptionManager(context.db, context.config, { disableNetworkTime: true })
+  t.after(() => context.close(manager))
+  manager.adjustBalance('alice', 'Alice', 123)
+  const changes = () => context.db.db.prepare('SELECT total_changes() AS n').get().n
+  const initial = changes()
+  for (let i = 0; i < 3; i++) assert.equal(manager.ensureWallet('alice', 'Alice').balanceCents, 123)
+  assert.equal(changes(), initial)
+  assert.equal(manager.ensureWallet('alice', 'Muyu').username, 'Muyu')
+  assert.equal(changes(), initial + 1)
+  assert.equal(manager.getWallet('alice').balanceCents, 123)
+})

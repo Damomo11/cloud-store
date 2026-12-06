@@ -179,6 +179,7 @@ test('service resyncBarrelForAdmin routes through the exclusive task queue', asy
   const fixture = createFixture()
   let captured = null
   const fakeService = {
+    forceStopWarehouseTasksBeforeSync: async (actor, label) => { assert.equal(actor, 'admin'); assert.equal(label, '网页单桶重读') },
     enqueueTask: async (actor, type, run, options) => {
       captured = { actor, type, options }
       return run(fakeService)

@@ -1,3 +1,4 @@
+const { setImmediate: nextTurn } = require('node:timers/promises')
 const http = require('node:http')
 const https = require('node:https')
 const crypto = require('node:crypto')
@@ -9,6 +10,20 @@ const { signCloudStoreToken } = require('./botPlatformSso')
 const { logLocalError } = require('./localErrorLog')
 const { compactInventory, detailVersion } = require('./inventorySummary')
 const { snapshotConsoleLogs, pushPanelLog, isConsoleLogBufferInstalled } = require('./consoleLogBuffer')
+
+const beijingFormatter = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false
+})
+
+const inboundTransactionTypes = new Set(['deposit', 'web_admin_add', 'web_admin_transfer_in', 'admin_adjust_add', 'warehouse_delete_transfer_in', 'web_admin_mismatch_transfer', 'residual_to_momo', 'withdraw_failed_return', 'withdraw_tpa_timeout', 'withdraw_residual_return', 'withdraw_death_recovery', 'disconnect_recovery_withdraw', 'withdraw_residual_recovery', 'craft_produce'])
+const outboundTransactionTypes = new Set(['withdraw', 'web_admin_subtract', 'web_admin_transfer_out', 'admin_adjust_remove', 'warehouse_delete_transfer_out', 'web_admin_mismatch_transfer_out', 'craft_consume'])
 
 class CloudStoreWebServer {
   constructor (db, config, serviceProvider, botManagerProvider = null, subscriptions = null) {
@@ -79,18 +94,22 @@ class CloudStoreWebServer {
       const session = this.getSession(req, res)
       if (req.method === 'GET' && url.pathname === '/bot-platform') return await this.openBotPlatform(res, session)
       if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/admin')) return this.sendHtml(res, HTML)
+      if (req.method === 'GET' && url.pathname === '/api/tasks/status') {
+        const user = this.requireUser(session)
+        return this.sendJson(res, { ok: true, ownActive: this.activeSnapshot(user) })
+      }
       if (req.method === 'GET' && url.pathname === '/api/me') return this.sendJson(res, this.apiMe(session))
       if (req.method === 'GET' && url.pathname === '/api/inventory') return this.sendJson(res, this.apiInventory(session, url))
       if (req.method === 'POST' && url.pathname === '/api/inventory/query') {
-        const body = await this.readJson(req)
+        const body = await this.readBody(req)
         return this.sendJson(res, this.apiInventoryQuery(session, body))
       }
       if (req.method === 'POST' && url.pathname === '/api/inventory/details') {
-        const body = await this.readJson(req)
+        const body = await this.readBody(req)
         return this.sendJson(res, this.apiInventoryDetails(session, body))
       }
       if (req.method === 'GET' && url.pathname === '/api/online-players') return this.sendJson(res, this.apiOnlinePlayers(session, url))
-      if (req.method === 'GET' && url.pathname === '/api/transactions') return this.sendJson(res, this.apiTransactions(session, url))
+      if (req.method === 'GET' && url.pathname === '/api/transactions') return this.sendJson(res, await this.apiTransactions(session, url))
       if (req.method === 'GET' && url.pathname === '/api/my/organizations') return this.sendJson(res, this.apiMyOrganizations(session))
       if (req.method === 'GET' && url.pathname === '/api/my/aliases') return this.sendJson(res, this.apiMyAliases(session, url))
       if (req.method === 'GET' && url.pathname === '/api/subscriptions') return this.sendJson(res, this.apiSubscriptions(session))
@@ -101,7 +120,7 @@ class CloudStoreWebServer {
       if (req.method === 'GET' && url.pathname === '/api/admin/inventory') return this.sendJson(res, this.apiAdminInventory(session, url))
       if (req.method === 'GET' && url.pathname === '/api/admin/inventory/slots') return this.sendJson(res, this.apiAdminInventorySlots(session, url))
       if (req.method === 'GET' && url.pathname === '/api/admin/mismatches') return this.sendJson(res, this.apiAdminMismatches(session, url))
-      if (req.method === 'GET' && url.pathname === '/api/admin/transactions') return this.sendJson(res, this.apiAdminTransactions(session, url))
+      if (req.method === 'GET' && url.pathname === '/api/admin/transactions') return this.sendJson(res, await this.apiAdminTransactions(session, url))
       if (req.method === 'GET' && url.pathname === '/api/admin/commands') return this.sendJson(res, this.apiAdminCommands(session, url))
       if (req.method === 'GET' && url.pathname === '/api/admin/chests') return this.sendJson(res, this.apiAdminChests(session, url))
       if (req.method === 'GET' && url.pathname === '/api/admin/chest') return this.sendJson(res, this.apiAdminChest(session, url))
@@ -132,14 +151,14 @@ class CloudStoreWebServer {
       }
       if (req.method === 'POST' && url.pathname === '/api/login') {
         const body = await this.readBody(req)
-        return this.sendJson(res, this.apiLogin(session, body, this.clientIp(req)))
+        return this.sendJson(res, this.apiLogin(session, body, this.clientIp(req), res))
       }
       if (req.method === 'POST' && url.pathname === '/api/login/challenge') {
         await this.readBody(req)
-        return this.sendJson(res, this.apiLoginChallengeCreate(session))
+        return this.sendJson(res, this.apiLoginChallengeCreate(session, res))
       }
       if (req.method === 'GET' && url.pathname === '/api/login/challenge') {
-        return this.sendJson(res, this.apiLoginChallengeStatus(session))
+        return this.sendJson(res, this.apiLoginChallengeStatus(session, res))
       }
       if (req.method === 'POST' && url.pathname === '/api/login/challenge/cancel') {
         await this.readBody(req)
@@ -488,7 +507,7 @@ class CloudStoreWebServer {
       ok: true,
       ...inventory,
       quota: { ...entitlement, usedSlots, quotaSlots, usagePercent: quotaSlots > 0 ? Math.round(usedSlots / quotaSlots * 1000) / 10 : 0 },
-      active: this.activeSnapshot()
+      active: this.activeSnapshot(), ownActive: this.activeSnapshot(user)
     }
     const elapsed = Date.now() - startedAt
     if (this.config.debug && elapsed > 100) {
@@ -519,71 +538,13 @@ class CloudStoreWebServer {
     return { ok: true, items: this.db.getWebItemDetails(owner, body.itemKeys).map(row => ({ ...row, detailsVersion: detailVersion(row) })) }
   }
 
-  apiTransactions (session, url) {
+  async apiTransactions (session, url) {
     const user = this.requireUser(session)
     const ownerUuid = url.searchParams.get('owner') || this.db.getEffectiveDefaultOwnerUuid(user.uuid)
-    const page = Math.max(1, Number.parseInt(url.searchParams.get('page'), 10) || 1)
     const pageSize = this.clampLimit(url.searchParams.get('pageSize'), 30, 100)
     if (!ownerUuid) return { ok: true, ownerUuid: '', ownerLabel: '', page: 1, pageSize, total: 0, totalPages: 1, rows: [] }
     this.requireOwnerAccess(user, ownerUuid)
-    const typeQ = String(url.searchParams.get('type') || '').trim().toLowerCase()
-    const operatorQ = String(url.searchParams.get('operator') || '').trim().toLowerCase()
-    const itemQ = String(url.searchParams.get('item') || '').trim().toLowerCase()
-    const statusQ = String(url.searchParams.get('status') || '').trim().toLowerCase()
-    const q = String(url.searchParams.get('q') || '').trim().toLowerCase()
-    const dateFrom = String(url.searchParams.get('dateFrom') || '').trim()
-    const dateTo = String(url.searchParams.get('dateTo') || '').trim()
-    const rows = this.db.db.prepare(`
-      SELECT id, type, status, player_uuid AS playerUuid, username,
-             items_json AS itemsJson, message, bot_id AS botId, bot_name AS botName,
-             created_at AS createdAt
-      FROM transactions WHERE player_uuid = ? ORDER BY id DESC LIMIT 10000
-    `).all(ownerUuid)
-    if (String(url.searchParams.get('view') || '').trim().toLowerCase() === 'summary') {
-      const owners = this.buildTransactionSummary(rows, {
-        ownerFilter: '',
-        itemFilter: itemQ || q,
-        dateFrom,
-        dateTo,
-        onlyOk: statusQ === 'ok'
-      })
-      // 用户视角固定查自己仓库；type/operator 筛选在汇总视图里无意义
-      // （已按存/取分桶），但 item/日期/状态仍生效。
-      return { ok: true, view: 'summary', ownerUuid, ownerLabel: this.db.ownerLabel(ownerUuid), owners }
-    }
-    const transactionItems = this.prepareTransactionItems(rows)
-    const result = []
-    for (const row of rows) {
-      const details = this.transactionDetails(row.message)
-      const operator = this.transactionOperator(row, details)
-      const botOperator = row.botName || row.botId || ''
-      const items = this.decorateTransactionItems(transactionItems.itemsById.get(row.id) || [], transactionItems.contentsByBox)
-      const createdAtLabel = this.formatBeijingTime(row.createdAt)
-      const createdDate = createdAtLabel.slice(0, 10)
-      if (typeQ && !this.textMatches(row.type, typeQ) && !this.textMatches(this.transactionTypeLabel(row.type), typeQ)) continue
-      if (operatorQ && !this.textMatches(operator, operatorQ)) continue
-      if (statusQ && row.status.toLowerCase() !== statusQ) continue
-      if (dateFrom && createdDate < dateFrom) continue
-      if (dateTo && createdDate > dateTo) continue
-      if (itemQ && !items.some(item => this.adminTransactionItemMatches(item, itemQ))) continue
-      if (q && !this.textMatches(row.message, q) && !this.textMatches(operator, q) && !this.textMatches(botOperator, q) && !items.some(item => this.adminTransactionItemMatches(item, q))) continue
-      result.push({
-        ...row,
-        typeLabel: this.transactionTypeLabel(row.type),
-        statusLabel: this.transactionStatusLabel(row.status),
-        ownerLabel: this.db.ownerLabel(row.playerUuid),
-        operator,
-        botOperator,
-        details,
-        messageLabel: this.transactionMessageLabel(row.message),
-        createdAtLabel,
-        items
-      })
-    }
-    const total = result.length
-    const totalPages = Math.max(1, Math.ceil(total / pageSize))
-    const currentPage = Math.min(page, totalPages)
-    return { ok: true, ownerUuid, ownerLabel: this.db.ownerLabel(ownerUuid), page: currentPage, pageSize, total, totalPages, rows: result.slice((currentPage - 1) * pageSize, currentPage * pageSize) }
+    return { ...await this.queryTransactions(url, ownerUuid, user.uuid), ownerUuid, ownerLabel: this.db.ownerLabel(ownerUuid) }
   }
 
   apiMyOrganizations (session) {
@@ -751,7 +712,7 @@ class CloudStoreWebServer {
     this.requireOwnerAccess(user, ownerUuid)
     const service = this.requireService()
     const message = service.startWebDeposit(user, ownerUuid)
-    return { ok: true, message, active: this.activeSnapshot() }
+    return { ok: true, message, active: this.activeSnapshot(), ownActive: this.activeSnapshot(user) }
   }
 
   apiWithdraw (session, body) {
@@ -779,7 +740,7 @@ class CloudStoreWebServer {
     const message = Array.isArray(body.items)
       ? service.startWebWithdrawMany(user, ownerUuid, body.items, targetUsername, { continueWithDeposit: true })
       : service.startWebWithdraw(user, ownerUuid, body.item, body.amount, targetUsername, { continueWithDeposit: true })
-    return { ok: true, message, active: this.activeSnapshot() }
+    return { ok: true, message, active: this.activeSnapshot(), ownActive: this.activeSnapshot(user) }
   }
 
   apiWithdrawPlan (session, body) {
@@ -1042,7 +1003,7 @@ class CloudStoreWebServer {
     throw error
   }
 
-  apiLogin (session, body, ip) {
+  apiLogin (session, body, ip, res) {
     this.assertLoginAllowed(ip)
     const token = String(body.token || '').trim()
     if (!token) throw new Error('请填写登录密码。')
@@ -1054,6 +1015,7 @@ class CloudStoreWebServer {
       throw error
     }
     this.clearLoginFailure(ip)
+    session = this.renewSession(session, res)
     session.user = {
       uuid: user.uuid,
       username: user.username
@@ -1068,9 +1030,10 @@ class CloudStoreWebServer {
     }
   }
 
-  apiLoginChallengeCreate (session) {
+  apiLoginChallengeCreate (session, res) {
     if (session.user) return { ok: true, loggedIn: true, user: this.decorateUser(session.user) }
 
+    if (!session.sid) session = this.renewSession(session, res)
     this.cancelLoginChallengeForSession(session, 'replaced')
     const ttlMs = Number.parseInt(this.config.web?.loginCodeTtlMs, 10) || 2 * 60 * 1000
     const code = this.generateLoginCode()
@@ -1085,6 +1048,7 @@ class CloudStoreWebServer {
       user: null
     }
     this.loginChallenges.set(challenge.id, challenge)
+    session.expiresAt = challenge.expiresAt
     session.loginChallengeId = challenge.id
     return {
       ok: true,
@@ -1096,11 +1060,12 @@ class CloudStoreWebServer {
     }
   }
 
-  apiLoginChallengeStatus (session) {
+  apiLoginChallengeStatus (session, res) {
     const challenge = this.currentLoginChallenge(session)
     if (!challenge) return { ok: true, status: 'none' }
     const status = this.loginChallengeStatus(challenge)
     if (status === 'approved') {
+      session = this.renewSession(session, res)
       session.user = { ...challenge.user }
       session.loggedInAt = Date.now()
       this.persistWebSession(session)
@@ -1109,6 +1074,7 @@ class CloudStoreWebServer {
       return { ok: true, status: 'approved', user: this.decorateUser(session.user), autoRegistrationMessage: this.tryAutoRegisterOnWebLogin(session.user) }
     }
     if (status !== 'pending') {
+      if (!session.user) this.sessions.delete(session.sid)
       this.loginChallenges.delete(challenge.id)
       session.loginChallengeId = null
     }
@@ -1124,6 +1090,7 @@ class CloudStoreWebServer {
 
   apiLoginChallengeCancel (session) {
     this.cancelLoginChallengeForSession(session, 'cancelled')
+    if (!session.user) this.sessions.delete(session.sid)
     return { ok: true }
   }
 
@@ -1146,8 +1113,8 @@ class CloudStoreWebServer {
   loginChallengeStatus (challenge) {
     if (!challenge) return 'none'
     if (challenge.cancelledAt) return 'cancelled'
-    if (challenge.consumedAt && challenge.user) return 'approved'
     if (challenge.expiresAt <= Date.now()) return 'expired'
+    if (challenge.consumedAt && challenge.user) return 'approved'
     return 'pending'
   }
 
@@ -1157,6 +1124,7 @@ class CloudStoreWebServer {
       challenge.cancelledAt = Date.now()
       challenge.cancelReason = reason
     }
+    if (challenge) this.loginChallenges.delete(challenge.id)
     session.loginChallengeId = null
   }
 
@@ -1225,6 +1193,7 @@ class CloudStoreWebServer {
     this.deletePersistedWebSession(session)
     session.user = null
     this.cancelLoginChallengeForSession(session, 'logout')
+    this.sessions.delete(session.sid)
     res.setHeader('Set-Cookie', 'cs_sid=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0')
     this.sendJson(res, { ok: true })
   }
@@ -1934,154 +1903,124 @@ class CloudStoreWebServer {
   // 汇总视图：把一段时间内某人取了什么、存了什么按物品聚合（不按时间排），
   // 前端用图标网格分两栏展示。type 方向以 transactionTypeLabel 的口径为准。
   transactionSummaryDirection (type) {
-    const inflow = new Set(['deposit', 'deposit_session', 'web_admin_add', 'web_admin_transfer_in', 'admin_adjust_add', 'warehouse_delete_transfer_in', 'web_admin_mismatch_transfer', 'residual_to_momo', 'momo_residual_physical_store', 'disconnect_recovery_deposit', 'deposit_residual_recovery', 'withdraw_failed_return', 'withdraw_tpa_timeout', 'withdraw_residual_return', 'withdraw_death_recovery', 'craft_produce'])
-    const outflow = new Set(['withdraw', 'web_admin_subtract', 'web_admin_transfer_out', 'admin_adjust_remove', 'warehouse_delete_transfer_out', 'disconnect_recovery_withdraw', 'withdraw_residual_recovery', 'craft_consume', 'shulker_repack'])
-    if (inflow.has(type)) return 'in'
-    if (outflow.has(type)) return 'out'
+    if (inboundTransactionTypes.has(type)) return 'in'
+    if (outboundTransactionTypes.has(type)) return 'out'
     return ''
-  }
-
-  buildTransactionSummary (rows, { ownerFilter, itemFilter, dateFrom, dateTo, onlyOk }) {
-    // rows: transactions 原始行。先统一 decorate（盒内物品索引一并取好），
-    // 再按玩家分 in/out 两个桶聚合（同 itemKey 数量累加、不按时间排序）。
-    const shulkerBoxes = []
-    const seenBoxKeys = new Set()
-    const prepared = []
-    for (const row of rows) {
-      const decoratedItems = this.decorateTransactionItems(this.parseItemsJson(row.itemsJson))
-      for (const item of decoratedItems) {
-        const key = item.itemKey || ''
-        if (!key || !String(item.itemId || '').endsWith('shulker_box') || seenBoxKeys.has(key)) continue
-        seenBoxKeys.add(key)
-        shulkerBoxes.push(key)
-      }
-      prepared.push({ row, decoratedItems })
-    }
-    const contentsByBox = shulkerBoxes.length ? this.db.getShulkerContentsByBox(shulkerBoxes) : new Map()
-    const itemFilterMatch = item => !itemFilter || this.adminTransactionItemMatches(item, itemFilter)
-
-    const byOwner = new Map()
-    for (const { row, decoratedItems } of prepared) {
-      const createdAtLabel = this.formatBeijingTime(row.createdAt)
-      const createdDate = createdAtLabel.slice(0, 10)
-      if (dateFrom && createdDate < dateFrom) continue
-      if (dateTo && createdDate > dateTo) continue
-      if (onlyOk && String(row.status || '').toLowerCase() !== 'ok') continue
-      const direction = this.transactionSummaryDirection(row.type)
-      if (!direction) continue
-      const ownerLabel = this.db.ownerLabel(row.playerUuid)
-      if (ownerFilter && !this.textMatches(ownerLabel, ownerFilter) && !this.textMatches(row.username, ownerFilter) && !this.textMatches(row.playerUuid, ownerFilter)) continue
-      const key = row.playerUuid || ownerLabel
-      if (!byOwner.has(key)) byOwner.set(key, { playerUuid: row.playerUuid, ownerLabel, username: row.username, in: new Map(), out: new Map() })
-      const owner = byOwner.get(key)
-      const bucket = direction === 'in' ? owner.in : owner.out
-      for (const item of decoratedItems) {
-        if (!itemFilterMatch(item)) continue
-        const amount = Number(item.amount || 0)
-        if (amount <= 0) continue
-        const existing = bucket.get(item.itemKey)
-        if (existing) {
-          existing.amount += amount
-          continue
-        }
-        const entry = { ...item, amount }
-        if (String(item.itemId || '').endsWith('shulker_box') && contentsByBox.has(item.itemKey)) {
-          entry.shulkerContents = (contentsByBox.get(item.itemKey) || []).map(content => ({
-            ...this.adminItem(content),
-            amount: Number(content.amount || 0),
-            slotCount: Number(content.slotCount || 0)
-          }))
-        }
-        bucket.set(item.itemKey, entry)
-      }
-    }
-
-    const decorateBucket = map => [...map.values()].sort((a, b) => String(a.displayName || '').localeCompare(String(b.displayName || ''), undefined, { sensitivity: 'base' }))
-    return [...byOwner.values()]
-      .sort((a, b) => String(a.ownerLabel || '').localeCompare(String(b.ownerLabel || ''), 'zh-CN'))
-      .map(owner => ({
-        ownerLabel: owner.ownerLabel,
-        username: owner.username,
-        in: decorateBucket(owner.in),
-        out: decorateBucket(owner.out)
-      }))
   }
 
   apiAdminTransactions (session, url) {
     this.requireAdmin(session)
-    const q = String(url.searchParams.get('q') || '').trim().toLowerCase()
-    const typeQ = String(url.searchParams.get('type') || '').trim().toLowerCase()
-    const operatorQ = String(url.searchParams.get('operator') || '').trim().toLowerCase()
-    const statusQ = String(url.searchParams.get('status') || '').trim().toLowerCase()
-    const ownerQ = String(url.searchParams.get('owner') || '').trim().toLowerCase()
-    const itemQ = String(url.searchParams.get('item') || '').trim().toLowerCase()
-    const dateFrom = String(url.searchParams.get('dateFrom') || '').trim()
-    const dateTo = String(url.searchParams.get('dateTo') || '').trim()
-    const page = Math.max(1, Number.parseInt(url.searchParams.get('page'), 10) || 1)
-    const pageSize = this.clampLimit(url.searchParams.get('pageSize'), 30, 100)
-    const fetchLimit = 10000
-    const rows = this.db.db.prepare(`
-      SELECT id, type, status, player_uuid AS playerUuid, username,
-             items_json AS itemsJson, message, bot_id AS botId, bot_name AS botName,
-             created_at AS createdAt
-      FROM transactions
-      ORDER BY id DESC
-      LIMIT ?
-    `).all(fetchLimit)
-    const transactionItems = this.prepareTransactionItems(rows)
+    return this.queryTransactions(url)
+  }
 
-    if (String(url.searchParams.get('view') || '').trim().toLowerCase() === 'summary') {
-      const owners = this.buildTransactionSummary(rows, {
-        ownerFilter: ownerQ || q,
-        itemFilter: itemQ,
-        dateFrom,
-        dateTo,
-        onlyOk: statusQ === 'ok'
-      })
-      return { ok: true, view: 'summary', owners }
-    }
-
-    const result = []
-    for (const row of rows) {
-      const ownerLabel = this.db.ownerLabel(row.playerUuid)
-      const decoratedItems = this.decorateTransactionItems(transactionItems.itemsById.get(row.id) || [], transactionItems.contentsByBox)
-      const details = this.transactionDetails(row.message)
-      const operator = this.transactionOperator(row, details)
-      const botOperator = row.botName || row.botId || ''
-      const createdAtLabel = this.formatBeijingTime(row.createdAt)
-      const createdDate = createdAtLabel.slice(0, 10)
-      if (typeQ && !this.textMatches(row.type, typeQ) && !this.textMatches(this.transactionTypeLabel(row.type), typeQ)) continue
-      if (operatorQ && !this.textMatches(operator, operatorQ)) continue
-      if (statusQ && row.status.toLowerCase() !== statusQ) continue
-      if (ownerQ && !this.textMatches(ownerLabel, ownerQ) && !this.textMatches(row.username, ownerQ) && !this.textMatches(row.playerUuid, ownerQ)) continue
-      if (dateFrom && createdDate < dateFrom) continue
-      if (dateTo && createdDate > dateTo) continue
-      if (itemQ && !decoratedItems.some(item => this.adminTransactionItemMatches(item, itemQ))) continue
-      if (q && !this.textMatches(ownerLabel, q) && !this.textMatches(operator, q) && !this.textMatches(botOperator, q) && !this.textMatches(row.username, q) && !this.textMatches(row.type, q) && !this.textMatches(row.message, q) && !decoratedItems.some(item => this.adminTransactionItemMatches(item, q))) continue
-      result.push({
-        id: row.id,
-        type: row.type,
-        typeLabel: this.transactionTypeLabel(row.type),
-        status: row.status,
-        statusLabel: this.transactionStatusLabel(row.status),
-        playerUuid: row.playerUuid,
-        username: row.username,
-        ownerLabel,
-        operator,
-        botOperator,
-        message: row.message,
-        messageLabel: this.transactionMessageLabel(row.message),
-        createdAt: row.createdAt,
-        createdAtLabel,
-        details,
-        items: decoratedItems
+  async queryTransactions (url, ownerUuid = '', playerUuid = '') {
+    const param = key => String(url.searchParams.get(key) || '').trim().toLowerCase()
+    const summary = param('view') === 'summary'
+    const page = Math.max(1, Number.parseInt(param('page'), 10) || 1)
+    const pageSize = this.clampLimit(param('pageSize'), 30, 100)
+    const q = param('q')
+    const type = param('type')
+    const operatorFilter = param('operator')
+    const ownerFilter = ownerUuid ? '' : param('owner')
+    const itemFilter = param('item')
+    const where = []
+    const args = []
+    if (ownerUuid) { where.push('t.player_uuid = ?'); args.push(ownerUuid) }
+    if (param('status')) { where.push('t.status = ? COLLATE NOCASE'); args.push(param('status')) }
+    if (param('dateFrom')) { where.push("date(t.created_at, '+8 hours') >= ?"); args.push(param('dateFrom')) }
+    if (param('dateTo')) { where.push("date(t.created_at, '+8 hours') <= ?"); args.push(param('dateTo')) }
+    if (summary) where.push("t.status IN ('ok', 'partial')")
+    const criteria = where.length ? ' WHERE ' + where.join(' AND ') : ''
+    const select = `SELECT t.id, t.type, t.status, t.player_uuid AS playerUuid, t.username,
+      t.items_json AS itemsJson, t.message, t.bot_id AS botId, t.bot_name AS botName, t.created_at AS createdAt,
+      CASE WHEN t.player_uuid = ? THEN 'momo'
+           WHEN substr(t.player_uuid, 1, 6) = 'vault:' THEN COALESCE('仓库:' || v.name, t.player_uuid)
+           WHEN substr(t.player_uuid, 1, 5) = 'name:' THEN substr(t.player_uuid, 6)
+           ELSE COALESCE(p.username, t.player_uuid) END AS ownerLabel
+      FROM transactions t LEFT JOIN players p ON p.uuid = t.player_uuid
+      LEFT JOIN custom_warehouses v ON t.player_uuid LIKE 'vault:%' AND v.name_lower = substr(t.player_uuid, 7)`
+    const queryArgs = [this.db.momoOwner, ...args]
+    const hasTextFilter = Boolean(q || type || operatorFilter || itemFilter || ownerFilter)
+    const itemsForPage = rows => {
+      const prepared = this.prepareTransactionItems(rows, playerUuid)
+      return rows.map(row => {
+        const details = this.transactionDetails(row.message)
+        return { ...this.decorateTransaction(row), details, operator: this.transactionOperator(row, details),
+          botOperator: row.botName || row.botId || '',
+          items: this.decorateTransactionItems(prepared.itemsById.get(row.id), prepared.contentsByBox, prepared.aliases) }
       })
     }
-    const total = result.length
-    const totalPages = Math.max(1, Math.ceil(total / pageSize))
-    const currentPage = Math.min(page, totalPages)
-    const offset = (currentPage - 1) * pageSize
-    return { ok: true, page: currentPage, pageSize, total, totalPages, rows: result.slice(offset, offset + pageSize) }
+    const pageInfo = total => {
+      const totalPages = Math.max(1, Math.ceil(total / pageSize))
+      return { ok: true, total, totalPages, pageSize, page: Math.min(page, totalPages) }
+    }
+    if (!summary && !hasTextFilter) {
+      const { total } = this.db.db.prepare('SELECT COUNT(*) AS total FROM transactions t' + criteria).get(...args)
+      const result = pageInfo(total)
+      const rows = this.db.db.prepare(select + criteria + ' ORDER BY t.id DESC LIMIT ? OFFSET ?')
+        .all(...queryArgs, pageSize, (result.page - 1) * pageSize)
+      return { ...result, rows: itemsForPage(rows) }
+    }
+
+    // 文本可命中盒内物品和本地化名称，分块遍历完整筛选范围，只保留请求页和末页。
+    const scan = this.db.db.prepare(select + criteria + (where.length ? ' AND' : ' WHERE') + ' t.id < ? ORDER BY t.id DESC LIMIT 256')
+    const owners = new Map()
+    let cursor = Number.MAX_SAFE_INTEGER
+    let total = 0
+    let lastPage = []
+    let selected = []
+    const matches = (values, query) => values.some(value => this.textMatches(value, query))
+    while (true) {
+      const rows = scan.all(...queryArgs, cursor)
+      if (!rows.length) break
+      cursor = rows.at(-1).id
+      const prepared = this.prepareTransactionItems(rows, playerUuid)
+      for (const row of rows) {
+        const direction = summary && this.transactionSummaryDirection(row.type)
+        if (summary && !direction) continue
+        if (ownerFilter && !matches([row.ownerLabel, row.username, row.playerUuid], ownerFilter)) continue
+        if (type && !matches([row.type, this.transactionTypeLabel(row.type)], type)) continue
+        const details = this.transactionDetails(row.message)
+        const operator = this.transactionOperator(row, details)
+        if (operatorFilter && !this.textMatches(operator, operatorFilter)) continue
+        const items = this.decorateTransactionItems(prepared.itemsById.get(row.id), prepared.contentsByBox, prepared.aliases)
+        const itemMatches = (item, query) => this.adminTransactionItemMatches(item, query)
+        if (itemFilter && !items.some(item => itemMatches(item, itemFilter))) continue
+        const botOperator = row.botName || row.botId || ''
+        const fields = [row.message, operator, botOperator]
+        if (!ownerUuid) fields.push(row.ownerLabel, row.username, row.type)
+        const matchItemQ = Boolean(q && !matches(fields, q))
+        if (matchItemQ && !items.some(item => itemMatches(item, q))) continue
+        if (summary) {
+          let owner = owners.get(row.playerUuid)
+          if (!owner) {
+            owner = { ownerLabel: row.ownerLabel, username: row.username, in: new Map(), out: new Map() }
+            owners.set(row.playerUuid, owner)
+          }
+          for (const item of items) {
+            if (!(item.amount > 0) || (itemFilter && !itemMatches(item, itemFilter)) || (matchItemQ && !itemMatches(item, q))) continue
+            const previous = owner[direction].get(item.itemKey)
+            if (previous) previous.amount += item.amount
+            else owner[direction].set(item.itemKey, item)
+          }
+          continue
+        }
+        if (total % pageSize === 0) lastPage = []
+        lastPage.push({ ...row, items, details, operator, botOperator })
+        if (Math.floor(total / pageSize) + 1 === page) selected = lastPage
+        total++
+      }
+      if (rows.length < 256) break
+      await nextTurn()
+    }
+    if (summary) {
+      const sortedItems = bucket => [...bucket.values()].sort((a, b) => a.displayName.localeCompare(b.displayName))
+      return { ok: true, view: 'summary', owners: [...owners.values()]
+        .sort((a, b) => a.ownerLabel.localeCompare(b.ownerLabel, 'zh-CN'))
+        .map(owner => ({ ...owner, in: sortedItems(owner.in), out: sortedItems(owner.out) })) }
+    }
+    const result = pageInfo(total)
+    return { ...result, rows: (page === result.page ? selected : lastPage).map(row => this.decorateTransaction(row)) }
   }
 
   apiAdminCommands (session, url) {
@@ -3008,8 +2947,9 @@ class CloudStoreWebServer {
     return contents.some(content => this.adminItemMatches(content, query))
   }
 
-  prepareTransactionItems (rows) {
+  prepareTransactionItems (rows, playerUuid = '') {
     const itemsById = new Map()
+    const keys = new Set()
     const shulkerKeys = new Set()
     for (const row of rows || []) {
       const items = this.parseItemsJson(row.itemsJson)
@@ -3017,18 +2957,19 @@ class CloudStoreWebServer {
       for (const item of items) {
         const itemKey = item.itemKey || item.item_key || ''
         const itemId = item.itemId || item.item_id || ''
+        if (itemKey) keys.add(itemKey)
         if (itemKey && String(itemId).endsWith('shulker_box')) shulkerKeys.add(itemKey)
       }
     }
-    return {
-      itemsById,
-      contentsByBox: this.db.getShulkerContentsByBox([...shulkerKeys])
-    }
+    const contentsByBox = this.db.getShulkerContentsByBox([...shulkerKeys])
+    for (const rows of contentsByBox.values()) for (const row of rows) keys.add(row.itemKey)
+    return { itemsById, contentsByBox, aliases: this.db.getGlobalAliasesForItems([...keys], playerUuid) }
   }
 
-  decorateTransactionItems (items, prefetchedContents = null) {
+  decorateTransactionItems (items, prefetchedContents = null, aliases = new Map()) {
     const decorated = (items || []).map(item => ({
       ...this.adminItem(item),
+      globalAliases: aliases.get(item.itemKey || item.item_key) || [],
       amount: Number(item.amount || 0)
     }))
     const shulkerKeys = [...new Set(decorated
@@ -3039,6 +2980,7 @@ class CloudStoreWebServer {
       ...item,
       shulkerContents: (contentsByBox.get(item.itemKey) || []).map(content => ({
         ...this.adminItem(content),
+        globalAliases: aliases.get(content.itemKey) || [],
         amount: Number(content.amount || 0),
         slotCount: Number(content.slotCount || 0)
       }))
@@ -3088,16 +3030,7 @@ class CloudStoreWebServer {
     const text = String(value).trim()
     const date = new Date(/[zZ]|[+-]\d\d:?\d\d$/.test(text) ? text : `${text.replace(' ', 'T')}Z`)
     if (Number.isNaN(date.getTime())) return text
-    const parts = new Intl.DateTimeFormat('zh-CN', {
-      timeZone: 'Asia/Shanghai',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hour12: false
-    }).formatToParts(date).reduce((result, part) => {
+    const parts = beijingFormatter.formatToParts(date).reduce((result, part) => {
       if (part.type !== 'literal') result[part.type] = part.value
       return result
     }, {})
@@ -3354,6 +3287,7 @@ class CloudStoreWebServer {
 
     if (session && this.isWebSessionExpired(session)) {
       this.sessions.delete(sid)
+      this.cancelLoginChallengeForSession(session, 'expired')
       session = null
     }
 
@@ -3362,16 +3296,29 @@ class CloudStoreWebServer {
       if (session) this.sessions.set(sid, session)
     }
 
-    if (!sid || !session) {
-      sid = crypto.randomBytes(18).toString('hex')
-      session = { sid, createdAt: Date.now(), lastSeenAt: Date.now(), expiresAt: Date.now() + this.webSessionTtlMs(), user: null }
-      this.sessions.set(sid, session)
-    }
+    if (!session) return { user: null }
     const now = Date.now()
     session.lastSeenAt = now
-    session.expiresAt = now + this.webSessionTtlMs()
-    this.setSessionCookie(res, sid)
-    if (session.user && now - Number(session.lastPersistedAt || 0) > 60 * 1000) this.persistWebSession(session)
+    if (session.user) {
+      session.expiresAt = now + this.webSessionTtlMs()
+      this.setSessionCookie(res, sid)
+      if (now - Number(session.lastPersistedAt || 0) > 60000) this.persistWebSession(session)
+    }
+    return session
+  }
+
+  renewSession (previous, res) {
+    if (previous.sid) {
+      this.deletePersistedWebSession(previous)
+      this.sessions.delete(previous.sid)
+      this.cancelLoginChallengeForSession(previous, 'replaced')
+      previous.user = null
+    }
+    const now = Date.now()
+    const session = { sid: crypto.randomBytes(18).toString('hex'), user: null,
+      createdAt: now, lastSeenAt: now, expiresAt: now + this.webSessionTtlMs() }
+    this.sessions.set(session.sid, session)
+    if (res) this.setSessionCookie(res, session.sid)
     return session
   }
 
@@ -3445,6 +3392,9 @@ class CloudStoreWebServer {
     if (now - this.lastSessionCleanupAt < 10 * 60 * 1000) return
     this.lastSessionCleanupAt = now
     this.db.db.prepare('DELETE FROM web_sessions WHERE expires_at <= ?').run(now)
+    for (const [id, challenge] of this.loginChallenges) {
+      if (challenge.expiresAt <= now) this.loginChallenges.delete(id)
+    }
     for (const [sid, session] of this.sessions) {
       if (this.isWebSessionExpired(session)) this.sessions.delete(sid)
     }
@@ -3485,7 +3435,9 @@ class CloudStoreWebServer {
         const text = Buffer.concat(chunks).toString('utf8')
         if (!text) return resolve({})
         try {
-          resolve(JSON.parse(text))
+          const value = JSON.parse(text)
+          if (!value || typeof value !== 'object' || Array.isArray(value)) return reject(new Error('请求体必须是 JSON 对象。'))
+          resolve(value)
         } catch {
           reject(new Error('请求体必须是 JSON。'))
         }
@@ -4906,14 +4858,22 @@ const HTML = `<!doctype html>
       const target = active.targetUsername && active.targetUsername !== active.username ? '，目标 ' + active.targetUsername : '';
       el.textContent = (active.message || '任务进行中') + '：' + active.username + target;
       if (!state.activePoll) {
-        state.activePoll = setInterval(async () => {
-          try {
-            const data = await api('/api/me');
-            updateActiveStatus(data.active);
-          } catch {}
-        }, 1000);
+        state.activePoll = setInterval(refreshOwnTask, 1000);
       }
     }
+
+    let pollingTask = false;
+    async function refreshOwnTask() {
+      if (!state.user || document.hidden || pollingTask) return;
+      pollingTask = true;
+      try {
+        const data = await api('/api/tasks/status');
+        const finished = state.activePoll && !data.ownActive;
+        updateActiveStatus(data.ownActive);
+        if (finished && state.owner) await loadInventory({ force: true });
+      } catch {} finally { pollingTask = false; }
+    }
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshOwnTask(); });
 
     function updateBotNameLabels(botName) {
       for (const el of document.querySelectorAll('.help-bot')) {
@@ -4946,6 +4906,7 @@ const HTML = `<!doctype html>
       $('adminLink').classList.toggle('hidden', !state.user.isAdmin);
       $('warehouseAdminLink').classList.toggle('hidden', !state.user.isWarehouseAdmin);
       renderOwners();
+      updateActiveStatus(data.ownActive);
       renderSidebarSubscription();
       if (data.autoRegistrationMessage) toast(data.autoRegistrationMessage);
       await loadInventory();
@@ -5144,7 +5105,7 @@ const HTML = `<!doctype html>
       const data = await api('/api/subscriptions');
       state.subscriptionData = data;
       $('subscriptionBalance').textContent = money(data.wallet?.balanceCents) + ' TSLC';
-      $('subscriptionTimeStatus').textContent = data.time?.trusted ? '网络时间已同步 · ' + dateTime(data.time.now) : '网络时间未同步，购买与自动注册暂停';
+      $('subscriptionTimeStatus').textContent = data.time?.trusted ? (data.time.sampleState === 'cached' ? '使用上次校时 · ' : '网络时间已同步 · ') + dateTime(data.time.now) : '网络时间未同步，购买与自动注册暂停';
       $('subscriptionTopupBots').textContent = data.onlineBots?.length ? '在线收款 Bot：' + data.onlineBots.join('、') : '当前没有在线收款 Bot';
       $('personalSubscriptionStatus').textContent = subscriptionStatusText(data.personal);
       $('personalSubscriptionStatus').classList.toggle('active', data.personal?.status === 'active');
@@ -5196,7 +5157,7 @@ const HTML = `<!doctype html>
       state.items = data.items || [];
       state.lastInventoryStats = data.stats || null;
       state.bulkItems = flattenBulkItems(state.items);
-      updateActiveStatus(data.active);
+      updateActiveStatus(data.ownActive);
       state.selected.clear();
       renderLitematicPlan(null);
       updateInventoryHeroStats();
@@ -6656,8 +6617,8 @@ const HTML = `<!doctype html>
       const shulkerChests = rows.filter(row => Number(row.shulkerAmount || 0) > 0).length
       renderStats('adminChestStats', {
         '木桶数': rows.length,
-        '物品总数': num(totalAmount),
-        '已用格数': num(totalSlots),
+        '物品总数': totalAmount,
+        '已用格数': totalSlots,
         '含潜影盒桶数': shulkerChests
       })
       const stats = $('adminChestStats')
@@ -7075,7 +7036,7 @@ const HTML = `<!doctype html>
       state.adminLogPaused = false;
       $('adminLogPause').textContent = '暂停刷新';
       state.adminLogTimer = setInterval(() => {
-        if (state.adminLogPaused) return;
+        if (state.adminLogPaused || document.hidden) return;
         loadAdminConsoleLogs(false).catch(() => {});
       }, 3000);
     }
@@ -7204,7 +7165,7 @@ const HTML = `<!doctype html>
         '<textarea data-plan-features placeholder="每行一条权益">' + esc((plan.features || []).join('\\n')) + '</textarea><button class="primary" data-plan-save>保存此套餐</button></div>'
       ).join('');
       $('adminSubscriptionTime').textContent = data.time?.trusted
-        ? '网络时间：' + dateTime(data.time.now) + ' · 来源 ' + data.time.source + ' · 偏差 ' + data.time.offsetMs + 'ms · 上次同步 ' + dateTime(data.time.lastSyncedAt)
+        ? (data.time.sampleState === 'cached' ? '使用上次校时：' : '网络时间：') + dateTime(data.time.now) + ' · 来源 ' + data.time.source + ' · 偏差 ' + data.time.offsetMs + 'ms · 上次同步 ' + dateTime(data.time.lastSyncedAt)
         : '网络时间未同步：' + (data.time?.lastError || '等待同步');
       renderTable('adminIdentityConflicts', ['时间', '用户名', '临时账户', '冲突 UUID'], (data.identityConflicts || []).map(row => '<tr><td>' + esc(dateTime(row.createdAtMs)) + '</td><td>' + esc(row.username) + '</td><td>' + esc(row.ghostUuid) + '</td><td class="wrap">' + esc(row.realUuid) + '</td></tr>'), '没有用户名合并异常。');
       const conflicts = data.playerIdentityConflicts || [];
@@ -7295,7 +7256,7 @@ const HTML = `<!doctype html>
       $('adminLogs').classList.toggle('hidden', tab !== 'logs');
       loadAdminCurrent().catch(error => toast(error.message));
       if (state.adminBotsTimer) { clearInterval(state.adminBotsTimer); state.adminBotsTimer = null; }
-      if (tab === 'bots') state.adminBotsTimer = setInterval(() => loadAdminBots().catch(() => {}), 2000);
+      if (tab === 'bots') state.adminBotsTimer = setInterval(() => { if (!document.hidden) loadAdminBots().catch(() => {}); }, 2000);
       if (tab !== 'logs') stopAdminLogPolling(); else startAdminLogPolling();
     }
 
@@ -7629,7 +7590,7 @@ const HTML = `<!doctype html>
         await runWebAction(async () => {
           const data = await post('/api/action/withdraw', { ownerUuid: state.owner, items, targetUsername: $('targetPlayer').value.trim() || state.user.username });
           toast(data.message);
-          updateActiveStatus(data.active);
+          updateActiveStatus(data.ownActive);
         });
       } catch (error) { toast(error.message); }
     });
@@ -7638,7 +7599,7 @@ const HTML = `<!doctype html>
         await runWebAction(async () => {
           const data = await post('/api/action/deposit', { ownerUuid: state.owner });
           toast(data.message);
-          updateActiveStatus(data.active);
+          updateActiveStatus(data.ownActive);
         });
       } catch (error) { toast(error.message); }
     });

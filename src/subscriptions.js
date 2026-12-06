@@ -440,6 +440,7 @@ class SubscriptionManager {
       INSERT INTO wallet_accounts (player_uuid, username, balance_cents)
       VALUES (?, ?, 0)
       ON CONFLICT(player_uuid) DO UPDATE SET username = excluded.username, updated_at = CURRENT_TIMESTAMP
+      WHERE wallet_accounts.username IS NOT excluded.username
     `).run(playerUuid, username)
     return this.getWallet(playerUuid, username)
   }
@@ -759,7 +760,7 @@ class SubscriptionManager {
     if (this.db.getCustomWarehouse(clean)) throw new Error(`仓库名已存在：${clean}`)
     const max = Number(this.getSettings().maxCustomWarehousesPerPlayer)
     const count = this.db.countWarehousesCreatedBy(user.uuid)
-    if (max >= 0 && count >= max) throw new Error(`每位玩家最多创建 ${max} 个组织仓库。`)
+    if (max >= 0 && count >= max) throw new Error(`网页自助创建上限为每人 ${max} 个组织仓库。`)
     this.db.createCustomWarehouse(clean, user.uuid, user.username)
     return this.db.getCustomWarehouse(clean)
   }
