@@ -4,24 +4,8 @@ const assert = require('node:assert/strict')
 const { fixture, item, row } = require('./helpers/packing-server')
 const Warehouse = require('../src/warehouse')
 
-function ownedFixture (options) {
-  const f = fixture(options)
-  const chests = f.db.listChests()
-  for (const balance of f.db.getOwnerBalances('alice')) f.db.adjustBalance('alice', balance.itemKey, -balance.amount)
-  f.db.removeChests(chests.map(chest => chest.chestId))
-  for (const chest of chests) {
-    const slots = f.barrels.get(chest.chestId)
-    f.barrels.delete(chest.chestId)
-    const chestId = `${chest.x},${chest.y},${chest.z}`
-    f.barrels.set(chestId, slots)
-    f.db.upsertChest({ ...chest, chestId })
-    f.db.replaceChestSlots(chestId, slots.flatMap((value, slot) => value ? [{ ...f.catalog.fromPrismarineItem(value), slot }] : []), { owner: 'alice', cause: 'deposit' })
-  }
-  return f
-}
-
 test('slot-ledger packing lands one owned product and debits inputs only on take', async t => {
-  const f = ownedFixture(); t.after(() => f.close())
+  const f = fixture(); t.after(() => f.close())
   const result = await f.controller().run(f.request)
   assert.equal(result.status, 'completed')
   assert.equal(f.db.getBalance('alice', result.batches[0].product.itemKey), 1)
@@ -29,7 +13,7 @@ test('slot-ledger packing lands one owned product and debits inputs only on take
 })
 
 for (const mode of ['lost', 'overdrawn']) test(`slot-ledger withdrawal rejects ${mode} evidence without contextual writes`, async t => {
-  const f = ownedFixture(); t.after(() => f.close())
+  const f = fixture(); t.after(() => f.close())
   const storage = f.controller().storage
   const snapshot = await storage.read('0,64,0', () => {}, false)
   const stone = f.request.items[0]
@@ -45,7 +29,7 @@ for (const mode of ['lost', 'overdrawn']) test(`slot-ledger withdrawal rejects $
 })
 
 test('slot-ledger return rejects unrelated gains without crediting any snapshot', async t => {
-  const f = ownedFixture({ refuseReturn: true }); t.after(() => f.close())
+  const f = fixture({ refuseReturn: true }); t.after(() => f.close())
   const controller = f.controller()
   await assert.rejects(controller.run(f.request))
   const operation = controller.ledger.pending('bot-a')[0]
@@ -59,7 +43,7 @@ test('slot-ledger return rejects unrelated gains without crediting any snapshot'
 })
 
 test('slot-ledger packing refuses an unsafe fallback when owner-aware routing has no destination', async t => {
-  const f = ownedFixture(); t.after(() => f.close())
+  const f = fixture(); t.after(() => f.close())
   const stone = { ...row(item('stone', 3)), amount: 3 }
   f.player.updateSlot(9, item('stone', 3)); f.sync()
   f.warehouse.nextDepositChest = () => null
@@ -69,7 +53,7 @@ test('slot-ledger packing refuses an unsafe fallback when owner-aware routing ha
 })
 
 test('slot-ledger packing baselines only the optimized covering source subset', async t => {
-  const f = ownedFixture(); t.after(() => f.close())
+  const f = fixture(); t.after(() => f.close())
   for (const [chestId, owner] of [['2,64,0', 'alice'], ['3,64,0', 'bob']]) {
     const contents = item('stone', 5)
     f.db.upsertChest({ chestId, x: Number(chestId[0]), y: 64, z: 0, blockName: 'barrel' })
@@ -89,7 +73,7 @@ test('slot-ledger packing baselines only the optimized covering source subset', 
 })
 
 test('slot-ledger saved return never shift-merges a foreign same-key stack', async t => {
-  const f = ownedFixture(); t.after(() => f.close())
+  const f = fixture(); t.after(() => f.close())
   const chestId = '2,64,0'
   const foreign = item('stone', 60)
   const material = row(item('stone', 3))
@@ -111,24 +95,24 @@ test('slot-ledger saved return never shift-merges a foreign same-key stack', asy
 
 test('packing source whitelist rejects malformed or non-strict use before opening any barrel', async t => {
   const f = fixture(); t.after(() => f.close())
-  for (const options of [{ packingSourceChestIds: ['source'] }, { requireServerEvidence: true, packingSourceChestIds: [] },
-    { requireServerEvidence: true, packingSourceChestIds: ['unknown'] }, { requireServerEvidence: true, packingSourceChestIds: ['source', 'source'] }]) {
+  for (const options of [{ packingSourceChestIds: ['0,64,0'] }, { requireServerEvidence: true, packingSourceChestIds: [] },
+    { requireServerEvidence: true, packingSourceChestIds: ['unknown'] }, { requireServerEvidence: true, packingSourceChestIds: ['0,64,0', '0,64,0'] }]) {
     await assert.rejects(Warehouse.prototype.withdrawAllocationsLocked.call(f.warehouse, [], options), /packing/i)
   }
   assert.equal(f.calls.length, 0)
 })
 test('real warehouse restricts packing source attempts, ordinary callers retain all known groups', async t => {
   const f = fixture(); t.after(() => f.close())
-  f.addChest('extra', [item('stone', 10)])
+  f.addChest('2,64,0', [item('stone', 10)], 'alice')
   f.warehouse.tryWithdrawExactFrom = async () => 0
   f.warehouse.verifyCraftContainer = async () => {}
   f.warehouse.inventoryFreeCapacityForItem = () => 64
-  const allocation = [f.db.getItemByKey(f.request.items[0].itemKey)].map(row => ({ ...row, amount: 30 }))
-  await Warehouse.prototype.withdrawAllocationsLocked.call(f.warehouse, allocation, { requireServerEvidence: true, packingSourceChestIds: ['source'] })
-  assert.deepEqual(f.calls, ['source'])
+  const allocation = [f.db.getItemByKey(f.request.items[0].itemKey)].map(row => ({ ...row, ownerUuid: 'alice', amount: 30 }))
+  await Warehouse.prototype.withdrawAllocationsLocked.call(f.warehouse, allocation, { requireServerEvidence: true, packingSourceChestIds: ['0,64,0'] })
+  assert.deepEqual(f.calls, ['0,64,0'])
   f.calls.length = 0
   await Warehouse.prototype.withdrawAllocationsLocked.call(f.warehouse, allocation)
-  assert.deepEqual(f.calls, ['source', 'extra'])
+  assert.deepEqual(f.calls, ['0,64,0', '2,64,0'])
 })
 
 test('storage strict player close rejects hidden zero-count cursor metadata before reservation', async t => {
@@ -163,7 +147,7 @@ for (const delayed of [false, true]) test(`packing read cannot persist a full sn
     return window
   }
   const before = f.db.listChestSlots()
-  await assert.rejects(f.controller().storage.read('source', () => {}))
+  await assert.rejects(f.controller().storage.read('0,64,0', () => {}))
   assert.deepEqual(f.db.listChestSlots(), before)
 })
 
@@ -180,7 +164,47 @@ test('packing read derives records from the latest full packet across the openin
     }))
     return window
   }
-  const result = await f.controller().storage.read('source', () => {})
+  const result = await f.controller().storage.read('0,64,0', () => {})
   assert.equal(result.slots.find(value => value.slot === 0).itemId, 'minecraft:dirt')
   assert.equal(result.slots.find(value => value.slot === 0).amount, 3)
+})
+
+test('packing return waits for a foreign slot before reading or clicking its destination', async t => {
+  const f = fixture()
+  t.after(() => f.close())
+  const id = '1,64,0'
+  const material = row(item('stone', 3))
+  f.player.updateSlot(9, item('stone', 3))
+  f.sync()
+  const other = new Warehouse({ username: 'other' }, f.db, f.catalog, f.warehouse.config, null, f.warehouse.warehouseState)
+  other.leaseBarrelSlots(id, [0])
+  const operation = { id: 'packing:return', owner: f.owner, data: { held: [material],
+    returnIntent: { chests: [{ chestId: id, before: [] }], returned: [material] } } }
+  const ledger = { checkpoint: (id, phase, data) => ({ id, phase, data }) }
+  const storage = f.controller().storage
+  await assert.rejects(storage.store(operation, ledger, () => {}), /占用/)
+  assert.deepEqual(f.calls, [])
+  assert.equal(f.shifts, 0)
+  other.releaseBarrelSlots(id)
+  assert.equal((await storage.store(operation, ledger, () => {})).phase, 'stored')
+  assert.equal(f.db.listSlotsForItemKey(material.itemKey, 'alice').find(slot => slot.chestId === id)?.amount, 3)
+})
+
+test('packing proof leaves another bot’s unconfirmed receipt and balance intact', async t => {
+  const f = fixture()
+  t.after(() => f.close())
+  const id = '0,64,0'
+  const storage = f.controller().storage
+  const baseline = await storage.read(id, () => {}, false)
+  const stone = f.request.items[0]
+  f.db.markSlotLedgerPending(id, { cause: 'withdraw', takeKeys: [stone.itemKey] }, 'other')
+  f.barrels.get(id)[0].count -= 1
+  f.player.updateSlot(9, item('stone', 1))
+  f.sync()
+  const op = { owner: f.owner, plan: { boxes: [{ inputs: [stone], box: row(item('blue_shulker_box')) }] },
+    data: { batchIndex: 0, withdrawalIntent: { chests: [{ chestId: id, before: baseline.items }] } } }
+  const before = f.db.getBalance('alice', stone.itemKey)
+  await assert.rejects(storage.withdrawal(op, () => {}), /待复核/)
+  assert.equal(f.db.getBalance('alice', stone.itemKey), before)
+  assert.equal(f.db.listSlotLedgerPending()[0].botId, 'other')
 })

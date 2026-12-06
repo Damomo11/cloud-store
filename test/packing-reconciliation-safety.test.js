@@ -40,15 +40,17 @@ for (const returned of [false, true]) {
     await assert.rejects(controller.run(f.request))
     const before = f.db.getOwnerBalances('alice')
     if (returned) {
-      f.barrels.get('destination')[0] = f.player.items()[0]
+      f.barrels.get('1,64,0')[0] = f.player.items()[0]
       f.player.slots.fill(null)
       f.sync()
     }
-    f.addChest('unrelated', [item('dirt', 3)])
+    f.addChest('2,64,0', [item('dirt', 3)])
     await syncBarrels(f)
-    assert.deepEqual(f.db.getOwnerBalances('alice'), before)
-    assert.equal(f.db.getBalance(f.config.momoOwner, row(item('dirt')).itemKey), 3)
     const product = controller.ledger.pending('bot-a')[0].data.product
+    // 服务器已确认落在本人槽位的产品当即记账，仍在背包的产品留给恢复流程。
+    assert.equal(f.db.getBalance('alice', product.itemKey), returned ? 1 : 0)
+    assert.deepEqual(f.db.getOwnerBalances('alice').filter(value => value.itemKey !== product.itemKey), before)
+    assert.equal(f.db.getBalance(f.config.momoOwner, row(item('dirt')).itemKey), 3)
     assert.equal(f.db.getBalance(f.config.momoOwner, product.itemKey), 0)
     f.options.refuseReturn = false
     await controller.recover()
@@ -63,22 +65,25 @@ for (const returned of [false, true]) {
 
 test('sync defers a partially withdrawn packing batch and resumes after raw return', async t => {
   const f = fixture({ withdrawLimit: 3, withdrawError: true, refuseReturn: true }); t.after(() => f.close())
+  const initial = f.db.getOwnerBalances('alice')
   const controller = f.controller()
   await assert.rejects(controller.run(f.request))
-  const before = f.db.getOwnerBalances('alice')
+  const inTransit = f.db.getOwnerBalances('alice')
   const stone = f.db.getItemByKey(f.request.items[0].itemKey)
   f.db.addInventoryMismatch('missing', 'alice', 'Alice', stone, 1, 'existing evidence')
   const sync = await syncBarrels(f)
-  assert.deepEqual(f.db.getOwnerBalances('alice'), before)
+  assert.equal(f.db.getBalance('alice', stone.itemKey), 17)
+  assert.deepEqual(f.db.getOwnerBalances('alice'), inTransit)
   assert.equal(sync.deferredForPacking.includes(stone.itemKey), true)
   assert.equal(f.db.hasOpenInventoryMismatch('alice', stone.itemKey), true)
   f.options.refuseReturn = false
   await controller.recover()
   assert.equal(f.db.hasPendingPacking(), false)
-  assert.deepEqual(f.db.getOwnerBalances('alice'), before)
+  assert.deepEqual(f.db.getOwnerBalances('alice'), initial)
   await syncBarrels(f)
-  assert.deepEqual(f.db.getOwnerBalances('alice'), before)
-  assert.equal(f.db.hasOpenInventoryMismatch('alice', stone.itemKey), false)
+  assert.deepEqual(f.db.getOwnerBalances('alice'), initial)
+  // 原有的人工复核记录有独立证据，后一次总量相等仍需保留。
+  assert.equal(f.db.hasOpenInventoryMismatch('alice', stone.itemKey), true)
 })
 
 test('emergency rescue preserves a pending packing product instead of delivering it to the admin', async t => {

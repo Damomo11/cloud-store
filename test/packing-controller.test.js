@@ -34,7 +34,7 @@ test('partial packing settles only actual packed subset and fails the order', as
 test('source drift rejects before take without refreshing recorded source baseline', async t => {
   const f = fixture(); t.after(() => f.close())
   const before = f.db.listChestSlots()
-  f.barrels.get('source')[0].count = 19
+  f.barrels.get('0,64,0')[0].count = 19
   await assert.rejects(f.controller().run(f.request), /source|record|snapshot/i)
   assert.equal(f.withdrawals, 0)
   assert.deepEqual(f.db.listChestSlots(), before)
@@ -43,8 +43,7 @@ test('source drift rejects before take without refreshing recorded source baseli
 test('multi-box order yields warehouse lock only after a clean settled batch', async t => {
   const f = fixture({ stocks: Array.from({ length: 25 }, () => item('stone', 64)) }); t.after(() => f.close())
   const extra = [item('stone', 64), item('stone', 64), item('stone', 1)]
-  f.addChest('second-source', extra)
-  f.db.addBalanceItems('alice', f.catalog.aggregatePrismarineItems(extra))
+  f.addChest('2,64,0', extra, 'alice')
   f.request.items = [{ itemKey: row(item('stone')).itemKey, amount: 1729 }]
   const c = f.controller()
   let interleave
@@ -77,9 +76,13 @@ for (const mode of ['missing-validator', 'wrong-actor', 'foreign-local', 'foreig
     if (mode === 'reserved-stock') f.db.reserveInventory('ordinary-reservation', f.request.items.map(row => ({ ...row, ownerUuid: 'alice' })))
     if (mode === 'no-owned-box') {
       const boxes = f.db.getOwnerBalances('alice').filter(row => f.catalog.isShulkerBox(row.itemId))
-      for (const box of boxes) { f.db.adjustBalance('alice', box.itemKey, -box.amount); f.db.addBalanceItems('other', [box]) }
+      for (const box of boxes) f.db.transferBalance('alice', 'other', box.itemKey, box.amount)
     }
-    if (mode === 'no-location') f.db.replaceChestSlots('source', [])
+    if (mode === 'no-location') {
+      const stock = f.db.getOwnerBalances('alice')
+      f.db.replaceChestSlots('0,64,0', [])
+      f.db.addBalanceItems('alice', stock)
+    }
     await assert.rejects(c.run(f.request))
     assert.equal(f.withdrawals, 0)
     assert.equal(c.ledger.pending().length, 0)
@@ -218,10 +221,9 @@ test('returning cannot recover when a named barrel is missing even with an empty
 test('raw cleanup spans destinations without shrinking durable held or replacing baselines', async t => {
   const f = fixture({ withdrawLimit: 21, withdrawError: true }); t.after(() => f.close())
   const fill = Array.from({ length: 26 }, () => item('dirt', 64))
-  f.barrels.delete('destination')
-  f.addChest('destination', fill)
-  f.addChest('destination-two')
-  f.warehouse.nextDepositChest = skipped => f.db.listChests().find(chest => chest.chestId.startsWith('destination') && !skipped.has(chest.chestId))
+  f.addChest('1,64,0', fill)
+  f.addChest('2,64,0')
+  f.warehouse.nextDepositChest = skipped => f.db.listChests().find(chest => chest.chestId !== f.source.chestId && !skipped.has(chest.chestId))
   const c = f.controller()
   await assert.rejects(c.run(f.request), error => error.recovery?.status === 'failed')
   const record = f.db.db.prepare('SELECT data_json AS data FROM packing_operations').get()

@@ -26,12 +26,24 @@ function createContainer (stacks) {
   return container
 }
 
-// 模拟服务器窗口点击：左键拾取/放置，右键单件转移
+// 按窗口协议模拟普通点击与 shift-click，背包区的变化用于确认到账。
 function createContainerClicker (container) {
   let calls = 0
-  const click = async (slot, button) => {
+  const click = async (slot, button, mode = 0) => {
     calls++
     const item = container.slots[slot]
+    if (mode === 1) {
+      if (!item) return
+      for (let dest = container.inventoryStart; dest < container.inventoryEnd && item.count; dest++) {
+        const stack = container.slots[dest]
+        if (stack && stack.itemKey !== item.itemKey) continue
+        const amount = Math.min(item.count, 64 - (stack?.count || 0))
+        container.slots[dest] = { ...item, slot: dest, count: (stack?.count || 0) + amount }
+        item.count -= amount
+      }
+      if (item.count === 0) container.slots[slot] = null
+      return
+    }
     if (button === 0) {
       if (container.selectedItem) {
         if (!item) {
@@ -76,9 +88,11 @@ test('tryWithdrawExactFrom takes whole stacks in one batch and confirms once', a
   ])
   warehouse.bot.clickWindow = createContainerClicker(container)
 
-  const moved = await warehouse.tryWithdrawExactFrom(container, 'k', 84)
+  const takes = []
+  const moved = await warehouse.tryWithdrawExactFrom(container, 'k', 84, [], { onSlotsTaken: receipts => takes.push(...receipts) })
 
   assert.equal(moved, 84)
+  assert.deepEqual(takes, [{ slot: 0, count: 64 }, { slot: 1, count: 20 }])
   assert.equal(warehouse.countContainerItem(container, 'k'), 0)
   assert.equal(container.selectedItem, null)
 })
@@ -90,9 +104,11 @@ test('tryWithdrawExactFrom takes an exact partial amount and leaves the rest', a
   ])
   warehouse.bot.clickWindow = createContainerClicker(container)
 
-  const moved = await warehouse.tryWithdrawExactFrom(container, 'k', 33)
+  const takes = []
+  const moved = await warehouse.tryWithdrawExactFrom(container, 'k', 33, [], { onSlotsTaken: receipts => takes.push(...receipts) })
 
   assert.equal(moved, 33)
+  assert.deepEqual(takes, [{ slot: 0, count: 33 }])
   assert.equal(container.slots[0].count, 31)
   assert.equal(container.selectedItem, null)
 })
@@ -131,12 +147,12 @@ test('tryWithdrawExactFrom re-takes a shortfall in the next pass', async () => {
   ])
   const click = createContainerClicker(container)
   let rejectedOnce = false
-  warehouse.bot.clickWindow = async (slot, button) => {
+  warehouse.bot.clickWindow = async (slot, button, mode) => {
     if (!rejectedOnce && slot === 1) {
       rejectedOnce = true
       throw new Error('simulated click timeout')
     }
-    return click(slot, button)
+    return click(slot, button, mode)
   }
 
   const moved = await warehouse.tryWithdrawExactFrom(container, 'k', 84)

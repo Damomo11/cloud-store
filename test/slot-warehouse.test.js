@@ -47,7 +47,7 @@ function fixture (t) {
       if (!stack || stack.itemKey !== key) continue
       const n = Math.min(stack.count, amount - moved)
       stack.count -= n
-      options.onSlotTaken?.(slot, n)
+      options.onSlotsTaken?.([{ slot, count: n }])
       moved += n
       if (!stack.count) container.slots[slot] = null
       if (moved === amount) break
@@ -357,4 +357,58 @@ test('a confirmed withdrawal explains only its owner and slot, including on repe
   web.deductMismatchRow({ username: 'admin' }, rows[0].id)
   assert.equal(db.getBalance('alice', stone.itemKey), 4)
   assert.equal(db.getBalance('bob', stone.itemKey), 4)
+})
+
+test('a later window cannot restore stock already taken by the other bot from a different slot', t => {
+  const { db, warehouse: first, chest, window } = fixture(t)
+  const second = new Warehouse({ username: 'second' }, db, first.catalog, first.config, null, first.warehouseState)
+  second.botId = 'second'
+  const source = chest(1, [{ ...stone, slot: 0, amount: 5, ownerUuid: 'alice' }, { ...stone, slot: 1, amount: 5, ownerUuid: 'bob' }])
+  const a = window([raw(stone, 5), raw(stone, 5)])
+  const b = window([raw(stone, 5), raw(stone, 5)])
+  first.refreshChestSnapshot(source, a, { cause: 'withdraw_observe' })
+  first.leaseBarrelSlots(source.chestId, [0])
+  second.refreshChestSnapshot(source, b, { cause: 'withdraw_observe' })
+  second.leaseBarrelSlots(source.chestId, [1])
+  const take = (slot, ownerUuid) => ({ cause: 'withdraw', takes: [{ slot, ownerUuid, itemKey: stone.itemKey, amount: 1 }] })
+  a.slots[0].count--
+  first.refreshChestSnapshot(source, a, take(0, 'alice'))
+  first.releaseBarrelSlots(source.chestId)
+  b.slots[1].count--
+  second.refreshChestSnapshot(source, b, take(1, 'bob'))
+  second.releaseBarrelSlots(source.chestId)
+  assert.equal(db.getBalance('alice', stone.itemKey), 4)
+  assert.equal(db.getBalance('bob', stone.itemKey), 4)
+  assert.equal(db.listChestSlots().reduce((sum, row) => sum + row.amount, 0), 8)
+  assert.equal(db.db.prepare('SELECT COUNT(*) AS n FROM inventory_mismatches').get().n, 0)
+})
+
+test('a confirmed take is durable while the next network call is still pending', async t => {
+  const { db, warehouse } = fixture(t)
+  const firstReceipt = Promise.withResolvers()
+  const next = Promise.withResolvers()
+  warehouse.tryWithdrawExactFrom = async (_container, _key, _amount, _slots, options) => {
+    options.onSlotsTaken([{ slot: 2, count: 3 }])
+    firstReceipt.resolve()
+    await next.promise
+    throw Object.assign(new Error('disconnected'), { uncertainTransfer: true })
+  }
+  const take = warehouse.withdrawTrackedSlots('1,64,0', { cause: 'withdraw' }, 'alice', {}, stone.itemKey, 5, [2], {})
+  await Promise.race([firstReceipt.promise, take])
+  const recorded = db.listSlotLedgerPending()[0].context.takes
+  next.resolve()
+  await assert.rejects(take, /disconnected/)
+  assert.deepEqual(recorded, [{ slot: 2, ownerUuid: 'alice', itemKey: stone.itemKey, amount: 3 }])
+})
+
+test('another active bot in the same barrel cannot stand in for a disconnected owner’s receipt', t => {
+  const { db, warehouse, chest, window } = fixture(t)
+  const source = chest(1, [{ ...stone, slot: 0, amount: 5, ownerUuid: 'alice' }])
+  db.markSlotLedgerPending(source.chestId, { cause: 'withdraw', takeKeys: [stone.itemKey] }, 'disconnected')
+  const other = new Warehouse({ username: 'other' }, db, warehouse.catalog, warehouse.config, null, warehouse.warehouseState)
+  other.botId = 'other'
+  other.leaseBarrelSlots(source.chestId, [1])
+  assert.throws(() => warehouse.refreshChestSnapshot(source, window([raw(stone, 4)])), /待复核/)
+  assert.equal(db.getBalance('alice', stone.itemKey), 5)
+  assert.equal(db.listSlotLedgerPending()[0].botId, 'disconnected')
 })

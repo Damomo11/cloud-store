@@ -126,10 +126,13 @@ class PackingStorage {
   }
 
   async read (chestId, check, refresh = true, context = {}) {
-    const snapshot = await this.open(this.chest(chestId), check)
-    await this.close(snapshot, check)
-    if (refresh) this.db.replaceChestSlots(chestId, snapshot.chestSlots, context)
-    return { chestId, items: totals(snapshot.chestSlots), slots: snapshot.chestSlots, player: snapshot.playerItems }
+    return this.warehouse.withBarrelLeases([chestId], async () => {
+      const snapshot = await this.open(this.chest(chestId), check)
+      await this.close(snapshot, check)
+      const result = { chestId, items: totals(snapshot.chestSlots), slots: snapshot.chestSlots, player: snapshot.playerItems }
+      if (refresh) this.applySnapshots([result], context)
+      return result
+    })
   }
 
   // 批次计划只提供待复核的物品种类，已确认取出的数量来自各桶的槽位回执。
@@ -145,8 +148,11 @@ class PackingStorage {
 
   applySnapshots (snapshots, context) {
     this.db.transaction(() => {
-      const pending = (this.db.listSlotLedgerPending?.() || []).filter(row => row.botId === this.warehouse.botId)
+      const pending = this.db.listSlotLedgerPending?.() || []
       for (const snapshot of snapshots) {
+        if (pending.some(row => row.chestId === snapshot.chestId && row.botId !== this.warehouse.botId)) {
+          throw new Error(`木桶 ${snapshot.chestId} 还有其他机器人的搬运记录待复核。`)
+        }
         const previous = pending.find(row => row.chestId === snapshot.chestId)
         const evidence = previous ? this.db.mergeSlotLedgerContexts([previous.context, context]) : context
         this.db.replaceChestSlots(snapshot.chestId, snapshot.slots, evidence)
@@ -156,45 +162,51 @@ class PackingStorage {
   }
 
   async withdrawal (operation, check) {
-    const chests = []
-    const snapshots = []
-    let player = null
-    const withdrawn = []
-    for (const baseline of operation.data.withdrawalIntent.chests) {
-      const current = await this.read(baseline.chestId, check, false)
-      if (player && !same(player, current.player)) throw new Error('Packing player changed while proving withdrawal')
-      player = current.player
-      withdrawn.push(...increase(current.items, baseline.before))
-      chests.push({ chestId: baseline.chestId, after: current.items })
-      snapshots.push(current)
-    }
-    if (!same(withdrawn, player || [])) throw new Error('Packing withdrawal source/player conservation failed')
-    const batch = operation.plan.boxes[operation.data.batchIndex]
-    const planned = new Map(totals([...batch.inputs, batch.box]).map(row => [row.itemKey, row.amount]))
-    if (totals(withdrawn).some(row => row.amount > (planned.get(row.itemKey) || 0))) throw new Error('Packing withdrawal exceeds planned batch')
-    check()
-    this.applySnapshots(snapshots, { cause: 'packing', takeKeys: this.batchTakeKeys(operation) })
-    return { chests, withdrawn: totals(withdrawn), inventoryAfter: player || [] }
+    const baselines = operation.data.withdrawalIntent.chests
+    return this.warehouse.withBarrelLeases(baselines.map(row => row.chestId), async () => {
+      const chests = []
+      const snapshots = []
+      let player = null
+      const withdrawn = []
+      for (const baseline of baselines) {
+        const current = await this.read(baseline.chestId, check, false)
+        if (player && !same(player, current.player)) throw new Error('Packing player changed while proving withdrawal')
+        player = current.player
+        withdrawn.push(...increase(current.items, baseline.before))
+        chests.push({ chestId: baseline.chestId, after: current.items })
+        snapshots.push(current)
+      }
+      if (!same(withdrawn, player || [])) throw new Error('Packing withdrawal source/player conservation failed')
+      const batch = operation.plan.boxes[operation.data.batchIndex]
+      const planned = new Map(totals([...batch.inputs, batch.box]).map(row => [row.itemKey, row.amount]))
+      if (totals(withdrawn).some(row => row.amount > (planned.get(row.itemKey) || 0))) throw new Error('Packing withdrawal exceeds planned batch')
+      check()
+      this.applySnapshots(snapshots, { cause: 'packing', takeKeys: this.batchTakeKeys(operation) })
+      return { chests, withdrawn: totals(withdrawn), inventoryAfter: player || [] }
+    })
   }
 
   async observeReturn (operation, check) {
-    const chests = []
-    const snapshots = []
-    const gains = []
-    let player = null
-    for (const baseline of operation.data.returnIntent.chests) {
-      const current = await this.read(baseline.chestId, check, false)
-      if (player && !same(player, current.player)) throw new Error('Packing player changed while proving return')
-      player = current.player
-      gains.push(...increase(baseline.before, current.items))
-      chests.push({ chestId: baseline.chestId, after: current.items })
-      snapshots.push(current)
-    }
-    if (player === null) player = await this.player(check)
-    if (!same([...gains, ...player], operation.data.returnIntent.returned)) throw new Error('Packing named barrels and player do not conserve the return')
-    check()
-    this.applySnapshots(snapshots, this.returnContext(operation))
-    return { chests, player }
+    const baselines = operation.data.returnIntent.chests
+    return this.warehouse.withBarrelLeases(baselines.map(row => row.chestId), async () => {
+      const chests = []
+      const snapshots = []
+      const gains = []
+      let player = null
+      for (const baseline of baselines) {
+        const current = await this.read(baseline.chestId, check, false)
+        if (player && !same(player, current.player)) throw new Error('Packing player changed while proving return')
+        player = current.player
+        gains.push(...increase(baseline.before, current.items))
+        chests.push({ chestId: baseline.chestId, after: current.items })
+        snapshots.push(current)
+      }
+      if (player === null) player = await this.player(check)
+      if (!same([...gains, ...player], operation.data.returnIntent.returned)) throw new Error('Packing named barrels and player do not conserve the return')
+      check()
+      this.applySnapshots(snapshots, this.returnContext(operation))
+      return { chests, player }
+    })
   }
 
   async returnBaseline (chestId, player, check) {
@@ -234,33 +246,36 @@ class PackingStorage {
         } })
       }
       attempted.add(chestId)
-      const snapshot = await this.open(this.chest(chestId), check)
-      try {
-        const prior = observed.chests.find(row => row.chestId === chestId)?.after || operation.data.returnIntent.chests.find(row => row.chestId === chestId).before
-        if (!same(snapshot.chestSlots, prior) || !same(snapshot.playerItems, observed.player)) throw new Error('Packing destination/player changed before return')
-        const deposit = createConfirmedDepositor(this.warehouse, check, snapshot.container, undefined, { chestId, ownerFor })
-        if (!deposit) throw new Error('Packing authoritative deposit adapter unavailable')
-        this.warehouse.markSlotLedgerPending?.(chestId, this.returnContext(operation))
-        const window = snapshot.container
-        for (let slot = window.inventoryStart; slot < window.inventoryEnd; slot++) {
-          check()
-          const value = window.slots[slot]
-          if (!value) continue
-          value.windowSlot = slot
-          await deposit(window, value)
-          check()
+      const destinations = operation.data.returnIntent.chests.map(row => row.chestId)
+      observed = await this.warehouse.withBarrelLeases(destinations, async () => {
+        const snapshot = await this.open(this.chest(chestId), check)
+        try {
+          const prior = observed.chests.find(row => row.chestId === chestId)?.after || operation.data.returnIntent.chests.find(row => row.chestId === chestId).before
+          if (!same(snapshot.chestSlots, prior) || !same(snapshot.playerItems, observed.player)) throw new Error('Packing destination/player changed before return')
+          const deposit = createConfirmedDepositor(this.warehouse, check, snapshot.container, undefined, { chestId, ownerFor })
+          if (!deposit) throw new Error('Packing authoritative deposit adapter unavailable')
+          this.warehouse.markSlotLedgerPending?.(chestId, this.returnContext(operation))
+          const window = snapshot.container
+          for (let slot = window.inventoryStart; slot < window.inventoryEnd; slot++) {
+            check()
+            const value = window.slots[slot]
+            if (!value) continue
+            value.windowSlot = slot
+            await deposit(window, value)
+            check()
+          }
+          snapshot.playerItems = totals(window.slots.slice(window.inventoryStart).filter(Boolean).map(value => this.decoder.normalized(value)))
+          await this.close(snapshot, check)
+        } catch (error) {
+          if (this.bot.currentWindow) await this.clicker().close(snapshot.container)
+          throw error
+        } finally {
+          // A sync may have read this barrel during an awaited transfer. Mark
+          // even uncertain returns before releasing the warehouse lock.
+          this.warehouse.noteChestMutation(chestId)
         }
-        snapshot.playerItems = totals(window.slots.slice(window.inventoryStart).filter(Boolean).map(value => this.decoder.normalized(value)))
-        await this.close(snapshot, check)
-      } catch (error) {
-        if (this.bot.currentWindow) await this.clicker().close(snapshot.container)
-        throw error
-      } finally {
-        // A sync may have read this barrel during an awaited transfer. Mark
-        // even uncertain returns before releasing the warehouse lock.
-        this.warehouse.noteChestMutation(chestId)
-      }
-      observed = await this.observeReturn(operation, check)
+        return this.observeReturn(operation, check)
+      })
     }
     if (observed.player.length) throw new Error('Packing return has insufficient registered storage capacity')
     check()

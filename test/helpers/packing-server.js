@@ -45,13 +45,14 @@ function fixture (options = {}) {
     bot._client.emit('window_items', packet)
   }
   const sync = () => player.slots.forEach((value, slot) => bot.inventory.updateSlot(slot, copy(value)))
-  const addChest = (id, contents = []) => {
-    const chest = { chestId: id, x: barrels.size, y: 64, z: 0, blockName: 'barrel' }
+  const addChest = (id, contents = [], ownerUuid = '') => {
+    const [x, y, z] = id.split(',').map(Number)
+    const chest = { chestId: id, x, y, z, blockName: 'barrel' }
     db.upsertChest(chest)
     const slots = Array(27).fill(null)
     contents.forEach((value, index) => { slots[index] = copy(value) })
     barrels.set(id, slots)
-    db.replaceChestSlots(id, slots.flatMap((value, slot) => value ? [{ ...row(value), slot }] : []))
+    db.replaceChestSlots(id, slots.flatMap((value, slot) => value ? [{ ...row(value), slot }] : []), { owner: ownerUuid })
     return chest
   }
   warehouse.openContainerAt = async chest => {
@@ -127,8 +128,12 @@ function fixture (options = {}) {
     let budget = options.withdrawLimit ?? Infinity
     for (const allocation of allocations) {
       let need = allocation.amount
-      for (const slots of barrels.values()) {
+      for (const [chestId, slots] of barrels) {
+        if (!opts.packingSourceChestIds.includes(chestId)) continue
+        const takes = []
+        const owners = db.listSlotOwners(chestId)
         for (let i = 0; i < slots.length && need && budget; i++) {
+          if (owners.get(i) !== allocation.ownerUuid) continue
           const source = slots[i]
           if (!source || row(source).itemKey !== allocation.itemKey) continue
           const take = Math.min(source.count, need, budget)
@@ -137,7 +142,9 @@ function fixture (options = {}) {
           const next = copy(source); next.count = take; player.updateSlot(target, next)
           source.count -= take; if (!source.count) slots[i] = null
           need -= take; budget -= take
+          takes.push({ slot: i, ownerUuid: allocation.ownerUuid, itemKey: allocation.itemKey, amount: take })
         }
+        if (takes.length) warehouse.markSlotLedgerPending(chestId, { cause: 'packing', takes })
       }
     }
     sync()
@@ -179,9 +186,8 @@ function fixture (options = {}) {
   }
   const stocks = options.stocks || [item('stone', 20), item('diamond_sword')]
   const boxes = options.boxes || [item('blue_shulker_box'), item('blue_shulker_box')]
-  const source = addChest('source', [...stocks, ...boxes])
-  addChest('destination')
-  db.addBalanceItems(owner.uuid, catalog.aggregatePrismarineItems([...stocks, ...boxes]))
+  const source = addChest('0,64,0', [...stocks, ...boxes], owner.uuid)
+  addChest('1,64,0')
   return { db, catalog, bot, player, config, warehouse, executor, owner, source, options, barrels, calls, addChest, sync,
     get shifts () { return shifts }, get withdrawals () { return withdrawals },
     request: { owner, actor: 'Alice', items: catalog.aggregatePrismarineItems(stocks).map(({ itemKey, amount }) => ({ itemKey, amount })) },
