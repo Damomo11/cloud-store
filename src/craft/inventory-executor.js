@@ -1103,21 +1103,16 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
     return empty >= 0 ? empty : allowPartial ? partial : -1
   }
 
-  // 非背包区域全清理：打开的窗口、光标和 2×2 合成格。先关窗并让服务器重发完整玩家
-  // 菜单，此后只搬服务器确认存在的物品：收进背包，不点结果格、不丢弃。背包放不下时
-  // 不取，留给调用方先回存背包再重来。
+  // 非背包区域全清理：打开的窗口、光标和 2×2 合成格。先让服务器重发完整玩家菜单（有容器
+  // 窗口时先关窗），此后只搬服务器确认存在的物品：用确认点击收进背包，不点结果格、不丢弃。
+  // 物品栏界面本身不关：原版在它关闭时把合成格和光标上的物品退回背包，放不下的丢在地上，
+  // 而这里要的是先看清服务器上有什么、背包放不放得下。背包放不下时不取，留给调用方先回存
+  // 背包再重来。
   async function collectNonBackpackResidue (check = () => {}) {
     check()
     if (active) throw error('inventory executor is busy')
     if (!confirmedClick) throw error('当前连接协议不支持服务端确认点击，无法自动清理窗口、光标或合成格残留。', true)
     const collected = new Map()
-    // 背包放不下光标上的物品时先不关窗：原版在界面关闭时会把放不回背包的光标物品丢在
-    // 地上。物品留在光标上，由调用方先回存背包后再来。有容器窗口要关时不做这个预判，
-    // 直接以服务器菜单为准。
-    const carried = bot.inventory.selectedItem
-    if (carried && !bot.currentWindow && backpackTarget(carried, true) < 0) {
-      return { collected: [], blocked: true }
-    }
     const menu = await confirmedClick.reread(bot.currentWindow || bot.inventory)
     check()
     if (!menu.responded) throw error('向服务器重读背包菜单未获确认，窗口、光标及合成格保持原样；请稍后重试或人工核对。', true)
