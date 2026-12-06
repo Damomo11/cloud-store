@@ -47,6 +47,7 @@ function fixture (t) {
       if (!stack || stack.itemKey !== key) continue
       const n = Math.min(stack.count, amount - moved)
       stack.count -= n
+      options.onSlotTaken?.(slot, n)
       moved += n
       if (!stack.count) container.slots[slot] = null
       if (moved === amount) break
@@ -333,4 +334,27 @@ test('a late release from an old task cannot clear the next task on the same bot
   context.run(next, () => warehouse.leaseBarrelSlots(id, [2]))
   context.run(old, () => { warehouse.releaseBarrelSlots(id); assert.equal(warehouse.isSlotLeasedByOther(id, 2), true) })
   context.run(next, () => warehouse.releaseBarrelSlots(id))
+})
+
+test('a confirmed withdrawal explains only its owner and slot, including on repeated review', async t => {
+  const { db, warehouse, chest, window } = fixture(t)
+  const source = chest(1, [ { ...stone, slot: 0, amount: 5, ownerUuid: 'alice' }, { ...stone, slot: 1, amount: 5, ownerUuid: 'bob' } ])
+  const container = window([raw(stone, 5), raw(stone, 5)])
+  warehouse.openContainerAt = async () => container
+  const physicalTake = warehouse.tryWithdrawExactFrom.bind(warehouse)
+  warehouse.tryWithdrawExactFrom = async (...args) => {
+    const moved = await physicalTake(...args)
+    container.slots[1].count--
+    return moved
+  }
+  await warehouse.withdrawAllocationsLocked([{ ...stone, ownerUuid: 'alice', amount: 1 }])
+  warehouse.refreshChestSnapshot(source, container)
+  const rows = db.db.prepare("SELECT id, owner_uuid AS owner, amount, balance_adjusted AS adjusted FROM inventory_mismatches WHERE kind='missing'").all()
+  assert.deepEqual(rows.map(({ id, ...row }) => row), [{ owner: 'bob', amount: 1, adjusted: 1 }])
+  const Web = require('../src/webServer')
+  const web = new Web(db, { web: {} }, () => null)
+  web.deductMismatchRow({ username: 'admin' }, rows[0].id)
+  web.deductMismatchRow({ username: 'admin' }, rows[0].id)
+  assert.equal(db.getBalance('alice', stone.itemKey), 4)
+  assert.equal(db.getBalance('bob', stone.itemKey), 4)
 })

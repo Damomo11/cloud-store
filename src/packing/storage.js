@@ -132,7 +132,7 @@ class PackingStorage {
     return { chestId, items: totals(snapshot.chestSlots), slots: snapshot.chestSlots, player: snapshot.playerItems }
   }
 
-  // 本批计划取走的物品（原料 + 盒子）：取料后的重读带着它们，减少才不会被记成缺失。
+  // 批次计划只提供待复核的物品种类，已确认取出的数量来自各桶的槽位回执。
   batchTakeKeys (operation) {
     const batch = operation.plan?.boxes?.[operation.data.batchIndex]
     if (!batch) return []
@@ -145,8 +145,11 @@ class PackingStorage {
 
   applySnapshots (snapshots, context) {
     this.db.transaction(() => {
+      const pending = (this.db.listSlotLedgerPending?.() || []).filter(row => row.botId === this.warehouse.botId)
       for (const snapshot of snapshots) {
-        this.db.replaceChestSlots(snapshot.chestId, snapshot.slots, context)
+        const previous = pending.find(row => row.chestId === snapshot.chestId)
+        const evidence = previous ? this.db.mergeSlotLedgerContexts([previous.context, context]) : context
+        this.db.replaceChestSlots(snapshot.chestId, snapshot.slots, evidence)
         this.db.clearSlotLedgerPending?.(snapshot.chestId, this.warehouse.botId)
       }
     })

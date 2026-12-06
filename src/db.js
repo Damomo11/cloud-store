@@ -3817,8 +3817,18 @@ class StoreDb {
     return row.amount
   }
 
+  availableShulkerCountSql (locatedOnly) {
+    const stock = locatedOnly
+      ? `MIN(b.amount, (SELECT COALESCE(SUM(s.amount), 0) FROM slot_ledger s
+          WHERE s.owner_uuid = b.owner_uuid AND s.item_key = b.item_key))`
+      : 'b.amount'
+    return `(${stock} - COALESCE((SELECT SUM(r.amount) FROM ${this.effectiveInventoryReservationsSql()} r
+      WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0))`
+  }
+
   // 库存查询保留待定位资产；取货规划只使用有木桶位置记录的源盒。
   getOwnerShulkersContainingItemId (ownerUuid, itemId, { locatedOnly = false } = {}) {
+    const available = this.availableShulkerCountSql(locatedOnly)
     return this.db.prepare(`
       SELECT b.owner_uuid AS ownerUuid,
              sc.shulker_item_key AS shulkerItemKey,
@@ -3826,8 +3836,7 @@ class StoreDb {
              box.display_name AS shulkerDisplayName,
              box.nbt_json AS shulkerNbtJson,
              box.meta_json AS shulkerMetaJson,
-             b.amount - COALESCE((SELECT SUM(r.amount) FROM ${this.effectiveInventoryReservationsSql()} r
-               WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) AS shulkerAmount,
+             ${available} AS shulkerAmount,
              sc.contained_item_id AS containedItemId,
              sc.contained_item_key AS containedItemKey,
              contained.display_name AS containedDisplayName,
@@ -3840,27 +3849,22 @@ class StoreDb {
              (SELECT COALESCE(SUM(all_sc.amount), 0)
               FROM shulker_contents all_sc
               WHERE all_sc.shulker_item_key = sc.shulker_item_key) AS boxContainedAmount,
-             SUM(sc.amount) * (b.amount - COALESCE((SELECT SUM(r.amount) FROM ${this.effectiveInventoryReservationsSql()} r
-               WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0)) AS totalContainedAmount
+             SUM(sc.amount) * (${available}) AS totalContainedAmount
       FROM shulker_contents sc
       JOIN balances b ON b.item_key = sc.shulker_item_key
       JOIN items box ON box.item_key = sc.shulker_item_key
       JOIN items contained ON contained.item_key = sc.contained_item_key
       WHERE b.owner_uuid = ?
-        AND b.amount - COALESCE((SELECT SUM(r.amount) FROM ${this.effectiveInventoryReservationsSql()} r
-          WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) > 0
+        AND ${available} > 0
         AND sc.contained_item_id = ?
         AND sc.amount > 0
-        AND (? = 0 OR EXISTS (
-          SELECT 1 FROM chest_slots cs
-          WHERE cs.item_key = sc.shulker_item_key AND cs.amount > 0
-        ))
       GROUP BY b.owner_uuid, sc.shulker_item_key, sc.contained_item_key
       ORDER BY totalContainedAmount DESC, box.display_name COLLATE NOCASE ASC
-    `).all(ownerUuid, itemId, locatedOnly ? 1 : 0)
+    `).all(ownerUuid, itemId)
   }
 
   getOwnerShulkersContainingItemKey (ownerUuid, itemKey, { locatedOnly = false } = {}) {
+    const available = this.availableShulkerCountSql(locatedOnly)
     return this.db.prepare(`
       SELECT b.owner_uuid AS ownerUuid,
              sc.shulker_item_key AS shulkerItemKey,
@@ -3868,8 +3872,7 @@ class StoreDb {
              box.display_name AS shulkerDisplayName,
              box.nbt_json AS shulkerNbtJson,
              box.meta_json AS shulkerMetaJson,
-             b.amount - COALESCE((SELECT SUM(r.amount) FROM ${this.effectiveInventoryReservationsSql()} r
-               WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) AS shulkerAmount,
+             ${available} AS shulkerAmount,
              sc.contained_item_id AS containedItemId,
              sc.contained_item_key AS containedItemKey,
              contained.display_name AS containedDisplayName,
@@ -3882,26 +3885,21 @@ class StoreDb {
              (SELECT COALESCE(SUM(all_sc.amount), 0)
               FROM shulker_contents all_sc
               WHERE all_sc.shulker_item_key = sc.shulker_item_key) AS boxContainedAmount,
-             sc.amount * (b.amount - COALESCE((SELECT SUM(r.amount) FROM ${this.effectiveInventoryReservationsSql()} r
-               WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0)) AS totalContainedAmount
+             sc.amount * (${available}) AS totalContainedAmount
       FROM shulker_contents sc
       JOIN balances b ON b.item_key = sc.shulker_item_key
       JOIN items box ON box.item_key = sc.shulker_item_key
       JOIN items contained ON contained.item_key = sc.contained_item_key
       WHERE b.owner_uuid = ?
-        AND b.amount - COALESCE((SELECT SUM(r.amount) FROM ${this.effectiveInventoryReservationsSql()} r
-          WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) > 0
+        AND ${available} > 0
         AND sc.contained_item_key = ?
         AND sc.amount > 0
-        AND (? = 0 OR EXISTS (
-          SELECT 1 FROM chest_slots cs
-          WHERE cs.item_key = sc.shulker_item_key AND cs.amount > 0
-        ))
       ORDER BY totalContainedAmount DESC, box.display_name COLLATE NOCASE ASC
-    `).all(ownerUuid, itemKey, locatedOnly ? 1 : 0)
+    `).all(ownerUuid, itemKey)
   }
 
   getOwnerCraftShulkerContents (ownerUuid) {
+    const available = this.availableShulkerCountSql(true)
     return this.db.prepare(`
       SELECT b.owner_uuid AS ownerUuid,
              sc.shulker_item_key AS sourceShulkerItemKey,
@@ -3913,8 +3911,7 @@ class StoreDb {
              sc.contained_item_id AS itemId,
              sc.amount AS sourceContainedAmountPerBox,
              sc.slot_count AS slotCount,
-             b.amount - COALESCE((SELECT SUM(r.amount) FROM ${this.effectiveInventoryReservationsSql()} r
-               WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) AS sourceBoxCount,
+             ${available} AS sourceBoxCount,
              contained.display_name AS displayName,
              contained.nbt_json AS nbtJson,
              contained.meta_json AS metaJson
@@ -3925,12 +3922,7 @@ class StoreDb {
       WHERE b.owner_uuid = ?
         AND box.item_id LIKE '%shulker_box'
         AND sc.amount > 0
-        AND b.amount - COALESCE((SELECT SUM(r.amount) FROM ${this.effectiveInventoryReservationsSql()} r
-          WHERE r.owner_uuid = b.owner_uuid AND r.item_key = b.item_key), 0) > 0
-        AND EXISTS (
-          SELECT 1 FROM chest_slots cs
-          WHERE cs.item_key = sc.shulker_item_key AND cs.amount > 0
-        )
+        AND ${available} > 0
       ORDER BY contained.item_id, sc.amount DESC, sc.shulker_item_key
     `).all(String(ownerUuid || ''))
   }
@@ -4343,11 +4335,12 @@ class StoreDb {
   //   cause       'withdraw' | 'deposit' | 'return' | 'craft' | 'packing' | 'shulker' | 'sync' | 'startup' ...
   //   owner       这次往桶里放东西的主人（存入/回存），新出现或变多的物品记到它名下
   //   ownerByKey  { [itemKey]: ownerUuid }、ownerBySlot { [slot]: ownerUuid }：更细的主人指定
-  //   takeKeys    [itemKey]：这次流程自己要取的物品，它们的减少由流程自己解释，引擎不登记缺失异常
+  //   takes       已确认取出的槽位、主人、精确键和累计数量。旧 takeKeys 仅作复核提示。
   // 返回本次账本变动明细（added / removed / increased / decreased / conflicts）。
   mergeSlotLedgerContexts (contexts) {
     const result = {}
     const takeKeys = new Set()
+    const takes = new Map()
     const owners = { ownerByKey: Object.create(null), ownerBySlot: Object.create(null) }
     const creditClaims = Object.create(null)
     const claims = new Map()
@@ -4357,6 +4350,14 @@ class StoreDb {
       if (context.owner) result.owner = String(context.owner)
       if (context.cause) result.cause = String(context.cause)
       for (const key of context.takeKeys || []) takeKeys.add(String(key))
+      for (const take of context.takes || []) {
+        const { slot, ownerUuid, itemKey, amount } = take
+        if (!Number.isSafeInteger(slot) || slot < 0 || !ownerUuid || !itemKey || !Number.isSafeInteger(amount) || amount <= 0) {
+          throw new Error('已确认取货的槽位、归属或数量无效。')
+        }
+        const id = JSON.stringify([slot, ownerUuid, itemKey])
+        if ((takes.get(id)?.amount || 0) < amount) takes.set(id, { slot, ownerUuid, itemKey, amount })
+      }
       for (const name of ['ownerByKey', 'ownerBySlot']) {
         const entries = context[name] instanceof Map ? context[name] : Object.entries(context[name] || {})
         for (const [key, value] of entries) {
@@ -4393,6 +4394,7 @@ class StoreDb {
       const hinted = owners.ownerByKey[claim.itemKey] || result.owner
       if (hinted && hinted !== claim.ownerUuid) throw new Error('回存核销主人与待确认物品主人冲突。')
     }
+    if (takes.size) result.takes = [...takes.values()]
     if (takeKeys.size) result.takeKeys = [...takeKeys]
     for (const name of ['ownerByKey', 'ownerBySlot']) if (Object.keys(owners[name]).length) result[name] = owners[name]
     if (Object.keys(creditClaims).length) result.creditClaims = Object.values(creditClaims)
@@ -4581,9 +4583,10 @@ class StoreDb {
   }
 
   // 格子账跟着实物走之后，没人解释的变化要有迹可查：格子里的东西少了 → 登记缺失异常；
-  // 无主物品兜底给了 momo → 登记多余异常。取货流程自己解释的减少（takeKeys）不重复登记。
+  // 无主物品兜底给了 momo → 登记多余异常。按槽位扣除已确认取货的数量。
   recordSlotLedgerAnomalies (chestId, changes, context = {}) {
-    const takeKeys = new Set(Array.isArray(context.takeKeys) ? context.takeKeys : [])
+    const takeKeys = new Set(context.takeKeys || [])
+    const takes = new Map((context.takes || []).map(row => [JSON.stringify([row.slot, row.ownerUuid, row.itemKey]), row.amount]))
     const itemCache = new Map()
     const itemOf = itemKey => {
       if (!itemCache.has(itemKey)) itemCache.set(itemKey, this.getItemByKey(itemKey))
@@ -4591,7 +4594,10 @@ class StoreDb {
     }
     const cause = String(context.cause || 'refresh')
     for (const change of [...changes.removed, ...changes.decreased]) {
-      if (takeKeys.has(change.itemKey) || !change.ownerUuid || !(change.amount > 0)) continue
+      const confirmed = takes.get(JSON.stringify([change.slot, change.ownerUuid, change.itemKey])) || 0
+      const missing = change.amount - confirmed
+      if (!change.ownerUuid || missing <= 0) continue
+      const reason = takeKeys.has(change.itemKey) ? '取货记录未能解释这部分槽位差额' : cause
       const item = itemOf(change.itemKey)
       if (!item) continue
       this.accumulateInventoryMismatch(
@@ -4599,9 +4605,9 @@ class StoreDb {
         change.ownerUuid,
         this.getOwnerLabelForMismatch(change.ownerUuid),
         item,
-        change.amount,
-        `格子账跟随实物：木桶 ${chestId} 第 ${change.slot} 格的${item.displayName}少了 ${change.amount} 个（${cause}），已按实物同步；留痕待管理员复核。`,
-        change.amount
+        missing,
+        `格子账跟随实物：木桶 ${chestId} 第 ${change.slot} 格的${item.displayName}少了 ${missing} 个（${reason}），已按实物同步，待管理员复核。`,
+        missing
       )
     }
     for (const change of changes.added) {

@@ -797,3 +797,27 @@ test('controller plans and completes a recipe from material available only insid
     f.close()
   }
 })
+
+test('located spruce plank supply counts only this owner’s matching shells after reservations', t => {
+  const f = fixture()
+  t.after(() => f.close())
+  const planks = f.item('spruce_planks', 8)
+  const box = f.addBox('identical-shell', [planks], { boxes: 2 })
+  f.db.transferSlots('alice', 'bob', box.itemKey, { slots: [{ chestId: f.chest.chestId, slot: 0 }] })
+  f.db.adjustUnlocated('alice', box.itemKey, 1)
+  const supply = (owner, locatedOnly) => [
+    f.db.getOwnerShulkersContainingItemId(owner, planks.itemId, { locatedOnly })[0]?.totalContainedAmount || 0,
+    f.db.getOwnerShulkersContainingItemKey(owner, planks.itemKey, { locatedOnly })[0]?.totalContainedAmount || 0
+  ]
+  const craft = owner => f.db.getCraftAvailableRows(owner).find(row => row.itemKey === planks.itemKey)?.amount || 0
+  assert.deepEqual(supply('alice', true), [0, 0])
+  assert.deepEqual(supply('alice', false), [8, 8])
+  assert.equal(craft('alice'), 0)
+  assert.deepEqual(supply('bob', true), [16, 16])
+  f.db.adjustUnlocated('bob', box.itemKey, 1)
+  f.db.reserveInventory('ordinary', [{ ownerUuid: 'bob', itemKey: box.itemKey, amount: 1 }])
+  assert.deepEqual(supply('bob', true), [8, 8])
+  assert.equal(craft('bob'), 8)
+  f.db.setQuickShulkerExtractionEnabled('bob', false)
+  assert.equal(craft('bob'), 0)
+})

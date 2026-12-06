@@ -2108,13 +2108,11 @@ class Warehouse {
         let moved = 0
         let fromClaim = 0
         const ownTake = Math.min(toTake, ownAvailable)
-        this.markSlotLedgerPending(chest.chestId, takeContext)
-        if (ownTake > 0) moved = await this.tryWithdrawExactFrom(container, key, ownTake, [...ownAllowed], takeOptions(ownAllowed))
+        if (ownTake > 0) moved = await this.withdrawTrackedSlots(chest.chestId, takeContext, allocation.ownerUuid, container, key, ownTake, [...ownAllowed], takeOptions(ownAllowed))
         const claimTake = Math.min(job.claimAmount, this.db.getUnlocatedAmount?.(allocation.ownerUuid, key) || 0, toTake - moved)
         if (claimTake > 0) {
           takeContext.claims.push({ ownerUuid: allocation.ownerUuid, itemKey: key, slots: [...claimAllowed], limit: claimTake })
-          this.markSlotLedgerPending(chest.chestId, takeContext)
-          fromClaim = await this.tryWithdrawExactFrom(container, key, claimTake, [...claimAllowed], takeOptions(claimAllowed))
+          fromClaim = await this.withdrawTrackedSlots(chest.chestId, takeContext, momo, container, key, claimTake, [...claimAllowed], takeOptions(claimAllowed))
           job.claimAmount -= fromClaim
           moved += fromClaim
         }
@@ -2186,7 +2184,7 @@ class Warehouse {
       // 任务占用：按桶内槽位放租（未登记即空操作）。
       this.releaseBarrelSlots(chest.chestId)
     }
-    if (options.requireServerEvidence && transferAttempted) await this.verifyCraftContainer(chest, takeContext)
+    if (options.requireServerEvidence && transferAttempted) await this.verifyCraftContainer(chest, { cause: takeContext.cause })
     return { withdrawn, moved: movedTotal }
   }
 
@@ -2336,6 +2334,7 @@ class Warehouse {
       let container
       let evidence
       let transferAttempted = false
+      const takeContext = { cause: 'craft', takeKeys: routeGroup.entries.map(entry => entry.allocation.itemKey) }
       let reopenedForSlotLease = false
       try {
         const openAttempt = async () => {
@@ -2552,8 +2551,7 @@ class Warehouse {
             foreignSlotCheck: slotIndex =>
               slotIndex < (container.inventoryStart ?? 27) && this.isSlotLeasedByOther(chest.chestId, slotIndex)
           }
-          this.markSlotLedgerPending(chest.chestId, { cause: 'craft', takeKeys: routeGroup.entries.map(value => value.allocation.itemKey) })
-          const moved = await this.tryWithdrawExactFrom(container, itemKey, toTake, ownSlots, withdrawOptions)
+          const moved = await this.withdrawTrackedSlots(chest.chestId, takeContext, entry.allocation.ownerUuid, container, itemKey, toTake, ownSlots, withdrawOptions)
           if (moved > 0) {
             entry.remaining -= moved
             withdrawn.push({ ...entry.itemInfo, amount: moved })
@@ -2567,10 +2565,7 @@ class Warehouse {
           // 仍登记占用时可能还在桶内搬运（物品已上他光标，窗口里表现为被取走），
           // 直接整桶替换账本会把他的在途物品记错；残余偏差由后续对账兜底。
           await this.waitBarrelSlotsFree(chest.chestId, [], 2000)
-          this.refreshChestSnapshot(chest, container, {
-            cause: 'craft',
-            takeKeys: routeGroup.entries.map(entry => entry.allocation.itemKey)
-          })
+          this.refreshChestSnapshot(chest, container, takeContext)
         }
       } catch (error) {
         if (transferAttempted) error.uncertainTransfer = true
@@ -2730,14 +2725,12 @@ class Warehouse {
         let moved = 0
         const ownTake = Math.min(remaining, count(own))
         if (ownTake > 0) {
-          this.markSlotLedgerPending(chest.chestId, context)
-          moved = await this.tryWithdrawExactFrom(container, allocation.itemKey, ownTake, [...own], { allowedSlots: own })
+          moved = await this.withdrawTrackedSlots(chest.chestId, context, ownerUuid, container, allocation.itemKey, ownTake, [...own], { allowedSlots: own })
         }
         const claimTake = Math.min(remaining - moved, count(claims), this.db.getUnlocatedAmount?.(ownerUuid, allocation.itemKey) || 0)
         if (claimTake > 0) {
           context.claims.push({ ownerUuid, itemKey: allocation.itemKey, slots: [...claims], limit: claimTake })
-          this.markSlotLedgerPending(chest.chestId, context)
-          moved += await this.tryWithdrawExactFrom(container, allocation.itemKey, claimTake, [...claims], { allowedSlots: claims })
+          moved += await this.withdrawTrackedSlots(chest.chestId, context, this.db.momoOwner, container, allocation.itemKey, claimTake, [...claims], { allowedSlots: claims })
         }
         if (moved > 0) {
           await sleep(Math.max(0, Number(this.config.timing.containerSettleMs ?? 250)))
@@ -3411,8 +3404,7 @@ class Warehouse {
       // 确认点击放行他 bot 任务占用内的容器格：本桶窗口开着时其他 bot 可能正在
       // 自己的占用格上搬运（窗口会收到中间状态更新），不参与本 bot 比对；背包
       // 区格子永远严格比对。
-      this.markSlotLedgerPending(chest.chestId, takeContext)
-      moved = await this.tryWithdrawExactFrom(container, itemKey, 1, preferredSlots, {
+      moved = await this.withdrawTrackedSlots(chest.chestId, takeContext, ownerUuid, container, itemKey, 1, preferredSlots, {
         allowedSlots: allowed,
         ...(lease ? {
           foreignSlotCheck: slotIndex =>
@@ -4130,6 +4122,26 @@ class Warehouse {
     return error
   }
 
+  async withdrawTrackedSlots (chestId, context, ownerUuid, container, itemKey, amount, slots, options) {
+    this.markSlotLedgerPending(chestId, context)
+    const owners = ownerUuid ? null : this.db.listSlotOwners?.(chestId)
+    let changed = false
+    const onSlotTaken = (slot, count) => {
+      const owner = ownerUuid || owners?.get(slot)
+      if (!owner || !count) return
+      const takes = context.takes ||= []
+      const entry = takes.find(row => row.slot === slot && row.itemKey === itemKey && row.ownerUuid === owner)
+      if (entry) entry.amount += count
+      else takes.push({ slot, ownerUuid: owner, itemKey, amount: count })
+      changed = true
+    }
+    try {
+      return await this.tryWithdrawExactFrom(container, itemKey, amount, slots, { ...options, onSlotTaken })
+    } finally {
+      if (changed) this.markSlotLedgerPending(chestId, context)
+    }
+  }
+
   async tryWithdrawExactFrom (container, itemKey, amount, preferredSlots = [], options = {}) {
     let movedTotal = 0
     let remaining = amount
@@ -4241,6 +4253,12 @@ class Warehouse {
             windowInventoryBaseline,
             total
           )
+          if (options.onSlotTaken && confirmed > 0) {
+            const emptied = wholeGroups.filter(group => !container.slots[group.slot])
+            if (emptied.reduce((sum, group) => sum + group.count, 0) === confirmed) {
+              for (const group of emptied) options.onSlotTaken(group.slot, group.count)
+            }
+          }
           this.trace('take', 'parallel_whole_groups', {
             pass: pass + 1,
             slots: wholeGroups.map(group => group.slot),
@@ -4270,6 +4288,7 @@ class Warehouse {
 
         // mineflayer 会在点击后回写 item.slot（移动到窗口背包区），先快照真实来源槽位供日志使用。
         const sourceSlot = item.slot
+        const sourceCount = item.count
         let take = Math.min(item.count, expectedTake - planned, limitFor(sourceSlot))
         // Craft batches budget fully packed inputs. Fill existing headroom
         // before opening another slot, even when the source does not fit whole.
@@ -4322,6 +4341,11 @@ class Warehouse {
             windowInventoryBefore,
             take
           )
+          if (options.onSlotTaken && confirmed > 0) {
+            const after = container.slots[sourceSlot]
+            const left = after && this.catalog.fromPrismarineItem(after).itemKey === itemKey ? after.count : 0
+            options.onSlotTaken(sourceSlot, Math.max(0, Math.min(take, confirmed, sourceCount - left)))
+          }
           if (slotLimits) slotLimits.set(sourceSlot, Math.max(0, limitFor(sourceSlot) - confirmed))
           if (confirmed < take) {
             uncertainStreak += 1
@@ -4598,8 +4622,7 @@ class Warehouse {
   }
 
   // 把一个木桶的实物记录整桶刷新成窗口里的内容。格子账下这也是账本更新的时刻：
-  // context 说明这次是谁在往桶里放东西（owner / ownerByKey）、这次流程自己要取什么（takeKeys），
-  // db.replaceChestSlots 会让格子账跟着实物走。取货、回存、搜货这些「只拿不放」的流程传 takeKeys。
+  // context 保留入库主人和本次取货的逐格回执，供格子账核对实际差额。
   refreshChestSnapshot (chest, container, context = {}) {
     if (this.hasForeignBarrelLease(chest.chestId)) throw new Error(`木桶 ${chest.chestId} 正被其他任务占用，暂不刷新库存。`)
     const foreignPending = (this.db.listSlotLedgerPending?.() || []).filter(row => row.chestId === chest.chestId && row.botId && row.botId !== this.botId)

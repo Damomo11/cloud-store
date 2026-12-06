@@ -161,8 +161,9 @@ test('craft revalidates the slot owner after waiting or walking to its source ch
     f.warehouse.waitBarrelLeaseRelease = async chestId => {
       await initialWait(chestId)
       if (!changed) {
-        // The chest retains exactly the same physical itemKey and count.
-        f.db.transferSlots('alice', 'bob', key, { slots: [{ ...f.chest, slot: 0, amount: 4 }] })
+        // Simulate an external ledger edit. The admin API now protects this reservation.
+        assert.throws(() => f.db.transferSlots('alice', 'bob', key, { slots: [{ ...f.chest, slot: 0, amount: 4 }] }), /预留/)
+        f.db.db.prepare("UPDATE slot_ledger SET owner_uuid='bob' WHERE chest_id=? AND slot=0").run(f.chest.chestId)
         changed = true
       }
     }

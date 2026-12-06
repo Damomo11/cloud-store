@@ -268,3 +268,17 @@ test('failed identity-update audit rolls back slot, summary and physical cache t
   assert.equal(db.getItemByKey(updated.itemKey), null)
   assertSummary(db)
 })
+
+test('slot evidence caps explanations and old pending keys retain a reviewable adjustment', t => {
+  const db = fixture(t)
+  seed(db, 'alice', [5, 5])
+  const context = { takeKeys: [item.itemKey], takes: [{ slot: 0, ownerUuid: 'alice', itemKey: item.itemKey, amount: 1 }] }
+  db.markSlotLedgerPending('1,2,3', context, 'a')
+  db.markSlotLedgerPending('1,2,3', context, 'a')
+  db.replaceChestSlots('1,2,3', snapshot([3, 4]), db.listSlotLedgerPending()[0].context)
+  db.replaceChestSlots('1,2,3', snapshot([2, 4]), { takeKeys: [item.itemKey] })
+  const row = db.db.prepare("SELECT amount, balance_adjusted AS adjusted, note FROM inventory_mismatches WHERE owner_uuid='alice'").get()
+  assert.equal(row.amount, 3)
+  assert.equal(row.adjusted, 3)
+  assert.match(row.note, /复核/)
+})
