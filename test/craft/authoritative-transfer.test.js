@@ -29,7 +29,8 @@ function fixture (options = {}) {
   bot.username = 'CraftBot'
   const server = options.withdraw ? { chest: make(4), player: null } : { chest: null, player: make(4) }
   let packetMode = options.packetMode
-  if (options.withdraw) db.replaceChestSlots(chest.chestId, [{ ...catalog.fromPrismarineItem(server.chest), slot: 0, amount: 4 }])
+  // 格子账下取货只动主人自己的格子：预置的木棍记在 alice 名下。
+  if (options.withdraw) db.replaceChestSlots(chest.chestId, [{ ...catalog.fromPrismarineItem(server.chest), slot: 0, amount: 4 }], { cause: 'deposit', owner: 'alice' })
   let opens = 0
   const openedChestIds = []
   let withdrawals = 0
@@ -431,7 +432,7 @@ test('strict withdrawal verifies the server chest and player after the local cli
   const f = fixture({ withdraw: true })
   try {
     const item = f.catalog.fromPrismarineItem(f.server.chest)
-    const result = await f.warehouse.withdrawAllocationsLocked([{ ...item, amount: 4 }], { requireServerEvidence: true })
+    const result = await f.warehouse.withdrawAllocationsLocked([{ ...item, amount: 4, ownerUuid: 'alice' }], { requireServerEvidence: true })
     assert.equal(result.withdrawn[0].amount, 4)
     assert.equal(f.opens(), 2)
   } finally { f.close() }
@@ -448,7 +449,7 @@ test('only strict craft withdrawal opts into fragmented stack packing', async ()
         return withdraw(...args)
       }
       const item = f.catalog.fromPrismarineItem(f.server.chest)
-      await f.warehouse.withdrawAllocationsLocked([{ ...item, amount: 4 }], { requireServerEvidence })
+      await f.warehouse.withdrawAllocationsLocked([{ ...item, amount: 4, ownerUuid: 'alice' }], { requireServerEvidence })
       assert.equal(transferOptions?.requireServerEvidence, requireServerEvidence)
       assert.equal(transferOptions?.confirmServerClicks, true)
     } finally { f.close() }
@@ -459,7 +460,7 @@ test('strict withdrawal rejects a predicted transfer refused by the server', asy
   const f = fixture({ withdraw: true, accepted: false })
   try {
     const item = f.catalog.fromPrismarineItem(f.server.chest)
-    await assert.rejects(f.warehouse.withdrawAllocationsLocked([{ ...item, amount: 4 }], { requireServerEvidence: true }), /服务端|server|快照/)
+    await assert.rejects(f.warehouse.withdrawAllocationsLocked([{ ...item, amount: 4, ownerUuid: 'alice' }], { requireServerEvidence: true }), /服务端|server|快照/)
     assert.equal(f.opens(), 2)
   } finally { f.close() }
 })
@@ -468,7 +469,7 @@ test('strict withdrawal propagates an uncertain click instead of trying another 
   const f = fixture({ withdraw: true, uncertain: true })
   try {
     const item = f.catalog.fromPrismarineItem(f.server.chest)
-    await assert.rejects(f.warehouse.withdrawAllocationsLocked([{ ...item, amount: 4 }], { requireServerEvidence: true }), error => error.uncertainTransfer)
+    await assert.rejects(f.warehouse.withdrawAllocationsLocked([{ ...item, amount: 4, ownerUuid: 'alice' }], { requireServerEvidence: true }), error => error.uncertainTransfer)
   } finally { f.close() }
 })
 
@@ -476,7 +477,7 @@ test('strict withdrawal never clicks without a complete initial server snapshot'
   const f = fixture({ withdraw: true, noFirstPacket: true })
   try {
     const item = f.catalog.fromPrismarineItem(f.server.chest)
-    await assert.rejects(f.warehouse.withdrawAllocationsLocked([{ ...item, amount: 4 }], { requireServerEvidence: true }), error => error.uncertainTransfer)
+    await assert.rejects(f.warehouse.withdrawAllocationsLocked([{ ...item, amount: 4, ownerUuid: 'alice' }], { requireServerEvidence: true }), error => error.uncertainTransfer)
     assert.equal(f.withdrawals(), 0)
   } finally { f.close() }
 })
@@ -486,7 +487,7 @@ test('strict withdrawal does not credit unexplained extra stock to momo', async 
   try {
     const item = f.catalog.fromPrismarineItem(f.server.chest)
     f.server.chest.count = 5
-    await assert.rejects(f.warehouse.withdrawAllocationsLocked([{ ...item, amount: 4 }], { requireServerEvidence: true }), /服务端|人工核对/)
+    await assert.rejects(f.warehouse.withdrawAllocationsLocked([{ ...item, amount: 4, ownerUuid: 'alice' }], { requireServerEvidence: true }), /服务端|人工核对/)
     assert.equal(f.withdrawals(), 0)
     assert.equal(f.db.getOwnerBalances(f.config.momoOwner).length, 0)
   } finally { f.close() }
@@ -511,8 +512,8 @@ test('recovery cannot finish a return while the affected barrel still lacks serv
 test('recovery rechecks an uncertain return even with an empty backpack instead of deducting stale stock', async () => {
   const f = fixture({ modern: true, transferMode: 'missing' })
   try {
+    // 格子账下取料时余额已随实物扣减，背包里的合成材料不再挂着账面：回库落地才记回主人名下。
     const held = f.catalog.aggregatePrismarineItems(f.bot.inventory.items())
-    f.db.addBalanceItems('alice', held)
     f.db.upsertChest({ chestId: '99,64,0', x: 99, y: 64, z: 0, blockName: 'barrel' })
     const { controller, operation, ledger } = storingOperation(f)
     const write = f.bot._client.write
@@ -646,6 +647,20 @@ test('pending return refresh reports exact mismatch causes after its safe retry'
       return true
     })
     assert.equal(f.opens(), 2)
+  } finally { f.close() }
+})
+
+test('pending return refresh settles its own interrupted journal so a later return does not reopen the barrel', async () => {
+  const f = fixture({ withdraw: true })
+  try {
+    // 上次回库点完物品后中断：这个桶上还挂着本机器人的待确认记录。
+    f.warehouse.markSlotLedgerPending(f.chest.chestId, { cause: 'craft', owner: 'alice' })
+    await f.warehouse.refreshUnconfirmedCraftReturn(f.chest, { cause: 'return', owner: 'alice' })
+    assert.equal(f.opens(), 1)
+    assert.deepEqual(f.db.listSlotLedgerPending(), [])
+    // 背包已空：接下来的回库没有理由再开一次这个桶。
+    await f.warehouse.depositAllPossible({ requireServerEvidence: true, craftBatch: true })
+    assert.equal(f.opens(), 1)
   } finally { f.close() }
 })
 
