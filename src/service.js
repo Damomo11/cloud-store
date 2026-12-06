@@ -4879,7 +4879,9 @@ class CloudStoreService {
           if (refreshed.signature !== context.signature) { changed = true; break }
           const key = `${source.chestId}|${fromPosition?.x},${fromPosition?.y},${fromPosition?.z}`
           if (approach?.status === 'ready') overrides.set(key, approach)
-          else if (approach?.status === 'unreachable') overrides.set(source.chestId, approach)
+          // 仅把不可达结论作用域限定到当前起点 -> 目标分段；若按 chestId 全局拉黑，
+          // 模拟后续分段失败会误伤原本可从当前站位或其它前驱直达的候选桶。
+          else if (approach?.status === 'unreachable') overrides.set(key, approach)
           // Failed verification invalidates the previous route, not inventory.
           // Unknown keeps its explicit status; another finalist may still work.
           else overrides.set(key, approach || { status: 'unknown', reason: 'path_probe_incomplete' })

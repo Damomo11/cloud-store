@@ -415,3 +415,21 @@ test('only an empty first batch without prior transfer is eligible for identity 
     })
   }
 })
+
+test('unreachable probe on second route leg only rejects that leg, not origin access', async () => {
+  const data = fixture({
+    boxes: [box('first', 64), box('second', 64)],
+    slots: [slot('first', 'east', 3), slot('second', 'west', -12)]
+  })
+  data.service.warehouse.prepareContainerApproach = async (source, { fromPosition, approach }) => {
+    // 第一段（origin -> east）通过；模拟第二段（east -> west）返回 unreachable
+    if (source.chestId === 'west' && fromPosition?.x === 3) {
+      return { status: 'unreachable', reason: 'no_openable_stand' }
+    }
+    return { ...approach, pathVerified: true }
+  }
+  const plan = await runtime(data, [{ ...data.item, amount: 128 }])
+  const ordered = [...new Map(plan.allocations.flatMap(item => item.sourcePlan.sources)
+    .map(source => [source.chestId, source])).values()].sort((a, b) => a.routeIndex - b.routeIndex)
+  assert.deepEqual(ordered.map(source => source.chestId), ['west', 'east'])
+})

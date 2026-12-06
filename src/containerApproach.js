@@ -384,7 +384,7 @@ async function prepareContainerApproach (warehouse, chest, options = {}) {
     if (navigationActive(warehouse)) return result('unknown', 'navigation_active')
     const generator = pathfinder.getPathFromTo(movements, origin, candidate.goal, {
       timeout: Math.max(1, deadline - performance.now()), tickTimeout: 5, searchRadius: 64,
-      optimizePath: false, resetEntityIntersects: false
+      optimizePath: false, resetEntityIntersects: true
     })
     let pathStatus = 'partial'
     try {
