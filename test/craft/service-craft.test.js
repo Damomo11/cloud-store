@@ -324,6 +324,32 @@ test('craft failure replies through the receiving bot after dispatch to another 
   assert.equal(worker.service.active, null)
 })
 
+test('a craft awaiting its worker recovery does not send a terminal failure through the receiving bot', async t => {
+  const sender = createFixture()
+  const worker = createFixture()
+  t.after(() => { sender.close(); worker.close() })
+  t.mock.method(console, 'error', () => {})
+  worker.service.botId = 'craft-worker'
+  let pending = true
+  worker.db.hasPendingCraft = botId => pending && botId === worker.service.botId
+  const scheduled = t.mock.method(worker.service, 'scheduleCraftAutoRecovery', () => {})
+  giveStock(sender, 'uuid-alice', 'minecraft:oak_planks', 16)
+  worker.service.craftController = { run: async () => { throw new Error('server did not confirm the craft window click and cursor') } }
+  await sender.service.handleCraft('Alice', '!合成 stick 8', { uuid: 'uuid-alice', scope: 'personal' })
+  let failure
+  try { await sender.tasks[0].run(worker.service) } catch (error) { failure = error }
+  assert.ok(failure, 'the durable recovery owner still receives the execution failure')
+  assert.equal(scheduled.mock.callCount(), 1)
+  assert.match(sender.sent.at(-1).text, /合成暂时中断.*自动核验并继续重试/)
+  const notices = sender.sent.length
+  // Recovery can finish before the pool/receiver handles the original error.
+  pending = false
+  sender.service.handleCommandError('Alice', failure)
+  assert.equal(sender.sent.length, notices, 'do not overwrite pending recovery with an 操作失败 reply')
+  assert.equal(sender.sent.some(row => /^(操作失败：|合成完成：)/.test(row.text)), false)
+  assert.equal(worker.sent.length, 0)
+})
+
 test('craft logging follows the order to another worker and can be disabled during execution', async () => {
   const sender = createFixture()
   const worker = createFixture()

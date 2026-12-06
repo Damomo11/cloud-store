@@ -1431,7 +1431,7 @@ class CloudStoreService {
         ? `给 ${context.targetUsername} 修装备失败：${error.message}`
         : `给 ${context.targetUsername} 的取货失败：${error.message}`)
     } else if (typeof error?.craftNotify === 'function') {
-      error.craftNotify(`操作失败：${error.message}`)
+      if (!error.craftRecoveryPending) error.craftNotify(`操作失败：${error.message}`)
     } else {
       this.msg(username, `操作失败：${error.message}`)
     }
@@ -3358,7 +3358,10 @@ class CloudStoreService {
       return result
     } catch (error) {
       this.debugCraft('service.command_failure', { message: error.message, target: command.target })
-      if (this.db.hasPendingCraft?.(this.botId)) {
+      // A durable recovery journal owns the final outcome. A terminal failure
+      // here would make the client abandon an order that recovery can complete.
+      error.craftRecoveryPending = Boolean(this.db.hasPendingCraft?.(this.botId))
+      if (error.craftRecoveryPending) {
         this.scheduleCraftAutoRecovery()
         notify('合成暂时中断，已保留进度和物品归属，将自动核验并继续重试，无需手动恢复。')
       }
