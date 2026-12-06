@@ -22,22 +22,29 @@ function fixture (t) {
     db.addBalanceItems(owner, [value])
     return value
   }
-  let boxIndex = 0
-  const box = (owner, contents, color = 'blue') => {
+  const shell = (contents, color = 'blue') => {
     const value = make(`${color}_shulker_box`)
     value.components = [{ type: 'container', data: { contents: Object.entries(contents).flatMap(([name, amount]) => {
       const slots = []
       while (amount > 0) { const n = Math.min(64, amount); slots.push(Item.toNotch(make(name, n))); amount -= n }
       return slots
     }) } }]
-    const row = catalog.fromPrismarineItem(value)
-    db.addBalanceItems(owner, [row])
-    const chestId = `box-${boxIndex++}`
-    db.upsertChest({ chestId, x: boxIndex, y: 64, z: 0, blockName: 'barrel' })
-    db.replaceChestSlots(chestId, [{ ...row, slot: 0 }])
+    return catalog.fromPrismarineItem(value)
+  }
+  let boxIndex = 0
+  // 格子账下余额跟着实物走：盒子放进这位主人名下的木桶格子，由格子账记到主人名下。
+  // replacing：放回的是拆过的盒子，落在原来源盒的格子里。
+  const land = (owner, row, { replacing = null } = {}) => {
+    const chestId = replacing
+      ? db.listChestSlots().find(slot => slot.itemKey === replacing.itemKey).chestId
+      : `${boxIndex++},64,0`
+    const [x, y, z] = chestId.split(',').map(Number)
+    db.upsertChest({ chestId, x, y, z, blockName: 'barrel' })
+    db.replaceChestSlots(chestId, [{ ...row, slot: 0 }], { cause: 'deposit', owner, takeKeys: replacing ? [replacing.itemKey] : [] })
     return row
   }
-  return { db, catalog, config, loose, box, make }
+  const box = (owner, contents, color) => land(owner, shell(contents, color))
+  return { db, catalog, config, loose, box, shell, land, make }
 }
 
 test('craft snapshots include owned unreserved box contents without exposing them to loose-only packing', t => {
@@ -65,8 +72,10 @@ test('mixed ingredients reserve their shared source box once and retain it after
   ledger.begin({ id: 'craft:boxed', botId: 'bot-a', owner: { uuid: 'alice' }, allocations })
   assert.deepEqual(ledger.listCraftReservations('craft:boxed').map(r => [r.itemKey, r.amount]), [[source.itemKey, 1]])
   assert.equal(ledger.getCraftAvailableRows('alice').length, 0)
-  const remaining = f.box('temporary', { prismarine_shard: 256, ink_sac: 64 })
+  const remaining = f.shell({ prismarine_shard: 256, ink_sac: 64 })
   const shard = f.catalog.fromPrismarineItem(f.make('prismarine_shard', 256))
+  // 旧盒离桶、拆后的余盒放回原格，是实物搬运：余盒记到主人名下。
+  f.land('alice', remaining, { replacing: source })
   f.db.applyShulkerExtraction('alice', source.itemKey, remaining, [shard], '', '', { reservationId: 'craft:boxed', sourceBox: true })
   const reserved = ledger.getReservedCraftRows(ledger.get('craft:boxed'))
   assert.equal(reserved.filter(r => r.itemId === shard.itemId).reduce((n, r) => n + r.amount, 0), 512)

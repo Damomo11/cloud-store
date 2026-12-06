@@ -18,7 +18,12 @@ function fixture () {
   const clicks = []
   const accept = (slot, mouseButton, mode) => {
     window.acceptClick({ slot, mouseButton, mode, item: window.slots[slot] })
-    for (let index = 0; index < 36; index++) inventory.updateSlot(9 + index, window.slots[window.inventoryStart + index])
+    // 同步副本：updateSlot 会改写 item.slot，同一个物品对象不能被两个窗口共用，
+    // 否则并堆时模拟窗口按槽位找物品会死循环。
+    for (let index = 0; index < 36; index++) {
+      const source = window.slots[window.inventoryStart + index]
+      inventory.updateSlot(9 + index, source ? Object.assign(Object.create(Object.getPrototypeOf(source)), source) : null)
+    }
   }
   const client = new EventEmitter()
   const bot = {
@@ -115,9 +120,10 @@ test('ordinary withdrawal retains its existing transfer path for fragmented stac
     f.load(name, counts)
     const amount = counts.reduce((sum, count) => sum + count, 0)
     const moved = await f.warehouse.tryWithdrawExactFrom(f.window, f.key(name), amount)
-    assert.equal(moved, name === 'redstone' ? 192 : amount)
+    // 普通取货整组 shift-click，会并入背包里已有的同款半堆，四种材料都取得齐。
+    assert.equal(moved, amount)
   }
-  assert.equal(f.inventory.items().length, 36)
+  assert.equal(f.inventory.items().length, 35)
   assert.equal(f.window.selectedItem, null)
 })
 
