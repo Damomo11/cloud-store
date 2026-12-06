@@ -978,7 +978,7 @@ class CraftController {
               this.sameRecoveryTotals(operation, this.physicalTotals(), operation.data.physicalTotals)) {
               operation = this.ledger.checkpoint(id, 'storing', { ...operation.data, held: this.inventory(), pending: null, physicalTotals: this.physicalTotals() })
               operation = await this.store(operation, check)
-              this.ledger.finish(id, 'failed', error.message)
+              this.ledger.markRecovery(id, error.message, { ...operation.data, recoveryPhase: 'ready' })
               this.debug('controller.failed_operation_returned', { operationId: id, status: 'unchanged_inputs_returned' })
             } else if (error.partial && operation.data.pending && !interrupted) {
               // Keep the concrete pending journal until recovery can return
@@ -997,7 +997,7 @@ class CraftController {
                 progressAfter: operation.data.pending.progressAfter
               })
             } else if (!interrupted && operation.phase === 'ready' && !this.hasInventoryResidue()) {
-              this.ledger.finish(id, 'failed', error.message)
+              this.ledger.markRecovery(id, error.message, { ...operation.data, recoveryPhase: 'ready' })
             } else this.ledger.markRecovery(id, error.message, {
               ...operation.data, recoveryPhase: operation.phase, held: this.inventory()
             })
@@ -1012,13 +1012,9 @@ class CraftController {
         }
       })()
     } catch (error) {
-      // 合成失败若已留下恢复记录（markRecovery），趁本机器人仍在线立即自动
-      // 恢复，不再等掉线重连/进程重启/人工 !合成恢复——恢复记录挂着期间
-      // assertNoPendingCraft 锁着全库，取货、回存、同步全部停摆（2026-11-05
-      // 生产即此路径：活塞合成失败后自动恢复对账又失败，锁库 19 分钟靠掉线
-      // 重连才解开）。recover() 自带回存+对账护栏+对账失败差异登记销账：
-      // 正常情况当场闭环；主动取消（死亡/断线 invalidate 触发 cancel）除外，
-      // 那类恢复由 service 层钩子在新连接上重做，这里不抢。
+      // Recover online failures immediately, retaining a proven cursor for the
+      // service to resume. If recovery itself fails, the live watchdog retries.
+      // Death/disconnect cancellation belongs to the lifecycle/new connection.
       const cancelled = abort.signal.aborted &&
         (error === abort.signal.reason || error?.message === abort.signal.reason?.message)
       this.active = null
@@ -1031,27 +1027,18 @@ class CraftController {
             operationId: recovered.operationId || null,
             diffRegistered: Boolean(recovered.diffRegistered)
           })
-            // A normal craft error is terminal for this request. Recovery has
-            // already reconciled the physical items, so release the old
-            // reservation instead of leaving a resumable journal that blocks
-            // the warehouse. Death/disconnect cancellations bypass this branch
-            // and are resumed by the service lifecycle hooks.
-            if (recovered.status === 'resumable' && recovered.operationId) {
-              const reconciled = this.ledger.get(recovered.operationId)
-              if (reconciled && !['completed', 'complete', 'failed'].includes(reconciled.state)) {
-                this.ledger.finish(recovered.operationId, 'failed', `合成失败后已完成实物恢复：${error.message}`)
-                error.message += '；实物恢复和对账已完成'
-              }
-            }
+          // The service continues this same order from the proven cursor. Keep
+          // reservations and confirmed batches instead of abandoning it.
+          if (recovered.status === 'resumable' && recovered.operationId) return recovered
         } catch (recoverError) {
           this.debug('controller.auto_recovery_failure', { message: recoverError.message })
           if (recoverError?.cancelled || abort.signal.aborted) {
             // 外层任务本身也被取消了（死亡/断线）：把记录留给新连接的钩子。
-            error.message = `${error.message}；自动恢复未完成（留待重连或人工执行 !合成恢复）：${recoverError.message}`
+            error.message = `${error.message}；自动恢复未完成，将在连接恢复后自动重试：${recoverError.message}`
           } else {
             // 重试+差异销账后仍然留有记录（如木桶登记为空、恢复自身网络失败）：
-            // 记录保留但恢复已尽力，spawn/重连钩子会再试。给调用方完整链路。
-            error.message = `${error.message}；自动恢复未完成（留待重连或人工执行 !合成恢复）：${recoverError.message}`
+            // Keep the record for the service watchdog's next automatic retry.
+            error.message = `${error.message}；自动恢复未完成，将自动重试：${recoverError.message}`
           }
         }
       }
@@ -1201,8 +1188,8 @@ class CraftController {
       }
       // Resume has already passed recovery's evidence checks, but navigation,
       // withdrawal, preview or the final return can still fail transiently.
-      // Keep the original reservation and cursor durable so the next spawn or
-      // explicit recovery can retry from the last confirmed batch.
+      // Keep the original reservation and cursor durable so the live watchdog
+      // or the next connection can retry from the last confirmed batch.
       this.debug('controller.operation_failure', { operationId: id, resumed: true, elapsedMs: performance.now() - requestStartedAt, message: error.message })
       const current = this.ledger.get(id)
       if (current && !['completed', 'complete', 'failed'].includes(current.state)) {

@@ -262,7 +262,7 @@ class BotTaskPool {
   eligibleWorkerForTask (task) {
     // Craft recovery is bound to the bot that owns its physical inventory and
     // durable journal. Unlike ordinary private tasks, it must never fall back.
-    if (task.type === 'craft_recovery' || task.type === 'packing_recovery') {
+    if (task.type === 'craft_recovery' || task.type === 'packing_recovery' || (task.type === 'craft' && task.resumeOperationId)) {
       const original = task.stickyWorker
       const sticky = this.workers.has(original) ? original : original?.botId
         ? [...this.workers].find(worker => worker.botId === original.botId)
@@ -381,7 +381,8 @@ class BotTaskPool {
       const result = await worker.runExclusive(task.username, task.type, () => task.run(worker), {
         taskId: task.id,
         commandLogId: task.commandLogId || 0,
-        exclusive: Boolean(task.exclusive)
+        exclusive: Boolean(task.exclusive),
+        resumeOperationId: task.resumeOperationId
       })
       task.resolve(result)
     } catch (error) {
