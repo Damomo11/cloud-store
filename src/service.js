@@ -4583,13 +4583,14 @@ class CloudStoreService {
     const origin = this.bot?.entity?.position || this.warehouse.homePosition || null
     const approaches = new Map()
     const approachBudget = { remaining: 20000 }
+    const geometryCache = this.warehouse.createContainerGeometryCache?.()
     const directedApproaches = new Map()
     const resolveApproach = (chest, { fromPosition } = {}) => {
       const key = `${chest.chestId}|${fromPosition?.x},${fromPosition?.y},${fromPosition?.z}`
       if (approachOverrides.has(key)) return approachOverrides.get(key)
       if (approachOverrides.has(chest.chestId)) return approachOverrides.get(chest.chestId)
       if (!directedApproaches.has(key)) directedApproaches.set(key,
-        this.warehouse.resolveContainerApproach(chest, { fromPosition, budget: approachBudget }))
+        this.warehouse.resolveContainerApproach(chest, { fromPosition, budget: approachBudget, geometryCache }))
       return directedApproaches.get(key)
     }
     const slotsFor = (ownerUuid, key) => read('slots', `${ownerUuid}|${key}`, () => this.db.listSlotsForItemKey(key, ownerUuid))
@@ -4663,7 +4664,12 @@ class CloudStoreService {
     }
     // Includes every stock/contents/slot query, not just the eventual winners.
     const signature = JSON.stringify([...cache].map(([key, rows]) => [key, rows]))
-    return { requests, owners, jobs, actions, budgets, physical, chests, origin, signature, resolveApproach, legacyUnlocated }
+    return { requests, owners, jobs, actions, budgets, physical, chests, origin, signature, resolveApproach, legacyUnlocated,
+      resetGeometryCache: () => {
+        geometryCache?.blocks.clear()
+        directedApproaches.clear()
+        approaches.clear()
+      } }
   }
 
   selectWithdrawSourceActions (context, selected) {
@@ -4832,6 +4838,8 @@ class CloudStoreService {
           // Failed verification invalidates the previous route, not inventory.
           // Unknown keeps its explicit status; another finalist may still work.
           else overrides.set(key, approach || { status: 'unknown', reason: 'path_probe_incomplete' })
+          // A path probe yielded to the event loop; don't reuse planning geometry afterward.
+          context.resetGeometryCache?.()
           const actions = context.actions.map(action => ({ ...action, source: { ...action.source,
             approach: context.resolveApproach(action.source, { fromPosition: context.origin }) } }))
           plan = this.buildWithdrawSourcePlan({ ...context, actions })
