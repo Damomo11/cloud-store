@@ -4,6 +4,7 @@ const EXACT_ACTIONS = 12
 const SELECTION_WORK = 400000
 const HEURISTIC_EVALUATIONS = 96
 const ROUTE_WORK = 12000
+const ROUTE_FINALISTS = 6
 
 function positionOf (value) {
   return [value?.x, value?.y, value?.z].every(Number.isFinite) ? value : null
@@ -27,26 +28,30 @@ function compareVector (a, b) {
 function routePlanner (origin, resolveApproach) {
   const legs = new Map()
   const routes = new Map()
-  let work = ROUTE_WORK
   const resolve = (source, fromPosition) => {
     const key = `${source.chestId}|${fromPosition?.x},${fromPosition?.y},${fromPosition?.z}`
     if (!legs.has(key)) legs.set(key, resolveApproach
       ? resolveApproach(source, { fromPosition }) : source.approach)
     return legs.get(key)
   }
-  return sources => {
+  return (sources, workLimit = ROUTE_WORK) => {
     const points = [...new Map(sources.map(source => [source.chestId, source])).values()]
       .sort((a, b) => a.chestId.localeCompare(b.chestId))
     const key = points.map(source => source.chestId).join('\u0000')
-    if (routes.has(key)) return routes.get(key)
-    if (!points.length) return { distance: 0, sources: [], exactRoute: true }
+    if (routes.has(key)) return { ...routes.get(key), workUsed: 0 }
+    let work = Math.max(0, Number(workLimit) || 0)
+    const initialWork = work
+    const finish = result => ({ ...result, workUsed: initialWork - work })
+    if (!points.length) return finish({ distance: 0, sources: [], exactRoute: true })
     if (points.length === 1) {
+      if (work <= 0) return finish({ distance: Infinity, sources: [], exactRoute: false })
+      work--
       const approach = resolve(points[0], origin)
       const single = approach?.status === 'ready' && positionOf(approach.position)
         ? { distance: distance(origin, approach.position), sources: [{ ...points[0], approach }], exactRoute: true }
         : { distance: Infinity, sources: [], exactRoute: false }
-      routes.set(key, single)
-      return single
+      if (single.exactRoute) routes.set(key, single)
+      return finish(single)
     }
     let best = { distance: Infinity, sources: [], exactRoute: false }
     let routeWork = 1
@@ -59,7 +64,8 @@ function routePlanner (origin, resolveApproach) {
         return
       }
       for (let index = 0; index < pending.length; index++) {
-        if (work-- <= 0) return
+        if (work <= 0) return
+        work--
         const source = pending[index]
         const approach = resolve(source, current)
         if (approach?.status !== 'ready' || !positionOf(approach.position)) continue
@@ -78,7 +84,8 @@ function routePlanner (origin, resolveApproach) {
       while (pending.length) {
         let chosen = null
         for (let index = 0; index < pending.length; index++) {
-          if (work-- <= 0) break
+          if (work <= 0) break
+          work--
           const approach = resolve(pending[index], current)
           if (approach?.status !== 'ready' || !positionOf(approach.position)) continue
           const cost = distance(current, approach.position)
@@ -86,7 +93,7 @@ function routePlanner (origin, resolveApproach) {
           // Unknown/unreachable legs consume the same work budget as ready.
           if (work <= 0) break
         }
-        if (!chosen || work <= 0) break
+        if (!chosen) break
         const [source] = pending.splice(chosen.index, 1)
         route.push({ ...source, approach: chosen.approach })
         current = chosen.approach.position
@@ -94,8 +101,8 @@ function routePlanner (origin, resolveApproach) {
       }
       if (!pending.length) best = { distance: length, sources: route, exactRoute: false }
     }
-    routes.set(key, best)
-    return best
+    if (best.exactRoute) routes.set(key, best)
+    return finish(best)
   }
 }
 
@@ -123,14 +130,50 @@ function selectionMetrics (selection, route) {
   }
 }
 
-function compareSelections (left, right) {
+function compareSelectionPriority (left, right) {
   if (!right) return 1
   const a = left.metrics
   const b = right.metrics
   return a.covered - b.covered || compareVector(a.ownerCoverage, b.ownerCoverage) ||
-    a.wholeCoverage - b.wholeCoverage || b.opens - a.opens ||
-    (a.distance !== b.distance ? b.distance - a.distance : 0) ||
+    a.wholeCoverage - b.wholeCoverage || b.opens - a.opens
+}
+
+function compareSelections (left, right) {
+  const priority = compareSelectionPriority(left, right)
+  if (priority) return priority
+  const a = left.metrics
+  const b = right.metrics
+  return (a.distance !== b.distance ? b.distance - a.distance : 0) ||
     b.extractionWork - a.extractionWork || right.signature.localeCompare(left.signature)
+}
+
+// Screen route finalists using the already-known interaction feet. This is only
+// a shortlist estimate; final comparisons always use the directed route planner.
+function estimateRouteDistance (selection, origin) {
+  const points = [...new Map((selection.allocations || []).flatMap(allocation =>
+    allocation.sourcePlan?.sources || []).map(source => [source.chestId, source])).values()]
+    .map(source => ({ source, position: positionOf(source.approach?.position) }))
+    .filter(point => point.position)
+  const pending = new Set(points)
+  let current = positionOf(origin)
+  let total = 0
+  while (pending.size) {
+    let nearest = null
+    let nearestDistance = Infinity
+    for (const point of pending) {
+      const candidateDistance = current ? distance(current, point.position) : 0
+      if (candidateDistance < nearestDistance || (candidateDistance === nearestDistance &&
+        point.source.chestId.localeCompare(nearest?.source.chestId || '') < 0)) {
+        nearest = point
+        nearestDistance = candidateDistance
+      }
+    }
+    if (!nearest) break
+    total += nearestDistance
+    current = nearest.position
+    pending.delete(nearest)
+  }
+  return total
 }
 
 // The selection callback consumes ONE shared owner/key/physical-slot ledger.
@@ -141,9 +184,10 @@ function planWithdrawSources ({ actions = [], select, fromPosition = null, jobCo
   const routeFor = routePlanner(positionOf(fromPosition), resolveApproach)
   const workPerEvaluation = Math.max(1, pool.length * Math.max(1, jobCount))
   const exact = pool.length <= EXACT_ACTIONS && (1 << pool.length) * workPerEvaluation <= SELECTION_WORK
-  let best = null
+  let bestSelection = null
   let evaluations = 0
   const seen = new Set()
+  const candidates = []
   const evaluate = selected => {
     const signature = selected.map(action => action.id).sort().join('\n')
     if (seen.has(signature)) return
@@ -151,10 +195,13 @@ function planWithdrawSources ({ actions = [], select, fromPosition = null, jobCo
     evaluations++
     const selection = select(selected)
     if (selection.feasible === false) return
-    const route = routeFor((selection.allocations || []).flatMap(allocation => allocation.sourcePlan?.sources || []))
-    if (!Number.isFinite(route.distance)) return
-    const candidate = { ...selection, route, metrics: selectionMetrics(selection, route), signature }
-    if (compareSelections(candidate, best) > 0) best = candidate
+    const candidate = { ...selection, metrics: selectionMetrics(selection, { distance: 0, exactRoute: false }), signature }
+    candidate.estimatedDistance = estimateRouteDistance(selection, fromPosition)
+    candidates.push(candidate)
+    const priority = compareSelectionPriority(candidate, bestSelection)
+    if (priority > 0 || (priority === 0 && (!bestSelection || signature.localeCompare(bestSelection.signature) < 0))) {
+      bestSelection = candidate
+    }
   }
   if (exact) {
     for (let mask = 0; mask < (1 << pool.length); mask++) evaluate(pool.filter((action, index) => mask & (1 << index)))
@@ -189,15 +236,70 @@ function planWithdrawSources ({ actions = [], select, fromPosition = null, jobCo
       }
       if (evaluations >= limit) break
     }
-    for (const allocation of [...(best?.allocations || [])]) {
+    for (const allocation of [...(bestSelection?.allocations || [])]) {
       if (evaluations >= limit) break
-      const used = new Set((best.allocations || []).map(item => item.sourcePlanId))
+      const used = new Set((bestSelection.allocations || []).map(item => item.sourcePlanId))
       used.delete(allocation.sourcePlanId)
       evaluate(pool.filter(action => used.has(action.id)))
     }
   }
+
+  const compareEstimated = (left, right) => left.estimatedDistance - right.estimatedDistance ||
+    left.metrics.extractionWork - right.metrics.extractionWork || left.signature.localeCompare(right.signature)
+  candidates.sort((a, b) => compareSelectionPriority(b, a) || compareEstimated(a, b))
+  const tiers = []
+  for (const candidate of candidates) {
+    const tier = tiers[tiers.length - 1]
+    if (!tier || compareSelectionPriority(candidate, tier[0]) !== 0) tiers.push([candidate])
+    else tier.push(candidate)
+  }
+
+  // Give each leading priority tier a representative before adding alternatives
+  // from one tier. A reachable lower tier remains available if a better tier's
+  // directed route cannot be confirmed.
+  const finalists = []
+  for (let index = 0; index < tiers.length && finalists.length < ROUTE_FINALISTS; index++) {
+    finalists.push({ candidate: tiers[index][0], tierIndex: index })
+  }
+  for (let rankIndex = 1; finalists.length < ROUTE_FINALISTS; rankIndex++) {
+    let added = false
+    for (let index = 0; index < tiers.length && finalists.length < ROUTE_FINALISTS; index++) {
+      if (tiers[index][rankIndex]) {
+        finalists.push({ candidate: tiers[index][rankIndex], tierIndex: index })
+        added = true
+      }
+    }
+    if (!added) break
+  }
+
+  let best = null
+  let routeEvaluations = 0
+  let routeWorkUsed = 0
+  const routeWorkPerFinalist = finalists.length ? Math.floor(ROUTE_WORK / finalists.length) : 0
+  const finalistsByTier = new Map()
+  for (const finalist of finalists) {
+    const group = finalistsByTier.get(finalist.tierIndex) || []
+    group.push(finalist.candidate)
+    finalistsByTier.set(finalist.tierIndex, group)
+  }
+  for (const [tierIndex, tierCandidates] of [...finalistsByTier].sort(([a], [b]) => a - b)) {
+    let tierHasRoute = false
+    for (const candidate of tierCandidates) {
+      const sources = (candidate.allocations || []).flatMap(allocation => allocation.sourcePlan?.sources || [])
+      const route = routeFor(sources, routeWorkPerFinalist)
+      routeEvaluations++
+      routeWorkUsed += Math.min(routeWorkPerFinalist, route.workUsed || 0)
+      if (!Number.isFinite(route.distance)) continue
+      tierHasRoute = true
+      const routed = { ...candidate, route, metrics: { ...candidate.metrics, ...selectionMetrics(candidate, route) } }
+      if (compareSelections(routed, best) > 0) best = routed
+    }
+    if (tierHasRoute) break
+  }
+
   const reason = exact ? 'exact_action_subsets_shared_greedy_assignment' : 'bounded_shared_source_heuristic'
-  const metrics = { ...(best?.metrics || {}), candidates: pool.length, evaluations, exactSelection: exact, assignment: 'shared_greedy' }
+  const metrics = { ...(best?.metrics || {}), candidates: pool.length, evaluations, exactSelection: exact, assignment: 'shared_greedy',
+    routeFinalists: finalists.length, routeEvaluations, routeWorkUsed }
   const route = best?.route.sources || []
   const routeByChest = new Map(route.map((source, routeIndex) => [source.chestId, { routeIndex, approach: source.approach }]))
   return {
