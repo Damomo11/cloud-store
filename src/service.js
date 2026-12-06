@@ -34,6 +34,12 @@ const hotReloadProcessState = { running: false }
 // !任务清空 的进程级受理时间戳：防止 N 只 bot 同时听到指令各清一遍、各回一句。
 const taskClearProcessState = { lastAt: 0 }
 
+function craftDeliveryNote (result) {
+  return Number.isSafeInteger(result.producedAmount)
+    ? `本单实际新增 ${result.producedAmount}，原仓当前可取 ${result.availableAmount}。`
+    : ''
+}
+
 async function recoverAndResumeCraft (service, controller, recovery = null) {
   const recovered = recovery || await controller.recover()
   if (recovered?.status !== 'resumable') return recovered
@@ -63,7 +69,7 @@ async function recoverAndResumeCraft (service, controller, recovery = null) {
     const item = target.name || target.item || target.itemId || '目标物品'
     const name = service.catalog?.getDisplayName?.(item) || item
     const quantity = Number(target.quantity || target.amount || 0)
-    service.msg?.(operation.actor, `机器人已恢复并继续完成原合成订单：${name}${quantity > 0 ? ` ×${quantity}` : ''}。`)
+    service.msg?.(operation.actor, `机器人已恢复并继续完成原合成订单：${name}${quantity > 0 ? ` ×${quantity}` : ''}。${craftDeliveryNote(resumed)}`)
   }
   return { ...resumed, resumedFromRecovery: true, recoveredOperationId: recovered.operationId }
 }
@@ -163,7 +169,11 @@ class CloudStoreService {
   // 26.x 会话按协商版本切换物品字典时同步替换实例（index.js attachCatalog 调用），
   // 与 warehouse.setCatalog 配对；否则物品聚合/指纹仍按启动时的目录计算。
   setCatalog (nextCatalog) {
+    if (this.catalog === nextCatalog) return
     this.catalog = nextCatalog
+    // 登录后第一次派单再用协商目录构造执行上下文。
+    if (this.craftController && !this.craftController.isBusy()) this.craftController = null
+    if (this.packingController && !this.packingController.isBusy()) this.packingController = null
   }
 
   abortCushionTravel (reason = 'cancelled') {
@@ -1977,6 +1987,7 @@ class CloudStoreService {
       requests,
       allocations,
       loadAvailableCraftStockByOwner: () => this.buildShortageCraftStock(owner, allocations, options),
+      bot: this.bot,
       config: this.config,
       catalog: this.catalog
     })
@@ -2597,9 +2608,9 @@ class CloudStoreService {
         if (held.length) {
           msgActor(`机器人身上保留着 ${held.length} 种物品，将在后续任务开始前统一回仓。`)
         }
-        // 缺口已现场确认：当场修账（扣 owner 余额 + 留痕），Web 库存立即与实物一致。
+        // 未定位数只登记异常，可靠读到的归属格已随桶快照更新。
         this.autoReconcileConfirmedMissing(storageOwner, missingItems, username)
-        msgActor(`账本有库存，但已逐个打开 ${searchedBarrels} 个木桶仍找不到实物：${this.formatItemList(missingItems)}。已自动同步账本并登记库存异常，管理员可在Web管理页复核。`)
+        msgActor(`账本有库存，搜索 ${searchedBarrels} 个木桶后仍未找到 ${this.formatItemList(missingItems)}。已登记库存异常，未定位的数量保留待复核。`)
         if (!held.length) this.db.clearRecoveryTask(this.botId)
         return withShortagePlan({ status: 'failed_no_location', delivered: [], missing: this.mergeItems(missingItems) })
       }
@@ -3334,7 +3345,7 @@ class CloudStoreService {
         operationId: result.operationId || null,
         target: result.target || command.target
       })
-      if (result.status === 'complete') notify('合成完成：' + this.catalog.getDisplayName(command.target.name) + ' ×' + command.target.quantity + '，产物与余料已回云仓并记账。')
+      if (result.status === 'complete') notify('合成完成：' + this.catalog.getDisplayName(command.target.name) + ' ×' + command.target.quantity + '，产物与余料已回云仓并记账。' + craftDeliveryNote(result))
       else if (result.status === 'already_sufficient') notify('仓库里已有足够目标物品，无需继续合成。')
       return result
     } catch (error) {
@@ -3548,7 +3559,7 @@ class CloudStoreService {
     const limit = this.config.storage?.maxCustomWarehousesPerPlayer || 3
     const current = this.db.countWarehousesCreatedBy(player.uuid)
     if (current >= limit) {
-      this.msg(username, `你最多只能创建 ${limit} 个自定义仓库。`)
+      this.msg(username, `游戏内管理创建上限为每人 ${limit} 个自定义仓库。`)
       return
     }
 

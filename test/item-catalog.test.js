@@ -367,3 +367,72 @@ test('bee container detection does not misread nested BreweryX potions as bee ne
   assert.equal(windowEntry.itemId, `minecraft:${potion.name}`)
   assert.equal(JSON.stringify(windowEntry.components).includes('brewdata'), true)
 })
+
+test('相机照片、蜂箱与自定义药水通过开窗和 Servux 入库产生相同的盒指纹', () => {
+  const catalog = createCatalog()
+  const namedBox = (name, components) => catalog.fromServuxItem({ id: 'minecraft:shulker_box', count: 1, components: {
+    'minecraft:container': [{ slot: 0, item: { id: 'minecraft:' + name, count: 1, components } }]
+  } })
+  const protocolBox = (name, components) => catalog.fromPrismarineItem({ name: 'shulker_box', count: 1, components: [
+    { type: 'container', data: { contents: [{ itemId: catalog.mcData.itemsByName[name].id, itemCount: 1, components, removeComponents: [] }] } }
+  ] })
+  const photo = id => ({ 'minecraft:custom_data': { 'tobyscamera:media_id': id }, 'minecraft:lore': ['扫描文本'] })
+  const scanned = namedBox('paper', photo('album-1'))
+  const opened = protocolBox('paper', [customData({ 'tobyscamera:media_id': typedString('album-1') }), { type: 'custom_name', data: '新名称' }])
+  assert.equal(opened.itemKey, scanned.itemKey)
+  assert.notEqual(opened.itemKey, namedBox('paper', photo('album-2')).itemKey)
+  for (const name of ['beehive', 'bee_nest']) {
+    assert.equal(namedBox(name, {}).itemKey, protocolBox(name, [{ type: 'bees', data: { bees: [] } }]).itemKey)
+    assert.equal(catalog.extractShulkerContents(namedBox(name, {}))[0].item.itemId, 'minecraft:' + name)
+  }
+  assert.notEqual(namedBox('bee_nest', {}).itemKey, namedBox('beehive', {}).itemKey)
+  catalog.serverEffectIdByName.set('speed', 1)
+  const effect = amplifier => namedBox('potion', { 'minecraft:potion_contents': { custom_effects: [{ id: 'minecraft:speed', duration: 60, amplifier, ambient: 1 }] } })
+  assert.equal(effect(2).itemKey, protocolBox('potion', [{ type: 'potion_contents', data: {
+    customEffects: [{ id: 1, details: { duration: 60, amplifier: 2, ambient: true } }]
+  } }]).itemKey)
+  assert.notEqual(effect(1).itemKey, effect(2).itemKey)
+})
+
+test('旧盒子指纹在预留结束后迁移，两个主人的归属格、无着账和手工名均保留', t => {
+  const StoreDb = require('../src/db')
+  const { DEFAULT_CONFIG } = require('../src/config')
+  const { moveStock } = require('./helpers/physical-stock')
+  const catalog = createCatalog()
+  const db = new StoreDb(':memory:', structuredClone(DEFAULT_CONFIG))
+  t.after(() => db.close())
+  const current = catalog.fromServuxItem({ id: 'minecraft:shulker_box', count: 1, components: {
+    'minecraft:container': [{ slot: 0, item: { id: 'minecraft:paper', count: 1, components: { 'minecraft:custom_data': { 'tobyscamera:media_id': 'snapshot' } } } }]
+  } })
+  const legacy = { ...current, itemKey: 'minecraft:shulker_box|' + 'ab'.repeat(20) }
+  moveStock(db, 'alice', legacy, 2)
+  moveStock(db, 'bob', legacy, 1)
+  db.addBalanceItems('bob', [{ ...legacy, amount: 3 }])
+  db.saveItemNameOverride(legacy.itemKey, '旧相册')
+  db.reserveInventory('withdraw-live', [{ ownerUuid: 'alice', itemKey: legacy.itemKey, amount: 1 }])
+  assert.equal(db.setCatalog(catalog).deferred, true)
+  assert.equal(db.getBalance('alice', legacy.itemKey), 2)
+  db.releaseInventoryReservation('withdraw-live')
+  assert.equal(db.getBalance('alice', current.itemKey), 2)
+  assert.equal(db.getBalance('bob', current.itemKey), 4)
+  assert.equal(db.getUnlocatedAmount('bob', current.itemKey), 3)
+  assert.equal(db.listSlotsForItemKey(current.itemKey, 'bob').length, 1)
+  assert.equal(db.getItemByKey(legacy.itemKey), null)
+  assert.equal(db.getItemNameOverride(current.itemKey).displayName, '旧相册')
+  db.saveItemNameOverride(current.itemKey, '新相册')
+  assert.equal(db.getItemNameOverride(current.itemKey).displayName, '新相册')
+})
+
+test('相同六位码的两件物品不能串用或覆盖手工名', t => {
+  const StoreDb = require('../src/db')
+  const { DEFAULT_CONFIG } = require('../src/config')
+  const db = new StoreDb(':memory:', structuredClone(DEFAULT_CONFIG))
+  t.after(() => db.close())
+  const items = ['diamond', 'paper'].map(name => ({ itemId: 'minecraft:' + name, itemKey: 'minecraft:' + name + '|abcdef' + name, displayName: name, nbtJson: '', metaJson: '{}' }))
+  for (const item of items) db.upsertItem(item)
+  db.saveItemNameOverride(items[0].itemKey, '我的钻石')
+  assert.equal(db.getItemNameOverride(items[1].itemKey), null)
+  assert.throws(() => db.saveItemNameOverride(items[1].itemKey, '我的纸'), /其他物品/)
+  db.deleteItemNameOverride('abcdef')
+  assert.equal(db.getItemByKey(items[1].itemKey).displayName, 'paper')
+})

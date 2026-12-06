@@ -5,6 +5,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const { moveStock } = require('./helpers/physical-stock')
 const StoreDb = require('../src/db')
 const Warehouse = require('../src/warehouse')
 const CloudStoreService = require('../src/service')
@@ -32,8 +33,11 @@ function fixture (t) {
     warehouse.trace = () => {}
     warehouse.debug = () => {}
     warehouse.depositInventoryWithoutBalance = (...args) => state.store(...args)
-    warehouse.depositAllPossible = async () => {
-      for (const taken of state.take ? state.take() : state.held) {
+    warehouse.depositAllPossible = async options => {
+      for (const taken of (state.take ? state.take() : state.held).map(item => ({ ...item }))) {
+        const owner = options.ownersByKey?.get(taken.itemKey) || options.ownerUuid
+        const limit = Math.min(taken.amount, options.alreadyCredited?.get(taken.itemKey) || 0)
+        moveStock(db, owner, taken, taken.amount, { creditClaims: [{ ownerUuid: owner, itemKey: taken.itemKey, limit }] })
         state.held.find(item => item.itemKey === taken.itemKey).amount -= taken.amount
       }
       state.held = state.held.filter(item => item.amount > 0)
@@ -212,13 +216,14 @@ test('depositing for an owner skips the balance for amounts marked as already cr
   const f = fixture(t)
   f.state.held = [{ ...planks, amount: 128 }, { ...diamond, amount: 64 }]
 
+  f.db().addBalanceItems('owner', [{ ...planks, amount: 128 }])
   const result = await f.boot().warehouse.depositInventoryForOwner('owner', 'Owner', {
     alreadyCredited: new Map([[planks.itemKey, 200], [diamond.itemKey, 0]])
   })
 
   assert.deepEqual(result.deposited.map(item => [item.itemKey, item.amount]), [[planks.itemKey, 128], [diamond.itemKey, 64]])
   assert.deepEqual(result.storedWithoutCredit.map(item => [item.itemKey, item.amount]), [[planks.itemKey, 128]])
-  assert.equal(f.db().getBalance('owner', planks.itemKey), 0)
+  assert.equal(f.db().getBalance('owner', planks.itemKey), 128)
   assert.equal(f.db().getBalance('owner', diamond.itemKey), 64)
   assert.deepEqual(f.booked('deposit'), [[diamond.itemKey, 64]])
 })

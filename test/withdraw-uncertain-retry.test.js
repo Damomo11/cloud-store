@@ -31,6 +31,7 @@ function createWarehouse (chests, options = {}) {
   const mismatchCalls = []
 
   const db = {
+    transaction: fn => fn(),
     getItemByKey: key => key === ITEM.itemKey ? { ...ITEM } : null,
     listSlotsForItemKey: () => options.noLocation
       ? []
@@ -43,11 +44,11 @@ function createWarehouse (chests, options = {}) {
           itemKey: ITEM.itemKey
         }]),
     upsertChest: () => {},
-    replaceChestSlots: chestId => replaced.push(chestId),
+    replaceChestSlots: (chestId, slots, context) => { if (context.cause !== 'withdraw_observe') replaced.push(chestId) },
     addInventoryMismatch: (...args) => mismatchCalls.push(args),
     hasOpenInventoryMismatch: () => false
   }
-  const catalog = { fromPrismarineItem: () => ({ ...ITEM }) }
+  const catalog = { getStackSize: () => 64, fromPrismarineItem: () => ({ ...ITEM }) }
   const config = structuredClone(DEFAULT_CONFIG)
   config.server.botName = 'BotA'
   config.debug = false
@@ -64,14 +65,17 @@ function createWarehouse (chests, options = {}) {
     opened.push(chest.chestId)
     const queue = readsByChest.get(chest.chestId) || []
     const slots = (queue.length ? queue.shift() : []).map(entry => ({ ...entry }))
-    return {
+    const window = {
       inventoryStart: 27,
+      slots: Array.from({ length: 63 }, (_, n) => slots.find(row => row.slot === n) || null),
       inventoryEnd: 63,
       items: () => slots.filter(entry => entry.count > 0),
       _slots: slots,
       _chestId: chest.chestId,
       close: () => {}
     }
+    warehouse.bot.clickWindow = (slot, button, mode) => { assert.equal(mode, 1); return warehouse.moveContainerSlotToInventory(window, slot) }
+    return window
   }
   // 服务器行为：noApplyChests 里的木桶点击从未真正生效（物品留在桶里）；
   // 其余木桶点击已生效、只是确认观察者迟到（物品已从桶里消失）。
@@ -80,7 +84,7 @@ function createWarehouse (chests, options = {}) {
   warehouse.moveContainerSlotToInventory = async (container, slot) => {
     if (!applies(container)) return
     const entry = container._slots.find(candidate => candidate.slot === slot)
-    if (entry) entry.count = 0
+    if (entry) entry.count = 0 // 服务端暂留零数量镜像，仍应停止点击
   }
   warehouse.movePartialContainerSlotToInventory = async (container, slot, count) => {
     if (!applies(container)) return

@@ -9,6 +9,7 @@ const StoreDb = require('../src/db')
 const ItemCatalog = require('../src/itemCatalog')
 const { DEFAULT_CONFIG } = require('../src/config')
 const { planPacking } = require('../src/packing/planner')
+const { moveStock } = require('./helpers/physical-stock')
 const catalog = new ItemCatalog('1.21.11')
 const Item = require('prismarine-item')(catalog.mcData)
 const owner = { uuid: 'alice', username: 'Alice', scope: 'personal', vaultName: '' }
@@ -27,7 +28,8 @@ function fixture (amount = 20) {
   db.setCatalog(catalog)
   const stone = row('stone', amount)
   const box = row('blue_shulker_box', 3, [{ type: 'custom_name', data: 'Alice box' }])
-  db.addBalanceItems(owner.uuid, [stone, box])
+  moveStock(db, owner.uuid, stone, stone.amount)
+  moveStock(db, owner.uuid, box, box.amount)
   db.upsertChest({ chestId: 'return', x: 0, y: 64, z: 0, blockName: 'barrel' })
   const plan = planPacking({ ownerUuid: owner.uuid, items: [qty(stone, amount)], availableItems: [stone, box], emptyBoxes: [box], catalog })
   const PackingLedger = require('../src/packing/ledger')
@@ -50,8 +52,16 @@ function stored (f, result = product(f), inputs = [qty(f.stone, result ? catalog
   const data = { ...current.data, product: result, packedInputs: inputs, held: [result],
     returnIntent: { chests: [{ chestId: 'return', before: [] }], returned } }
   f.ledger.checkpoint('packing:1', 'returning', data)
-  return f.ledger.checkpoint('packing:1', 'stored', { ...data, held: [],
+  const storedOrder = f.ledger.checkpoint('packing:1', 'stored', { ...data, held: [],
     storedProof: { chests: [{ chestId: 'return', after: returned }], inventoryAfter: [] } })
+  applyStoredSlots(f, result, inputs)
+  return storedOrder
+}
+
+function applyStoredSlots (f, result, inputs) {
+  for (const item of inputs) moveStock(f.db, owner.uuid, item, -item.amount)
+  moveStock(f.db, owner.uuid, f.box, -1)
+  moveStock(f.db, owner.uuid, result, 1)
 }
 
 test('settlement accepts protocol-empty padding but refuses hidden data in empty slots', () => {
@@ -160,9 +170,10 @@ test('forged product identities, contents, box metadata and invalid batch indice
       assert.throws(() => stored(f, bad, [f.stone]))
     }
     stored(f, result, [f.stone])
+    assert.equal(f.db.getBalance(owner.uuid, f.stone.itemKey), 0)
     for (const index of [-1, 0.5, '0', 1]) assert.throws(() => f.ledger.settleBatch('packing:1', index, result, [f.stone]))
     assert.throws(() => f.ledger.settleBatch('packing:1', 0, result, [qty(f.stone, 19)]))
-    assert.equal(f.db.getBalance(owner.uuid, f.box.itemKey), 3)
+    assert.equal(f.db.getBalance(owner.uuid, f.box.itemKey), 2)
     assert.equal(f.db.db.prepare('SELECT COUNT(*) AS n FROM packing_batches').get().n, 0)
   } finally { f.close() }
 })
@@ -192,9 +203,9 @@ test('settlement rollback restores product rows, balances, reservations and jour
     stored(f, result)
     f.db.db.exec("CREATE TRIGGER fail_packing BEFORE INSERT ON packing_batches BEGIN SELECT RAISE(ABORT, 'injected'); END")
     assert.throws(() => f.ledger.settleBatch('packing:1', 0, result, [f.stone]), /injected/)
-    assert.equal(f.db.getItemByKey(result.itemKey), null)
-    assert.equal(f.db.getBalance(owner.uuid, f.box.itemKey), 3)
-    assert.equal(f.db.getBalance(owner.uuid, f.stone.itemKey), 20)
+    assert.equal(f.db.getBalance(owner.uuid, result.itemKey), 1)
+    assert.equal(f.db.getBalance(owner.uuid, f.box.itemKey), 2)
+    assert.equal(f.db.getBalance(owner.uuid, f.stone.itemKey), 0)
     assert.equal(f.ledger.get('packing:1').data.batchIndex, 0)
     assert.equal(f.db.db.prepare("SELECT COUNT(*) AS n FROM inventory_reservations WHERE reservation_id='packing:1'").get().n, 2)
     assert.equal(f.db.db.prepare("SELECT COUNT(*) AS n FROM transactions WHERE type='packing_batch'").get().n, 0)
@@ -497,18 +508,16 @@ test('malformed or unknown raw container entries and hidden legacy contents cann
   } finally { f.close() }
 })
 
-test('settlement validates remaining reservation and current owner balance before product upsert', () => {
+test('settlement validates remaining reservation against the original inputs after physical return', () => {
   const f = fixture()
   try {
     f.ledger.begin(f.input())
     stored(f)
-    f.db.adjustBalance(owner.uuid, f.stone.itemKey, -1)
-    assert.throws(() => f.ledger.settleBatch('packing:1', 0, product(f), [f.stone]), /shortage/)
-    assert.equal(f.db.getItemByKey(product(f).itemKey), null)
-    f.db.adjustBalance(owner.uuid, f.stone.itemKey, 1)
+    assert.equal(f.db.getBalance(owner.uuid, f.stone.itemKey), 0)
+    assert.equal(f.db.getBalance(owner.uuid, product(f).itemKey), 1)
     f.db.db.prepare("UPDATE inventory_reservations SET amount=19 WHERE reservation_id='packing:1' AND item_key=?").run(f.stone.itemKey)
     assert.throws(() => f.ledger.settleBatch('packing:1', 0, product(f), [f.stone]), /shortage/)
-    assert.equal(f.db.getBalance(owner.uuid, f.box.itemKey), 3)
+    assert.equal(f.db.getBalance(owner.uuid, f.box.itemKey), 2)
     assert.equal(f.db.db.prepare('SELECT COUNT(*) AS n FROM packing_batches').get().n, 0)
   } finally { f.close() }
 })
@@ -547,6 +556,7 @@ test('partial withdrawal can convert a verified subset and conversion journal re
       returnIntent: { chests: [{ chestId: 'return', before: [] }], returned: [result] } }
     f.ledger.checkpoint('packing:1', 'returning', data)
     f.ledger.checkpoint('packing:1', 'stored', { ...data, held: [], storedProof: { chests: [{ chestId: 'return', after: [result] }], inventoryAfter: [] } })
+    applyStoredSlots(f, result, [qty(f.stone, 7)])
     const settled = f.ledger.settleBatch('packing:1', 0, result, [qty(f.stone, 7)])
     assert.equal(settled.full, false)
     const journal = JSON.parse(f.db.db.prepare('SELECT proof_json AS proof FROM packing_batches').get().proof)

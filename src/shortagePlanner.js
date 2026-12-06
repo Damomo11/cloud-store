@@ -70,24 +70,16 @@ function addCraftOutputs (stock, plan, fallbackItem, fallbackAmount) {
   const steps = Array.isArray(plan?.craftSteps) ? plan.craftSteps : []
   const targetName = itemName(normalizeItemId(fallbackItem))
   const targetAmount = positiveAmount(fallbackAmount)
-  if (!steps.length) {
-    subtractCraftUses(stock, plan?.inventoryUses)
-    if (targetName && targetAmount) stock[targetName] = (stock[targetName] || 0) + targetAmount
-    return
-  }
-
   // inventoryUses are the leaves taken from the owner's stock. Intermediate
   // inputs are settled below when their produced batches are consumed.
   subtractCraftUses(stock, plan?.inventoryUses)
-  const producedNames = new Set()
+  const produced = new Map()
   for (const step of steps) {
     const times = positiveAmount(step?.times) || 1
     for (const input of step?.inputs || []) {
       const name = itemName(normalizeItemId(input?.names?.[0] || input?.name || input?.itemId))
       const amount = positiveAmount(input?.count) * times
-      if (name && amount && producedNames.has(name)) {
-        stock[name] = Math.max(0, Number(stock[name] || 0) - amount)
-      }
+      if (produced.has(name)) produced.set(name, Math.max(0, produced.get(name) - amount))
     }
     const outputs = Array.isArray(step?.outputs) && step.outputs.length
       ? step.outputs
@@ -96,13 +88,11 @@ function addCraftOutputs (stock, plan, fallbackItem, fallbackAmount) {
       const name = itemName(normalizeItemId(output?.name || output?.itemId))
       const amount = positiveAmount(output?.count ?? output?.amount) * times
       if (!name || !amount) continue
-      stock[name] = (stock[name] || 0) + amount
-      producedNames.add(name)
+      produced.set(name, (produced.get(name) || 0) + amount)
     }
   }
-  if (targetName && targetAmount) {
-    stock[targetName] = Math.max(0, Number(stock[targetName] || 0) - targetAmount)
-  }
+  if (produced.has(targetName)) produced.set(targetName, Math.max(0, produced.get(targetName) - targetAmount))
+  for (const [name, amount] of produced) stock[name] = (stock[name] || 0) + amount
 }
 
 function classifyCraftFailure (reason) {
@@ -120,7 +110,7 @@ function craftTargetVariant (shortage, requests, catalog) {
     : null
 }
 
-function planShortages ({ requests = [], allocations = [], availableCraftStock = {}, availableCraftStockByOwner = null, loadAvailableCraftStockByOwner = null, config, catalog, craftPlanner = defaultCraftPlanner, stockOnly = false } = {}) {
+function planShortages ({ requests = [], allocations = [], availableCraftStock = {}, availableCraftStockByOwner = null, loadAvailableCraftStockByOwner = null, config, catalog, bot, craftPlanner = defaultCraftPlanner, stockOnly = false } = {}) {
   const normalizedRequests = requests.map((request, requestIndex) => ({
     ...request,
     requestIndex,
@@ -208,14 +198,13 @@ function planShortages ({ requests = [], allocations = [], availableCraftStock =
           item: target,
           quantity: shortage.missing,
           available: { ...candidate.stock },
-          config,
+          config, bot,
           forceCraft: true
         })
       } catch (error) {
         planned = { ok: false, reason: 'planner_error', error: error?.message || String(error) }
       }
       if (planned?.ok && planned.plan) {
-        subtractCraftUses(candidate.stock, planned.plan.inventoryUses)
         addCraftOutputs(candidate.stock, planned.plan, target, shortage.missing)
         plannedOwnerUuid = candidate.ownerUuid
         break

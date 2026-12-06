@@ -819,7 +819,7 @@ class CraftController {
         const allocations = this.allocate(planned.plan.inventoryUses, rows)
         const id = `craft:${randomUUID()}`
         let operation = this.ledger.begin({ id, botId: this.botId, owner: request.owner, actor: request.actor, target: planned.command.target, allocations,
-          data: { held: [], pending: null, physicalTotals: this.physicalTotals(), accountTotalsAtStart: this.db.getLedgerTotals(), stepIndex: 0,
+          data: { held: [], pending: null, physicalTotals: this.physicalTotals(), stepIndex: 0,
             progress: { stepIndex: 0, nextTrigger: 0 }, plan: planned.command,
             boxReservations: this.ledger.boxReservations(allocations) } })
         this.debug('controller.operation_started', {
@@ -925,19 +925,9 @@ class CraftController {
             }
           }
           this.assertCleanInventory()
-          const targetId = `minecraft:${planned.command.target.name}`
-          const ownerTarget = this.db.getOwnerBalances(request.owner.uuid).filter(item => item.itemId === targetId).reduce((sum, item) => sum + item.amount, 0)
-          const physicalTarget = this.physicalTotals().filter(item => item.itemId === targetId).reduce((sum, item) => sum + item.amount, 0)
-          if (ownerTarget < request.quantity || physicalTarget < request.quantity) throw new Error('合成结束时目标库存未达到请求数量。')
-          operation = this.ledger.finish(id, 'complete')
-          this.debug('controller.operation_complete', {
-            operationId: id,
-            elapsedMs: performance.now() - requestStartedAt,
-            target: planned.command.target,
-            ownerTarget,
-            physicalTarget
-          })
-          return { status: 'complete', operationId: id, target: operation.target }
+          const delivery = this.ledger.completeDelivery(id)
+          this.debug('controller.operation_complete', { ...delivery, elapsedMs: performance.now() - requestStartedAt })
+          return delivery
         } catch (error) {
           this.debug('controller.operation_failure', {
             operationId: id,
@@ -1150,13 +1140,9 @@ class CraftController {
           }
         }
         this.assertCleanInventory()
-        const targetId = `minecraft:${plan.target.name}`
-        const ownerTarget = this.db.getOwnerBalances(operation.owner.uuid).filter(item => item.itemId === targetId).reduce((sum, item) => sum + item.amount, 0)
-        const physicalTarget = this.physicalTotals().filter(item => item.itemId === targetId).reduce((sum, item) => sum + item.amount, 0)
-        if (ownerTarget < plan.target.quantity || physicalTarget < plan.target.quantity) throw new Error('合成结束时目标库存未达到请求数量。')
-        operation = this.ledger.finish(id, 'complete')
-        this.debug('controller.operation_complete', { operationId: id, resumed: true, elapsedMs: performance.now() - requestStartedAt, target: plan.target })
-        return { status: 'complete', operationId: id, target: operation.target }
+        const delivery = this.ledger.completeDelivery(id)
+        this.debug('controller.operation_complete', { ...delivery, resumed: true, elapsedMs: performance.now() - requestStartedAt })
+        return delivery
       })()
     } catch (error) {
       const reconciledTarget = this.targetChestReconciliation(error)

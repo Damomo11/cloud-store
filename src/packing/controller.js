@@ -121,7 +121,7 @@ class PackingController {
         if (jobs.some(job => job.remaining > 0)) throw new Error('Packing batch lacks enough registered source stock')
         const chests = []
         for (const chestId of sources) {
-          const recorded = this.db.listChestSlots().filter(row => row.chestId === chestId && Number.isInteger(row.slot))
+          const recorded = this.db.listChestSlots(chestId).filter(row => Number.isInteger(row.slot))
           const snapshot = await this.storage.read(chestId, check, false)
           if (!this.warehouse.sameCraftChestSlots(snapshot.slots, recorded)) throw new Error('Packing source snapshot differs from registered slots')
           if (snapshot.player.length) throw new Error('Packing batch must start physically clean')

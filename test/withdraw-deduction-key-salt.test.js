@@ -1,3 +1,4 @@
+const { moveStock } = require('./helpers/physical-stock')
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
@@ -57,6 +58,7 @@ function createService (ServiceClass, db, options = {}) {
     goHomeIfAway: async () => {},
     goHome: async () => {},
     withdrawAllocations: async () => {
+      moveStock(db, OWNER.uuid, ITEM, -1)
       inventory = [{ ...ITEM, count: 1 }]
       return { withdrawn: [{ ...ITEM, amount: 1 }], missing: [], unlocated: [], searchedUnlocatedBarrels: 0 }
     },
@@ -110,7 +112,7 @@ function withdrawTransactions (db) {
 test('delivered withdrawals deduct the balance and stamp a salted idempotency key', async () => {
   const fixture = createDb()
   try {
-    fixture.db.addBalanceItems(OWNER.uuid, [{ ...ITEM, amount: 1 }])
+    moveStock(fixture.db, OWNER.uuid, ITEM, 1)
 
     const { result } = await runOneWithdraw(require('../src/service'), fixture.db)
 
@@ -127,16 +129,15 @@ test('delivered withdrawals deduct the balance and stamp a salted idempotency ke
 test('same process keeps retry dedupe semantics for an identical key', async () => {
   const fixture = createDb()
   try {
-    fixture.db.addBalanceItems(OWNER.uuid, [{ ...ITEM, amount: 1 }])
-    fixture.db.addBalanceItems(OWNER.uuid, [{ ...ITEM, amount: 1 }])
+    moveStock(fixture.db, OWNER.uuid, ITEM, 1)
+    moveStock(fixture.db, OWNER.uuid, ITEM, 1)
 
     const ServiceClass = require('../src/service')
     const first = await runOneWithdraw(ServiceClass, fixture.db)
-    const second = await runOneWithdraw(ServiceClass, fixture.db)
-
-    assert.equal(fixture.db.getBalance(OWNER.uuid, ITEM.itemKey), 1, '同进程同键只扣一次（防双扣语义不变）')
-    assert.equal(first.result.allDeducted.length, 1)
-    assert.equal(second.result.allDeducted.length, 1)
+    const key = withdrawTransactions(fixture.db)[0].deductionKey
+    const replay = fixture.db.applyWithdrawDeduction(key, [{ ownerUuid: OWNER.uuid, username: OWNER.username, items: first.result.allDeducted }], '恢复确认')
+    assert.equal(replay.applied, false)
+    assert.equal(fixture.db.getBalance(OWNER.uuid, ITEM.itemKey), 1)
     const rows = withdrawTransactions(fixture.db)
     assert.equal(rows.length, 1, '第二次命中幂等键，不产生新交易')
   } finally {
@@ -148,12 +149,12 @@ test('a restart (fresh salt) with a reused task id still deducts the balance', a
   const fixture = createDb()
   try {
     // 重启前：任务 taskId=7 正常交付并扣账。
-    fixture.db.addBalanceItems(OWNER.uuid, [{ ...ITEM, amount: 1 }])
+    moveStock(fixture.db, OWNER.uuid, ITEM, 1)
     await runOneWithdraw(loadFreshServiceModule(), fixture.db)
     assert.equal(fixture.db.getBalance(OWNER.uuid, ITEM.itemKey), 0)
 
     // 重启后：任务序号归零，新任务的 taskId 仍是 7（旧实现会生成完全相同的幂等键）。
-    fixture.db.addBalanceItems(OWNER.uuid, [{ ...ITEM, amount: 1 }])
+    moveStock(fixture.db, OWNER.uuid, ITEM, 1)
     const { result } = await runOneWithdraw(loadFreshServiceModule(), fixture.db)
 
     assert.equal(fixture.db.getBalance(OWNER.uuid, ITEM.itemKey), 0, '重启后同 taskId 的交付必须照常扣账')
@@ -169,9 +170,10 @@ test('a restart (fresh salt) with a reused task id still deducts the balance', a
 test('applyWithdrawDeduction reports applied=false instead of double deducting', () => {
   const fixture = createDb()
   try {
-    fixture.db.addBalanceItems(OWNER.uuid, [{ ...ITEM, amount: 1 }])
+    moveStock(fixture.db, OWNER.uuid, ITEM, 1)
 
     const groups = [{ ownerUuid: OWNER.uuid, username: OWNER.username, items: [{ ...ITEM, amount: 1 }] }]
+    moveStock(fixture.db, OWNER.uuid, ITEM, -1)
     const first = fixture.db.applyWithdrawDeduction('withdraw:bota:7:1:saltA', groups)
     const second = fixture.db.applyWithdrawDeduction('withdraw:bota:7:1:saltA', groups)
 

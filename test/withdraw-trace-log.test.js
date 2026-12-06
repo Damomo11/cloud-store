@@ -86,6 +86,7 @@ function makeContainer (readSlots) {
   return {
     inventoryStart: 27,
     inventoryEnd: 63,
+    slots: Array.from({ length: 63 }, (_, n) => slots.find(row => row.slot === n) || null),
     items: () => slots.filter(entry => entry.count > 0),
     close: () => {}
   }
@@ -96,6 +97,7 @@ function createTracedWarehouse (chests) {
   const readsByChest = new Map(chests.map(chest => [chest.chestId, chest.reads.map(read => read.map(entry => ({ ...entry })))]))
 
   const db = {
+    transaction: fn => fn(),
     getItemByKey: key => key === ITEM.itemKey ? { ...ITEM } : null,
     listSlotsForItemKey: () => chests.flatMap(chest => [
       {

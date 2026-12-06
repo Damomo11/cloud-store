@@ -1,4 +1,5 @@
 const test = require('node:test')
+const { moveStock } = require('./helpers/physical-stock')
 const assert = require('node:assert/strict')
 const { EventEmitter } = require('node:events')
 const fs = require('node:fs')
@@ -187,18 +188,22 @@ test('shulker reservation reserves the source box instead of nonexistent loose c
   }
 })
 
-test('shulker extraction atomically replaces the box balance and credits extracted loose items', () => {
+test('shulker extraction keeps the returned box in stock and held loose items in transit', () => {
   const fixture = createDb()
   const oldBox = { itemKey: 'old-box', itemId: 'minecraft:shulker_box', displayName: '潜影盒', nbtJson: '', metaJson: '{"contents":64}', amount: 1 }
   const newBox = { itemKey: 'new-box', itemId: 'minecraft:shulker_box', displayName: '潜影盒', nbtJson: '', metaJson: '{"contents":59}', amount: 1 }
   const target = { itemKey: 'target-key', itemId: 'minecraft:diamond', displayName: '钻石', nbtJson: '', metaJson: '', amount: 5 }
   try {
-    fixture.db.addBalanceItems('owner', [oldBox])
+    moveStock(fixture.db, 'owner', oldBox, 1)
+    moveStock(fixture.db, 'owner', oldBox, -1)
+    moveStock(fixture.db, 'owner', newBox, 1)
     fixture.db.applyShulkerExtraction('owner', oldBox.itemKey, newBox, [target], 'Player')
 
     assert.equal(fixture.db.getBalance('owner', oldBox.itemKey), 0)
     assert.equal(fixture.db.getBalance('owner', newBox.itemKey), 1)
-    assert.equal(fixture.db.getBalance('owner', target.itemKey), 5)
+    assert.equal(fixture.db.getBalance('owner', target.itemKey), 0)
+    const movement = fixture.db.db.prepare("SELECT items_json FROM transactions WHERE type='shulker_repack'").get()
+    assert.equal(JSON.parse(movement.items_json)[0].amount, 5)
     const transaction = fixture.db.db.prepare('SELECT type, status FROM transactions ORDER BY id DESC LIMIT 1').get()
     assert.deepEqual(transaction, { type: 'shulker_repack', status: 'ok' })
   } finally {
@@ -212,7 +217,7 @@ test('shulker repack recovery commits balances once and removes its journal atom
   const newBox = { itemKey: 'journal-new-box', itemId: 'minecraft:shulker_box', displayName: '潜影盒', nbtJson: '', metaJson: '{"contents":59}' }
   const target = { itemKey: 'journal-target', itemId: 'minecraft:diamond', displayName: '钻石', nbtJson: '', metaJson: '' }
   try {
-    fixture.db.addBalanceItems('owner', [{ ...oldBox, amount: 1 }])
+    moveStock(fixture.db, 'owner', oldBox, 1)
     fixture.db.beginShulkerRepackRecovery('bot-a', {
       ownerUuid: 'owner',
       ownerUsername: 'Player',
@@ -222,6 +227,8 @@ test('shulker repack recovery commits balances once and removes its journal atom
       beforeAmount: 64,
       requestedAmount: 5
     })
+    moveStock(fixture.db, 'owner', oldBox, -1)
+    moveStock(fixture.db, 'owner', newBox, 1)
     fixture.db.markShulkerRepackPhysicalChange('bot-a', newBox, [{ ...target, amount: 5 }])
 
     const committed = fixture.db.commitShulkerRepackRecovery('bot-a')
@@ -229,7 +236,9 @@ test('shulker repack recovery commits balances once and removes its journal atom
     assert.equal(committed.state, 'physical_changed')
     assert.equal(fixture.db.getBalance('owner', oldBox.itemKey), 0)
     assert.equal(fixture.db.getBalance('owner', newBox.itemKey), 1)
-    assert.equal(fixture.db.getBalance('owner', target.itemKey), 5)
+    assert.equal(fixture.db.getBalance('owner', target.itemKey), 0)
+    const movement = fixture.db.db.prepare("SELECT items_json FROM transactions WHERE type='shulker_repack'").get()
+    assert.equal(JSON.parse(movement.items_json)[0].amount, 5)
     assert.equal(fixture.db.getShulkerRepackRecovery('bot-a'), null)
     assert.equal(fixture.db.commitShulkerRepackRecovery('bot-a'), null)
     assert.equal(fixture.db.db.prepare("SELECT COUNT(*) AS count FROM transactions WHERE type = 'shulker_repack'").get().count, 1)
@@ -413,6 +422,7 @@ test('disconnect recovery stores held items before committing the pending shulke
       pending = null
       return result
     },
+    saveRecoveryTask: task => events.push(task.phase),
     addCommandReply: () => {},
     clearRecoveryTask: () => { taskCleared = true },
     ownerLabel: () => 'Player'
@@ -432,7 +442,7 @@ test('disconnect recovery stores held items before committing the pending shulke
 
   await service.recoverPersistedTaskOnSpawn()
 
-  assert.deepEqual(events, ['home', 'deposit', 'commit'])
+  assert.deepEqual(events, ['home', 'withdraw_return_home', 'deposit', 'commit'])
   assert.equal(taskCleared, true)
   assert.equal(pending, null)
 })
@@ -476,6 +486,8 @@ test('taking a shulker waits for the delayed inventory update after the barrel c
   const existing = { ...box, slot: 9 }
   let inventory = [existing]
   const container = {
+    slots: Array.from({ length: 63 }, (_, n) => n === 4 ? { ...box, slot: 4 } : null),
+    inventoryStart: 27,
     close: () => setTimeout(() => { inventory = [existing, box] }, 25)
   }
   const bot = { inventory: { items: () => inventory } }
@@ -487,7 +499,7 @@ test('taking a shulker waits for the delayed inventory update after the barrel c
   const warehouse = new Warehouse(bot, {}, catalog, config)
   warehouse.openContainerAt = async () => container
   warehouse.countContainerItem = () => 1
-  warehouse.tryWithdrawExactFrom = async () => 1
+  warehouse.tryWithdrawExactFrom = async () => { container.slots[4] = null; return 1 }
   warehouse.refreshChestSnapshot = () => {}
 
   const taken = await warehouse.takeOneShulkerFromChest(
@@ -1376,7 +1388,7 @@ test('resolveStuckShulkerRepack commits a stuck physical_changed record and clea
   const newBox = { itemKey: 'stuck-new-box', itemId: 'minecraft:shulker_box', displayName: '潜影盒', nbtJson: '', metaJson: '{"contents":59}' }
   const target = { itemKey: 'stuck-target', itemId: 'minecraft:diamond', displayName: '钻石', nbtJson: '', metaJson: '' }
   try {
-    fixture.db.addBalanceItems('owner', [{ ...oldBox, amount: 1 }])
+    moveStock(fixture.db, 'owner', oldBox, 1)
     fixture.db.beginShulkerRepackRecovery('bot-a', {
       ownerUuid: 'owner',
       ownerUsername: 'Player',
@@ -1386,6 +1398,7 @@ test('resolveStuckShulkerRepack commits a stuck physical_changed record and clea
       beforeAmount: 64,
       requestedAmount: 5
     })
+    moveStock(fixture.db, 'owner', oldBox, -1)
     fixture.db.markShulkerRepackPhysicalChange('bot-a', newBox, [{ ...target, amount: 5 }], 'source_chest=chest-1')
 
     const resolved = fixture.db.resolveStuckShulkerRepack('bot-a', [
@@ -1396,8 +1409,10 @@ test('resolveStuckShulkerRepack commits a stuck physical_changed record and clea
     assert.equal(resolved.committed, true)
     assert.equal(fixture.db.getShulkerRepackRecovery('bot-a'), null)
     assert.equal(fixture.db.getBalance('owner', oldBox.itemKey), 0)
-    assert.equal(fixture.db.getBalance('owner', newBox.itemKey), 1)
-    assert.equal(fixture.db.getBalance('owner', target.itemKey), 5)
+    assert.equal(fixture.db.getBalance('owner', newBox.itemKey), 0)
+    assert.equal(fixture.db.getBalance('owner', target.itemKey), 0)
+    const movement = fixture.db.db.prepare("SELECT items_json FROM transactions WHERE type='shulker_repack'").get()
+    assert.equal(JSON.parse(movement.items_json)[0].amount, 5)
     assert.equal(fixture.db.resolveStuckShulkerRepack('bot-a', [], 'again'), null)
     assert.equal(fixture.db.db.prepare("SELECT COUNT(*) AS count FROM inventory_mismatches WHERE status = 'open'").get().count, 0)
   } finally {
@@ -1405,13 +1420,13 @@ test('resolveStuckShulkerRepack commits a stuck physical_changed record and clea
   }
 })
 
-test('resolveStuckShulkerRepack credits only the extracted items actually held by the bot', () => {
+test('resolveStuckShulkerRepack journals only the extracted items actually held by the bot', () => {
   const fixture = createDb()
   const oldBox = { itemKey: 'partial-old-box', itemId: 'minecraft:shulker_box', displayName: '潜影盒', nbtJson: '', metaJson: '{"contents":64}' }
   const newBox = { itemKey: 'partial-new-box', itemId: 'minecraft:shulker_box', displayName: '潜影盒', nbtJson: '', metaJson: '{"contents":62}' }
   const target = { itemKey: 'partial-target', itemId: 'minecraft:diamond', displayName: '钻石', nbtJson: '', metaJson: '' }
   try {
-    fixture.db.addBalanceItems('owner', [{ ...oldBox, amount: 1 }])
+    moveStock(fixture.db, 'owner', oldBox, 1)
     fixture.db.beginShulkerRepackRecovery('bot-a', {
       ownerUuid: 'owner',
       ownerUsername: 'Player',
@@ -1421,6 +1436,7 @@ test('resolveStuckShulkerRepack credits only the extracted items actually held b
       beforeAmount: 64,
       requestedAmount: 5
     })
+    moveStock(fixture.db, 'owner', oldBox, -1)
     fixture.db.markShulkerRepackPhysicalChange('bot-a', newBox, [{ ...target, amount: 5 }], 'source_chest=chest-1')
 
     const resolved = fixture.db.resolveStuckShulkerRepack('bot-a', [
@@ -1431,8 +1447,10 @@ test('resolveStuckShulkerRepack credits only the extracted items actually held b
     assert.equal(resolved.committed, true)
     assert.equal(fixture.db.getShulkerRepackRecovery('bot-a'), null)
     assert.equal(fixture.db.getBalance('owner', oldBox.itemKey), 0)
-    assert.equal(fixture.db.getBalance('owner', newBox.itemKey), 1)
-    assert.equal(fixture.db.getBalance('owner', target.itemKey), 2)
+    assert.equal(fixture.db.getBalance('owner', newBox.itemKey), 0)
+    assert.equal(fixture.db.getBalance('owner', target.itemKey), 0)
+    const movement = fixture.db.db.prepare("SELECT items_json FROM transactions WHERE type='shulker_repack'").get()
+    assert.equal(JSON.parse(movement.items_json)[0].amount, 2)
   } finally {
     fixture.close()
   }
@@ -1490,6 +1508,7 @@ test('resolveStuckShulkerRepack clears an uncommittable record and records a mis
     })
     fixture.db.markShulkerRepackPhysicalChange('bot-a', newBox, [{ ...target, amount: 5 }], 'source_chest=chest-1')
 
+    fixture.db.db.exec("CREATE TRIGGER reject_repack BEFORE INSERT ON transactions WHEN NEW.type = 'shulker_repack' BEGIN SELECT RAISE(ABORT, 'uncommittable repack'); END")
     const resolved = fixture.db.resolveStuckShulkerRepack('bot-a', [
       { itemKey: newBox.itemKey, amount: 1 },
       { itemKey: target.itemKey, amount: 5 }
@@ -1592,6 +1611,7 @@ test('death recovery resolves a stuck physical_changed record when the bot holds
       events.push(`resolve:${botId}:${reason}:held=${held.length}`)
       return { recovery: pending, committed: true }
     },
+    saveRecoveryTask: task => events.push(task.phase),
     addCommandReply: () => {},
     clearRecoveryTask: () => { events.push('clear-task') },
     ownerLabel: () => 'Player'
@@ -1605,7 +1625,7 @@ test('death recovery resolves a stuck physical_changed record when the bot holds
   const config = structuredClone(DEFAULT_CONFIG)
   config.server.botName = 'BotA'
   const service = new CloudStoreService(bot, db, catalog, warehouse, config)
-  service.deathContext = { type: 'withdraw', username: 'Player', phase: 'withdraw_dropping' }
+  service.deathContext = { type: 'withdraw', username: 'Player', phase: 'withdraw_dropping', owner: { uuid: 'owner', username: 'Player' } }
 
   await service.handleRespawn()
 
@@ -1865,4 +1885,27 @@ test('confirmed mismatch dumps the batch items into the chest and refreshes the 
 
   assert.deepEqual(events, ['open', 'deposit', 'refresh', 'close'])
   assert.equal(inventory.length, 0, '背包中的该批物品已全部放进木桶')
+})
+
+test('换槽的源盒用唯一新槽 17 重新打开与复核，多个候选不会被点击', async () => {
+  const target = { itemKey: 'wood', itemId: 'minecraft:spruce_planks' }
+  const box = { name: 'shulker_box', slot: 17, count: 1, itemId: 'minecraft:shulker_box', itemKey: 'changed' }
+  const loose = { ...target, count: 2, slot: 20 }
+  const held = [box, loose]
+  const config = structuredClone(DEFAULT_CONFIG); config.timing.containerSettleMs = 0
+  const warehouse = new Warehouse({ inventory: { items: () => held } }, {}, {
+    fromPrismarineItem: i => ({ ...i, amount: i.count }),
+    extractShulkerContents: () => [{ item: target, amount: 3 }]
+  }, config)
+  const opened = []
+  warehouse.openQuickShulkerWindow = async (key, slot) => {
+    opened.push([key, slot])
+    return { items: () => [{ ...target, slot: 0, count: 3 }], close () {} }
+  }
+  const args = { allocation: target, sourceKey: 'old', sourceItem: box, sourceSlot: 9, available: 5, planned: 2, inventoryBaseline: 0 }
+  assert.equal((await warehouse.recoverShulkerExtractionMismatch(args)).resolved, true)
+  assert.deepEqual(opened, [['changed', 17]])
+  held.push({ ...box, slot: 21 })
+  assert.equal((await warehouse.recoverShulkerExtractionMismatch(args)).resolved, false)
+  assert.equal(opened.length, 1)
 })

@@ -32,20 +32,20 @@ test('sync reconcile deducts owner balance for missing items and writes a sync_d
     const result = fixture.db.reconcileTotalsToMomo([])
 
     assert.equal(fixture.db.getBalance('player-a', 'diamond-key'), 0, '账面余额与实物一致')
-    assert.equal(result.unresolved.length, 1)
-    assert.equal(result.unresolved[0].amount, 3, '缺失量照常进入 unresolved 统计')
+    assert.equal(result.deductedUnlocated.length, 1)
+    assert.equal(result.deductedUnlocated[0].amount, 3)
     const tx = fixture.db.db.prepare("SELECT * FROM transactions WHERE type = 'sync_deduct'").get()
     assert.ok(tx, '写入 sync_deduct 流水')
     assert.equal(tx.player_uuid, 'player-a')
     const mismatch = fixture.db.db.prepare("SELECT * FROM inventory_mismatches WHERE status = 'open'").get()
     assert.ok(mismatch, '异常仍登记留痕')
-    assert.match(mismatch.note, /已自动扣除账面 x3/)
+    assert.match(mismatch.note, /无着账.*扣除 x3/)
   } finally {
     fixture.close()
   }
 })
 
-test('momo covers the shortage first, owners pay only the remainder', () => {
+test('reconcile consumes each owner’s unlocated claim and reports the momo share', () => {
   const fixture = createDb()
   try {
     fixture.db.addBalanceItems(fixture.db.momoOwner, [diamond(1)])
@@ -56,7 +56,7 @@ test('momo covers the shortage first, owners pay only the remainder', () => {
     assert.equal(fixture.db.getBalance(fixture.db.momoOwner, 'diamond-key'), 0)
     assert.equal(fixture.db.getBalance('player-a', 'diamond-key'), 0)
     assert.equal(result.removedFromMomo[0].amount, 1, 'momo 先兜底 1 个')
-    assert.equal(result.unresolved[0].amount, 4, 'unresolved 统计的是 momo 兜底后的剩余缺口')
+    assert.equal(result.deductedUnlocated.reduce((sum, row) => sum + row.amount, 0), 5)
   } finally {
     fixture.close()
   }
@@ -73,7 +73,7 @@ test('shortage spread across vault and player deducts both owners', () => {
     assert.equal(fixture.db.getBalance('vault:main', 'diamond-key'), 0)
     assert.equal(fixture.db.getBalance('player-a', 'diamond-key'), 0)
     const notes = fixture.db.db.prepare("SELECT owner_uuid AS owner FROM inventory_mismatches WHERE status = 'open' ORDER BY id").all()
-    assert.deepEqual(notes.map(row => row.owner), ['vault:main', 'player-a'])
+    assert.deepEqual(notes.map(row => row.owner).sort(), ['player-a', 'vault:main'])
   } finally {
     fixture.close()
   }

@@ -73,15 +73,6 @@ function createBot (config, onMsaCode) {
   // 1.21.6+ 需在 configuration 阶段声明 servux 通道（详见 servux.js 注释）
   hookEarlyChannelRegister(bot)
 
-  // 登录后按协商出的真实版本切换 catalog（26.3 字典含 26.2/26.3 新物品）
-  bot.once('login', () => {
-    const negotiated = bot.registry?.version?.minecraftVersion
-    if (!negotiated || negotiated === currentCatalogVersion) return
-    console.log(`[via] 服务器实际版本 ${negotiated}，切换物品字典（原 ${currentCatalogVersion}）`)
-    currentCatalogVersion = negotiated
-    attachCatalog(createCatalogForVersion(negotiated))
-  })
-
   // 26.x（1.21.2+）机制：客户端要发 player_loaded 告诉服务器"加载完成"，
   // 服务器收到后才开始推区块/坐标/keepalive。以前 1.21.11 直连靠服务器端
   // Via 代发，现在直连 26.3 必须自己发，不然 30 秒 keepalive 超时被踢。
@@ -144,9 +135,9 @@ configureTraceLog(config.traceLog)
 let hotReloadNotifyChecked = false
 const db = new StoreDb(path.resolve(process.cwd(), 'data', 'cloud-store.sqlite'), config)
 const subscriptions = new SubscriptionManager(db, config)
-const catalog = createCatalogForVersion(viaRuntime.catalogVersion)
+let catalog = createCatalogForVersion(viaRuntime.catalogVersion)
 attachCatalog(catalog)
-// 当前生效的物品字典版本；bot 登录按协商版本自适应（见 createBot 里的 login 钩子）
+// 当前生效的物品字典版本，在当前连接完成登录时更新。
 let currentCatalogVersion = viaRuntime.catalogVersion
 
 const configuredAccounts = (Array.isArray(config.bots) && config.bots.length ? config.bots : [config.server])
@@ -362,21 +353,22 @@ function launchBot (state) {
     taskPool.cushionLeaseRegistry
   )
   const service = new CloudStoreService(bot, db, catalog, warehouse, launchConfig, taskPool, subscriptions)
-  // 26.x 会话按协商版本切换物品字典时，同步替换 warehouse/service 的 catalog 实例。
-  // createBot 内的 login 处理器只更新 db——不替换的话 servux 的数字 id 转换、指纹
-  // 归一化仍按启动时的 1.21.11 目录计算（2026-11 部署实测：26.3 会话里 hay_block
-  // 被转成 1.21.11 的 504 → 同一只潜影盒两条路径指纹不同 → 幽灵条目/取出失败）。
-  let warehouseCatalogVersion = launchConfig.server.version
+  // 登录和重连都把服务、仓储与执行器绑定到协商版本的同一份目录。
   bot.once('login', () => {
+    if (state.bot !== bot) return
     const negotiated = bot.registry?.version?.minecraftVersion
-    if (!negotiated || negotiated === warehouseCatalogVersion) return
-    if (!db.catalog) return
+    if (!negotiated) return
+    if (negotiated !== currentCatalogVersion) {
+      const nextCatalog = createCatalogForVersion(negotiated)
+      attachCatalog(nextCatalog)
+      catalog = nextCatalog
+      currentCatalogVersion = negotiated
+    }
     warehouse.setCatalog(db.catalog)
     service.setCatalog(db.catalog)
     // executor 的 catalog/registry/Item 一起切到协商版本，否则数字 id 跨字典
     // 错位（合成会拿旧字典的 id 查新 registry 的配方）。
     bot._craftingExecutor?.setCatalog?.(db.catalog)
-    warehouseCatalogVersion = negotiated
     console.log(`[via] warehouse/service 物品字典已切换到 ${negotiated}`)
   })
 

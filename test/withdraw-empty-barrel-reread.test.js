@@ -20,6 +20,7 @@ function makeContainer (readSlots) {
   return {
     inventoryStart: 27,
     inventoryEnd: 63,
+    slots: Array.from({ length: 63 }, (_, n) => slots.find(row => row.slot === n) || null),
     items: () => slots.filter(entry => entry.count > 0),
     close: () => {}
   }
@@ -32,6 +33,7 @@ function createWarehouse (chests, configOverrides = {}) {
   const snapshotCalls = []
 
   const db = {
+    transaction: fn => fn(),
     getItemByKey: key => key === ITEM.itemKey ? { ...ITEM } : null,
     listSlotsForItemKey: () => chests.flatMap(chest => [
       {
@@ -44,7 +46,7 @@ function createWarehouse (chests, configOverrides = {}) {
       }
     ]),
     upsertChest: () => {},
-    replaceChestSlots: (chestId, slots) => snapshotCalls.push({ chestId, slots })
+    replaceChestSlots: (chestId, slots, context) => { snapshotCalls.push({ chestId, slots, context }) }
   }
   const catalog = {
     fromPrismarineItem: entry => entry.name === 'dirt' ? { ...DIRT } : { ...ITEM }
@@ -89,7 +91,7 @@ test('completely empty barrel read is retried and withdrawal succeeds after the 
   assert.equal(openCalls.length, 2, 'empty window must be reopened once before trusting the read')
   assert.equal(result.withdrawn.reduce((sum, item) => sum + item.amount, 0), 10)
   assert.equal(result.missing.length, 0)
-  assert.equal(snapshotCalls.length, 1, 'chest record is refreshed from the trusted read')
+  assert.equal(snapshotCalls.length, 2, 'chest record is refreshed from the trusted read')
 })
 
 test('barrel that keeps reading empty keeps its old record and is skipped, not wiped', async () => {
@@ -115,9 +117,9 @@ test('barrel holding fewer items than recorded is refreshed in place and the res
   assert.equal(openCalls.length, 1, 'a non-empty read is trusted without re-opening')
   assert.equal(result.withdrawn.reduce((sum, item) => sum + item.amount, 0), 4)
   assert.deepEqual(result.missing.map(item => item.amount), [6])
-  assert.equal(snapshotCalls.length, 1)
+  assert.equal(snapshotCalls.length, 2)
   assert.deepEqual(
-    snapshotCalls[0].slots.map(slot => [slot.itemKey, slot.slot, slot.amount]),
+    snapshotCalls.at(-1).slots.map(slot => [slot.itemKey, slot.slot, slot.amount]),
     [[DIRT.itemKey, 5, 9]],
     'the refreshed barrel record keeps the non-target item that is really inside'
   )

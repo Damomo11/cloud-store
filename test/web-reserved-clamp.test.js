@@ -46,13 +46,16 @@ test('web inventory exposes reserved and available per item plus reservedAmount 
   }
 })
 
-test('withdraw deduction clamps to balance and registers the shortfall as a mismatch', () => {
+test('a missing slot and a successful delivery are each accounted once', () => {
   const fixture = createDb()
   try {
-    fixture.db.addBalanceItems('player-a', [diamond(1)])
+    const { moveStock } = require('./helpers/physical-stock')
+    moveStock(fixture.db, 'player-a', diamond(3), 3)
+    fixture.db.replaceChestSlots('0,64,0', [{ ...diamond(1), slot: 0 }], { cause: 'sync' })
+    moveStock(fixture.db, 'player-a', diamond(1), -1)
 
     const result = fixture.db.applyWithdrawDeduction('withdraw:test:1', [
-      { ownerUuid: 'player-a', username: 'player-a', items: [diamond(3)] }
+      { ownerUuid: 'player-a', username: 'player-a', items: [diamond(1)] }
     ], 'test')
 
     assert.equal(result.applied, true, '扣账事务照常提交，不回滚')
@@ -61,7 +64,7 @@ test('withdraw deduction clamps to balance and registers the shortfall as a mism
     assert.ok(tx, '交付流水已记录')
     const mismatch = fixture.db.db.prepare("SELECT amount, note FROM inventory_mismatches WHERE status = 'open'").get()
     assert.equal(mismatch.amount, 2, '缺额登记异常留痕')
-    assert.match(mismatch.note, /账面余额不足/)
+    assert.equal(JSON.parse(tx.items_json)[0].amount, 1)
   } finally {
     fixture.close()
   }

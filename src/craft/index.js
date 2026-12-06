@@ -22,7 +22,8 @@ function planToCraftCommand ({ item, quantity, available, config, forceCraft = f
     return { ok: false, reason: 'invalid_quantity' }
   }
   // The 26.3 connection uses recipes from the 26.1 snapshot.
-  const recipeVersion = bot?.registry?.version?.minecraftVersion === '26.3' ? '26.1' : config?.server?.version
+  const version = bot?.registry?.version?.minecraftVersion || config?.server?.version
+  const recipeVersion = version === '26.3' ? '26.1' : version
   const graph = getSharedGraph(recipeVersion)
   const cleanName = String(item).replace(/^minecraft:/, '')
   // forceCraft keeps planning when the target is already stocked: the planner

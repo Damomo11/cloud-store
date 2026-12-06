@@ -25,6 +25,7 @@ function createFixture (withdrawAmounts, options = {}) {
   const syncCalls = []
   const dropRequests = []
   const balanceChanges = []
+  const recovery = []
   const sent = []
 
   const bot = {
@@ -45,7 +46,7 @@ function createFixture (withdrawAmounts, options = {}) {
     getRecoveryTask: () => null,
     reserveInventory: () => {},
     releaseInventoryReservation: () => {},
-    saveRecoveryTask: () => {},
+    saveRecoveryTask: task => recovery.push(task),
     clearRecoveryTask: () => {},
     transaction: fn => fn(),
     getItemByKey: itemKey => itemKey === item.itemKey
@@ -56,7 +57,7 @@ function createFixture (withdrawAmounts, options = {}) {
     addTransaction: () => {},
     deductConfirmedMissing: (ownerUuid, username, items, note) => {
       deductMissingCalls.push({ ownerUuid, username, items, note })
-      return items.map(entry => ({ itemKey: entry.itemKey, requested: entry.amount, deducted: entry.amount }))
+      return items.map(entry => ({ itemKey: entry.itemKey, requested: entry.amount, deducted: 0 }))
     }
   }
   const catalog = {
@@ -74,6 +75,7 @@ function createFixture (withdrawAmounts, options = {}) {
     withdrawAllocations: async () => {
       const amount = withdrawAmounts[Math.min(withdrawCalls, withdrawAmounts.length - 1)]
       withdrawCalls++
+      if (amount) balanceChanges.push({ ownerUuid: allocation.ownerUuid, itemKey: item.itemKey, amount: -amount })
       inventory = amount > 0 ? [{ ...item, count: amount }] : []
       if (options.unlocatedMissing && amount === 0) {
         return {
@@ -131,7 +133,7 @@ function createFixture (withdrawAmounts, options = {}) {
     item,
     depositCalls,
     dropRequests,
-    balanceChanges,
+    balanceChanges, recovery,
     syncCalls,
     deductMissingCalls,
     sent,
@@ -174,8 +176,8 @@ test('retry after barrel recheck still failing reports shortage for later retry'
   assert.equal(fixture.syncCalls.length, 0)
   const finalMessage = fixture.sent.find(message => message.includes('账本有库存，但按本地木桶记录没有取出'))
   assert.ok(finalMessage)
-  assert.ok(finalMessage.includes('已就地核对各木桶并重试仍未取到'))
-  assert.ok(finalMessage.includes('账本已按实物自动修正并登记异常'))
+  assert.ok(finalMessage.includes('已重试并登记缺口'))
+  assert.ok(finalMessage.includes('已可靠读到的木桶按实物更新'))
   assert.ok(!finalMessage.includes('请管理员执行 !同步'))
   assert.deepEqual(fixture.balanceChanges, [])
   assert.deepEqual(fixture.deductMissingCalls, [], '该场景桩未产生 missing，不应触发自动修账')
@@ -191,7 +193,7 @@ test('confirmed shortage after the recheck retry is auto-reconciled on the spot'
   const call = fixture.deductMissingCalls[0]
   assert.equal(call.ownerUuid, 'vault-1')
   assert.deepEqual(call.items.map(entry => entry.amount), [10])
-  assert.ok(fixture.sent.some(message => message.includes('账本已按实物自动修正并登记异常')))
+  assert.ok(fixture.sent.some(message => message.includes('已可靠读到的木桶按实物更新')))
 })
 
 test('items that cannot be returned to chests skip the retry', async () => {
@@ -199,13 +201,11 @@ test('items that cannot be returned to chests skip the retry', async () => {
     failedReturnLeftover: [{ ...fixtureItem(), amount: 5 }]
   })
 
-  await fixture.service.handleWithdraw('Alice', '', owner, request)
+  await assert.rejects(fixture.service.handleWithdraw('Alice', '', owner, request), /未能回库.*保留原归属/)
 
   assert.equal(fixture.getWithdrawCalls(), 1)
   assert.equal(fixture.syncCalls.length, 0)
-  const finalMessage = fixture.sent.find(message => message.includes('账本有库存，但按本地木桶记录没有取出'))
-  assert.ok(finalMessage)
-  assert.ok(fixture.sent.some(message => message.includes('机器人身上仍有未能放回仓库的物品')))
+  assert.equal(fixture.recovery.at(-1).ownerUuid, 'vault-1')
   assert.deepEqual(fixture.balanceChanges, [])
 })
 
@@ -221,12 +221,12 @@ test('fully unlocated missing searches barrels, skips the recheck retry and leav
     0,
     'residual items must stay in the bot inventory, not be deposited'
   )
-  const finalMessage = fixture.sent.find(message => message.includes('已逐个打开'))
+  const finalMessage = fixture.sent.find(message => message.includes('仍未找到'))
   assert.ok(finalMessage, 'the player is told how many barrels were searched')
   assert.ok(finalMessage.includes('5 个木桶'))
-  assert.ok(finalMessage.includes('已自动同步账本'), '缺口当场修账，不再要求管理员 !同步')
+  assert.ok(finalMessage.includes('未定位的数量保留待复核'), '区分未定位和可靠回读的数量')
   assert.deepEqual(fixture.balanceChanges, [], 'nothing is deducted')
-  assert.equal(fixture.deductMissingCalls.length, 1, 'unlocated 缺口确认后自动修账')
+  assert.equal(fixture.deductMissingCalls.length, 1, '登记缺口以供复核')
   assert.deepEqual(fixture.deductMissingCalls[0].items.map(entry => entry.amount), [10])
 })
 

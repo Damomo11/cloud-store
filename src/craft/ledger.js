@@ -367,7 +367,6 @@ class CraftLedger {
       if (phase === 'storing') nextData.returning = true
       else if (phase === 'ready' && !nextData.held.length && !nextData.pending) delete nextData.returning
       else if (operation.data.returning) nextData.returning = true
-      if (Array.isArray(data.physicalTotals)) nextData.physicalLedgerTotals = compactCraftSnapshots({ physicalLedgerTotals: this.db.getLedgerTotals() }, this.db.db).physicalLedgerTotals
       this.db.db.prepare(`UPDATE craft_operations SET phase = ?, data_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`)
         .run(String(phase || ''), JSON.stringify(nextData), operationId)
       return this.getCraftOperation(operationId)
@@ -517,7 +516,9 @@ class CraftLedger {
         (operation_id, batch_key, before_json, after_json, consumed_json, produced_json)
         VALUES (?, ?, ?, ?, ?, ?)`)
         .run(operationId, batchKey, JSON.stringify(before), JSON.stringify(after), JSON.stringify(consumed), JSON.stringify(produced))
-      if (Array.isArray(nextData.physicalTotals)) nextData.physicalLedgerTotals = compactCraftSnapshots({ physicalLedgerTotals: this.db.getLedgerTotals() }, this.db.db).physicalLedgerTotals
+      // 批次表已保存前后背包证据；恢复使用 held、pending 和原批次游标。
+      delete nextData.before
+      delete nextData.after
       nextData.returning = true
       this.db.db.prepare(`UPDATE craft_operations
         SET phase = 'storing', data_json = ?, reservations_json = ?, updated_at = CURRENT_TIMESTAMP
@@ -569,6 +570,53 @@ class CraftLedger {
       VALUES (?, 'ok', ?, ?, ?, ?, ?, ?, ?)`)
       .run(type, operation.owner.uuid, operation.owner.username || operation.owner.uuid, JSON.stringify([value]),
         `operation=${operation.id}`, key, operation.botId, String(context.botName || ''))
+  }
+
+  completeDelivery (id) {
+    return this.transaction(() => {
+      const op = this.getCraftOperation(id)
+      if (!op || TERMINAL.has(op.state)) throw new Error('合成订单已结束或不存在。')
+      if (op.data.held.length || op.data.pending || op.data.pendingReturnChestId != null ||
+          this.db.db.prepare('SELECT 1 FROM slot_ledger_pending WHERE bot_id = ? LIMIT 1').get(op.botId)) {
+        throw new Error('合成成品仍待确认回库，请等待原订单恢复。')
+      }
+      const itemId = `minecraft:${op.target.name.replace(/^minecraft:/, '')}`
+      const rows = this.db.db.prepare(`
+        WITH movements AS (
+          SELECT j.value AS item, 1 AS sign FROM craft_batches b, json_each(b.produced_json) j WHERE b.operation_id = ?
+          UNION ALL
+          SELECT j.value, -1 FROM craft_batches b, json_each(b.consumed_json) j WHERE b.operation_id = ?
+        )
+        SELECT json_extract(item, '$.itemKey') AS itemKey,
+               SUM(sign * json_extract(item, '$.amount')) AS net
+        FROM movements WHERE json_extract(item, '$.itemId') = ? GROUP BY itemKey
+      `).all(id, id, itemId)
+      const stock = this.db.db.prepare(`
+        SELECT COALESCE((SELECT SUM(MIN(s.amount, cs.amount)) FROM slot_ledger s
+          JOIN chests c ON c.chest_id = s.chest_id
+          JOIN chest_slots cs ON cs.chest_id = s.chest_id AND cs.slot = s.slot AND cs.item_key = s.item_key
+          WHERE s.owner_uuid = @owner AND s.item_key = @key
+          AND NOT EXISTS (SELECT 1 FROM slot_ledger_pending p WHERE p.chest_id = s.chest_id)), 0) AS located,
+          COALESCE((SELECT SUM(r.amount) FROM ${this.db.effectiveInventoryReservationsSql()} r
+            WHERE r.owner_uuid = @owner AND r.item_key = @key AND r.reservation_id != @id), 0) AS reserved
+      `)
+      let producedAmount = 0
+      let availableAmount = 0
+      let deliverable = 0
+      for (const { itemKey, net } of rows) {
+        producedAmount += net
+        if (net <= 0) continue
+        const { located, reserved } = stock.get({ owner: op.owner.uuid, key: itemKey, id })
+        const available = Math.max(0, Math.min(located, this.db.getBalance(op.owner.uuid, itemKey)) - reserved)
+        availableAmount += available
+        deliverable += Math.min(net, available)
+      }
+      if (Math.min(producedAmount, deliverable) < op.target.quantity) {
+        throw new Error(`合成成品尚未达到交货数量：请求 ${op.target.quantity}，本单净产出 ${producedAmount}，已定位且可交付 ${deliverable}。`)
+      }
+      this.finishCraftOperation(id, 'completed')
+      return { status: 'complete', operationId: id, target: op.target, producedAmount, availableAmount }
+    })
   }
 
   finishCraftOperation (id, state = 'completed', message = '') {

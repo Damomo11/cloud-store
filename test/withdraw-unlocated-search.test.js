@@ -37,17 +37,16 @@ function createFixture (options = {}) {
     { chestId: 'b', x: 2, y: 64, z: 1, blockName: 'barrel' }
   ]
   const refreshed = []
-  const pendingStacks = new Map()
   const inventory = []
 
   const db = {
+    transaction: fn => fn(),
     listChests: () => chests,
     listSlotsForItemKey: () => [],          // 账本没有任何位置记录
     getItemByKey: () => ({ ...ITEM }),
     upsertChest: () => {},
-    replaceChestSlots: (chestId, slots) => {
-      refreshed.push({ chestId, slots: slots.map(s => ({ itemKey: s.itemKey, slot: s.slot, amount: s.amount })) })
-      pendingStacks.set(chestId, slots.map(s => ({ ...s })))
+    replaceChestSlots: (chestId, slots, context) => {
+      refreshed.push({ chestId, cause: context.cause, slots: slots.map(s => ({ itemKey: s.itemKey, slot: s.slot, amount: s.amount })) })
     },
     addInventoryMismatch: () => {},
     hasOpenInventoryMismatch: () => false
@@ -63,19 +62,14 @@ function createFixture (options = {}) {
     currentWindow: null,
     entity: { position: new Vec3(0, 64, 0) },
     inventory: { items: () => inventory.slice() },
-    blockAt: pos => (options.blockAt ? options.blockAt(pos) : { name: 'barrel', position: pos }),
-    clickWindow: async (slot, button) => {
-      // mode 4 button 0 从窗口容器槽丢单件到背包；这里简化为整格入包
-      const stack = inventory.find(entry => entry.slot === slot)
-      if (!stack) inventory.push({ ...itemStack(slot) })
-    }
+    blockAt: pos => (options.blockAt ? options.blockAt(pos) : { name: 'barrel', position: pos })
   }
-
-  function itemStack (slot) { return { name: 'stone', itemKey: ITEM.itemKey, count: 1, slot } }
 
   const warehouse = new Warehouse(bot, db, catalog, config)
   warehouse.homePosition = new Vec3(0, 64, 0)
 
+  warehouse.resolveContainerApproach = chest => ({ status: 'ready', distance: warehouse.homePosition.distanceTo(chest), position: new Vec3(chest.x, chest.y, chest.z + 1) })
+  warehouse.gotoForContainer = async chest => warehouse.resolveContainerApproach(chest)
   // 覆盖打开逻辑：按 chest 顺序返回预设结果
   const openPlan = options.openPlan || []
   warehouse.openContainerBlock = async block => {
@@ -95,6 +89,21 @@ function createFixture (options = {}) {
     return createContainer(step.contents || [])
   }
 
+  warehouse.tryWithdrawExactFrom = async (container, itemKey, amount, slots, options) => {
+    let left = amount
+    for (const slot of slots) {
+      const item = container.slots[slot]
+      if (!item || item.itemKey !== itemKey) continue
+      const taken = Math.min(item.count, left)
+      item.count -= taken
+      if (!item.count) container.slots[slot] = null
+      left -= taken
+      inventory.push({ ...item, count: taken })
+      options.onSlotsTaken?.([{ slot, count: taken }])
+      if (!left) break
+    }
+    return amount - left
+  }
   return { warehouse, config, bot, db, catalog, opened, refreshed, inventory }
 }
 
@@ -105,15 +114,13 @@ test('unlocated search opens barrels, takes the item and refreshes the record', 
       { kind: 'ok', contents: [{ itemKey: ITEM.itemKey, count: 4, slot: 1 }] }
     ]
   })
-  // 让取物真的把物品移出容器窗口
-  warehouse.tryWithdrawExactFrom = async (container, itemKey, amount) => amount
 
   const result = await warehouse.withdrawAllocations([{ ...ITEM, amount: 10, ownerUuid: 'vault-1' }])
 
   assert.equal(opened.length, 2, '两批各开一个桶')
   assert.equal(result.searchedUnlocatedBarrels, 2)
   assert.equal(result.withdrawn[0].amount, 10)
-  assert.equal(refreshed.length, 2, '每个读到内容的桶都要刷新记录')
+  assert.equal(refreshed.length, 4, '取货前后每个读到内容的桶都要刷新记录')
   assert.equal(result.missing.length, 0)
 })
 
@@ -124,12 +131,11 @@ test('unlocated search refreshes a barrel that does not hold the item and keeps 
       { kind: 'ok', contents: [{ itemKey: ITEM.itemKey, count: 10, slot: 2 }] }
     ]
   })
-  warehouse.tryWithdrawExactFrom = async (container, itemKey, amount) => amount
 
   const result = await warehouse.withdrawAllocations([{ ...ITEM, amount: 10, ownerUuid: 'vault-1' }])
 
   assert.equal(opened.length, 2)
-  assert.equal(refreshed.length, 2, '没有目标物品的桶也要按实测内容刷新')
+  assert.equal(refreshed.length, 4, '没有目标物品的桶也要按实测内容刷新')
   assert.equal(refreshed[0].slots[0].itemKey, 'minecraft:dirt|plain')
   assert.equal(result.withdrawn[0].amount, 10)
 })
@@ -141,16 +147,15 @@ test('an empty window is skipped without writing an empty record', async () => {
       { kind: 'ok', contents: [{ itemKey: ITEM.itemKey, count: 10, slot: 0 }] }
     ]
   })
-  warehouse.tryWithdrawExactFrom = async (container, itemKey, amount) => amount
 
   const result = await warehouse.withdrawAllocations([{ ...ITEM, amount: 10, ownerUuid: 'vault-1' }])
 
   assert.equal(opened.length, 2)
-  assert.equal(refreshed.length, 1, '空桶不能写空记录')
+  assert.equal(refreshed.length, 2, '空桶不能写空记录')
   assert.equal(result.withdrawn[0].amount, 10)
 })
 
-test('a barrel that never answers within the wait is treated as empty', async () => {
+test('a barrel that never answers is skipped without changing its stock', async () => {
   const { warehouse, opened, refreshed } = createFixture({
     waitMs: 30,
     openPlan: [{ kind: 'timeout' }, { kind: 'timeout' }]
@@ -172,12 +177,11 @@ test('close_window alone is refused, not counted as an empty barrel', async () =
       { kind: 'ok', contents: [{ itemKey: ITEM.itemKey, count: 10, slot: 0 }] }
     ]
   })
-  warehouse.tryWithdrawExactFrom = async (container, itemKey, amount) => amount
 
   const result = await warehouse.withdrawAllocations([{ ...ITEM, amount: 10, ownerUuid: 'vault-1' }])
 
   assert.equal(opened.length, 2, '被拒绝后继续下一个桶')
-  assert.equal(refreshed.length, 1, '被拒绝的桶不写记录')
+  assert.equal(refreshed.length, 2, '被拒绝的桶不写记录')
   assert.equal(result.withdrawn[0].amount, 10)
 })
 
@@ -237,4 +241,19 @@ test('candidate barrels are ordered by distance from home', () => {
 
   assert.deepEqual(groups.map(group => group.chestId), ['near', 'mid', 'far'])
   assert.equal(groups[0].recordedAmount, null, '无记录不能伪装成 0')
+})
+
+test('未定位搜索跳过仍被占用的木桶，在下一桶取货并保留原租约', async () => {
+  const { warehouse, opened, refreshed } = createFixture({
+    openPlan: [{ kind: 'ok', contents: [{ itemKey: ITEM.itemKey, count: 2, slot: 0 }] }]
+  })
+  const other = {}
+  warehouse.warehouseState.barrelSlotLeases.set('a', new Map([[other, new Set([0])]]))
+  warehouse.waitBarrelSlotsFree = async () => true
+  const result = await warehouse.withdrawAllocations([{ ...ITEM, amount: 2, ownerUuid: 'vault-1' }])
+  assert.equal(result.withdrawn[0].amount, 2)
+  assert.deepEqual(opened.map(pos => pos.x), [2])
+  assert.ok(refreshed.every(row => row.chestId === 'b'))
+  assert.ok(warehouse.warehouseState.barrelSlotLeases.get('a').get(other).has(0))
+  assert.equal(warehouse.warehouseState.barrelLeases.size, 0)
 })

@@ -115,9 +115,23 @@ async function parseLitematicData (data, options = {}) {
   const materials = new Map()
   const states = new Map()
   const nonItemBlocks = new Map()
+  const doorHalves = new Map()
+  const incompleteDoors = new Map()
   const metadata = root.Metadata?.value || {}
   let totalVolume = 0
   let totalBlocks = 0
+
+  function addMaterial (itemId, blockId, amount) {
+    const current = materials.get(itemId) || {
+      itemId,
+      blockId,
+      displayName: displayNameForBlock(itemId, language),
+      amount: 0,
+      stackSize: stackSizeForItemId(itemId, mcData)
+    }
+    current.amount += amount
+    materials.set(itemId, current)
+  }
 
   for (const regionName of regionNames) {
     const region = regions[regionName].value
@@ -129,7 +143,12 @@ async function parseLitematicData (data, options = {}) {
     const bitsPerEntry = Math.max(2, Math.ceil(Math.log2(Math.max(1, palette.length))))
     const indexes = decodeBlockStateIndexes(unwrap(region.BlockStates), bitsPerEntry, volume)
 
-    for (const paletteIndex of indexes) {
+    const width = Math.abs(size.x)
+    const layer = width * Math.abs(size.z)
+    const position = plainCompound(region.Position)
+    const origin = {}
+    for (const axis of ['x', 'y', 'z']) origin[axis] = Number(position[axis] || 0) + Math.min(0, size[axis] + 1)
+    for (const [index, paletteIndex] of indexes.entries()) {
       const entry = palette[paletteIndex]
       if (!entry || entry.name === 'minecraft:air') continue
 
@@ -143,16 +162,25 @@ async function parseLitematicData (data, options = {}) {
         continue
       }
 
-      const current = materials.get(itemId) || {
-        itemId,
-        blockId: entry.name,
-        displayName: displayNameForBlock(itemId, language),
-        amount: 0,
-        stackSize: stackSizeForItemId(itemId, mcData)
+      if (entry.name.endsWith('_door') && ['lower', 'upper'].includes(entry.properties.half)) {
+        const x = origin.x + index % width
+        const y = origin.y + Math.floor(index / layer) - (entry.properties.half === 'upper' ? 1 : 0)
+        const z = origin.z + Math.floor(index % layer / width)
+        const key = `${itemId}:${x},${y},${z}`
+        const parts = doorHalves.get(key) || { itemId, lower: 0, upper: 0 }
+        parts[entry.properties.half]++
+        doorHalves.set(key, parts)
+      } else {
+        addMaterial(itemId, entry.name, entry.name.endsWith('_slab') && entry.properties.type === 'double' ? 2 : 1)
       }
-      current.amount += 1
-      materials.set(itemId, current)
     }
+  }
+
+  for (const { itemId, lower, upper } of doorHalves.values()) {
+    const pairs = Math.min(lower, upper)
+    if (pairs) addMaterial(itemId, itemId, pairs)
+    const missing = Math.abs(lower - upper)
+    if (missing) incompleteDoors.set(itemId, (incompleteDoors.get(itemId) || 0) + missing)
   }
 
   const rows = [...materials.values()]
@@ -168,6 +196,7 @@ async function parseLitematicData (data, options = {}) {
       displayName: displayNameForBlock(blockId, language),
       amount
     }))
+    .concat([...incompleteDoors].map(([blockId, amount]) => ({ blockId, amount, reason: 'incomplete_door', displayName: displayNameForBlock(blockId, language) + '（半扇门，数量待核对）' })))
     .sort((a, b) => b.amount - a.amount || a.displayName.localeCompare(b.displayName, 'zh-CN'))
 
   return {

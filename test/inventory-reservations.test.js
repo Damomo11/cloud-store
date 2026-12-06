@@ -1,3 +1,4 @@
+const { moveStock } = require('./helpers/physical-stock')
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
@@ -155,7 +156,8 @@ test('withdraw deduction with the same key is applied only once', () => {
     amount: 2
   }
   try {
-    fixture.db.addBalanceItems('player-1', [item])
+    moveStock(fixture.db, 'player-1', item, 2)
+    moveStock(fixture.db, 'player-1', item, -1)
     const group = [{ ownerUuid: 'player-1', username: 'Player1', items: [{ ...item, amount: 1 }] }]
     fixture.db.applyWithdrawDeduction('batch-1', group, 'test')
     fixture.db.applyWithdrawDeduction('batch-1', group, 'retry')
@@ -217,13 +219,13 @@ test('command logs keep source and replies from different bots', async () => {
   }
 })
 
-test('a confirmed shulker repack moves an ordinary reservation from the source box to the extracted items', () => {
+test('ordinary shulker delivery releases the source reservation and keeps held items off the shelf', () => {
   const fixture = createDb()
   const ownerUuid = 'player-1'
   const box = { itemKey: 'box|planks-64', itemId: 'minecraft:shulker_box', displayName: '潜影盒', nbtJson: '', metaJson: '{}' }
   const plank = { itemKey: 'oak|plain', itemId: 'minecraft:oak_planks', displayName: '橡木木板', nbtJson: '', metaJson: '' }
   try {
-    fixture.db.addBalanceItems(ownerUuid, [{ ...box, amount: 1 }])
+    moveStock(fixture.db, ownerUuid, box, 1)
     fixture.db.reserveInventory('withdraw-1', [{ ownerUuid, itemKey: box.itemKey, reservationItemKey: box.itemKey, reservationAmount: 1 }])
     fixture.db.beginShulkerRepackRecovery('bot-a', {
       ownerUuid,
@@ -235,31 +237,33 @@ test('a confirmed shulker repack moves an ordinary reservation from the source b
       requestedAmount: 64,
       reservationContext: { reservationId: 'withdraw-1' }
     })
+    moveStock(fixture.db, ownerUuid, box, -1)
+    moveStock(fixture.db, ownerUuid, { ...box, itemKey: 'box|planks-empty' }, 1)
     fixture.db.markShulkerRepackPhysicalChange('bot-a', { ...box, itemKey: 'box|planks-empty' }, [{ ...plank, amount: 64 }])
 
     fixture.db.commitShulkerRepackRecovery('bot-a')
 
-    // The extracted planks are on their way to the player. They stay reserved
-    // until delivery, so a second withdrawal cannot be allocated the same stock.
+    // 背包中的散料没有归属格，不能被第二单分配。
     assert.deepEqual(
       fixture.db.db.prepare('SELECT item_key AS itemKey, amount FROM inventory_reservations WHERE reservation_id = ?').all('withdraw-1'),
-      [{ itemKey: plank.itemKey, amount: 64 }]
+      []
     )
-    assert.equal(fixture.db.getBalance(ownerUuid, plank.itemKey), 64)
+    assert.equal(fixture.db.getBalance(ownerUuid, plank.itemKey), 0)
     assert.deepEqual(fixture.db.getOwnerItemsByItemKey(ownerUuid, plank.itemKey), [])
   } finally {
     fixture.close()
   }
 })
 
-test('a fallback box the withdraw did not reserve keeps the extracted items reserved', () => {
+test('fallback extraction preserves the planned box reservation and does not expose held items', () => {
   const fixture = createDb()
   const ownerUuid = 'player-1'
   const box = { itemKey: 'box|planks-64', itemId: 'minecraft:shulker_box', displayName: '潜影盒', nbtJson: '', metaJson: '{}' }
   const fallbackBox = { ...box, itemKey: 'box|planks-64-moved' }
   const plank = { itemKey: 'oak|plain', itemId: 'minecraft:oak_planks', displayName: '橡木木板', nbtJson: '', metaJson: '' }
   try {
-    fixture.db.addBalanceItems(ownerUuid, [{ ...box, amount: 1 }, { ...fallbackBox, amount: 1 }])
+    moveStock(fixture.db, ownerUuid, box, 1)
+    moveStock(fixture.db, ownerUuid, fallbackBox, 1)
     // The plan reserved the first box. It has no barrel record, so the withdrawal
     // falls back to another owned box with the same contents.
     fixture.db.reserveInventory('withdraw-1', [{ ownerUuid, itemKey: box.itemKey, reservationItemKey: box.itemKey, reservationAmount: 1 }])
@@ -273,15 +277,16 @@ test('a fallback box the withdraw did not reserve keeps the extracted items rese
       requestedAmount: 64,
       reservationContext: { reservationId: 'withdraw-1' }
     })
+    moveStock(fixture.db, ownerUuid, fallbackBox, -1)
+    moveStock(fixture.db, ownerUuid, { ...box, itemKey: 'box|planks-empty' }, 1)
     fixture.db.markShulkerRepackPhysicalChange('bot-a', { ...box, itemKey: 'box|planks-empty' }, [{ ...plank, amount: 64 }])
 
     fixture.db.commitShulkerRepackRecovery('bot-a')
 
-    // The planned box keeps its reservation until the task ends, and the planks
-    // taken out of the fallback box are reserved as well.
+    // 只保留原计划盒子的预留。
     assert.deepEqual(
       fixture.db.db.prepare('SELECT item_key AS itemKey, amount FROM inventory_reservations WHERE reservation_id = ? ORDER BY item_key').all('withdraw-1'),
-      [{ itemKey: box.itemKey, amount: 1 }, { itemKey: plank.itemKey, amount: 64 }]
+      [{ itemKey: box.itemKey, amount: 1 }]
     )
     assert.equal(fixture.db.getBalance(ownerUuid, fallbackBox.itemKey), 0)
     assert.deepEqual(fixture.db.getOwnerItemsByItemKey(ownerUuid, plank.itemKey), [])
@@ -290,13 +295,13 @@ test('a fallback box the withdraw did not reserve keeps the extracted items rese
   }
 })
 
-test('a shulker repack for a released ordinary reservation books balances only', () => {
+test('a recovered ordinary repack does not revive a released reservation', () => {
   const fixture = createDb()
   const ownerUuid = 'player-1'
   const box = { itemKey: 'box|planks-64', itemId: 'minecraft:shulker_box', displayName: '潜影盒', nbtJson: '', metaJson: '{}' }
   const plank = { itemKey: 'oak|plain', itemId: 'minecraft:oak_planks', displayName: '橡木木板', nbtJson: '', metaJson: '' }
   try {
-    fixture.db.addBalanceItems(ownerUuid, [{ ...box, amount: 1 }])
+    moveStock(fixture.db, ownerUuid, box, 1)
     // The withdraw task already ended and released `withdraw-1`.
     fixture.db.beginShulkerRepackRecovery('bot-a', {
       ownerUuid,
@@ -308,13 +313,15 @@ test('a shulker repack for a released ordinary reservation books balances only',
       requestedAmount: 64,
       reservationContext: { reservationId: 'withdraw-1' }
     })
+    moveStock(fixture.db, ownerUuid, box, -1)
+    moveStock(fixture.db, ownerUuid, { ...box, itemKey: 'box|planks-empty' }, 1)
     fixture.db.markShulkerRepackPhysicalChange('bot-a', { ...box, itemKey: 'box|planks-empty' }, [{ ...plank, amount: 64 }])
 
     fixture.db.commitShulkerRepackRecovery('bot-a')
 
     assert.equal(fixture.db.getBalance(ownerUuid, box.itemKey), 0)
     assert.equal(fixture.db.getBalance(ownerUuid, 'box|planks-empty'), 1)
-    assert.equal(fixture.db.getBalance(ownerUuid, plank.itemKey), 64)
+    assert.equal(fixture.db.getBalance(ownerUuid, plank.itemKey), 0)
     assert.equal(
       fixture.db.db.prepare('SELECT COUNT(*) AS n FROM inventory_reservations WHERE reservation_id = ?').get('withdraw-1').n,
       0

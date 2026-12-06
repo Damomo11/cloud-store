@@ -362,3 +362,24 @@ test('craft batch refuses to finish when the player crafting grid becomes occupi
     assert.deepEqual(f.listenerCounts(), f.initialListeners)
   } finally { f.db.close() }
 })
+
+test('取盒初读为空，独立完整回包与窗口一致才核销原格', async t => {
+  for (const mismatch of [true, false]) {
+    const f = fixture({ afterOpen (bot, n) {
+      if (mismatch && n === 2) {
+        const Item = require('prismarine-item')(bot.registry)
+        bot.currentWindow.updateSlot(0, new Item(bot.registry.itemsByName.stone.id, 1))
+      }
+    } })
+    t.after(() => f.db.close())
+    const box = f.catalog.fromItemIdAmount('minecraft:shulker_box', 1)
+    f.db.replaceChestSlots(f.chest.chestId, [{ ...box, slot: 0 }], { cause: 'deposit', owner: 'alice' })
+    f.server.updateSlot(0, null)
+    const take = f.warehouse.takeOneShulkerFromChest(f.chest, box.itemKey, [0], { lease: true, ownerUuid: 'alice' })
+    if (mismatch) await assert.rejects(take, /不一致/)
+    else assert.equal(await take, null)
+    assert.equal(f.openCalls, 2)
+    assert.equal(f.db.getBalance('alice', box.itemKey), mismatch ? 1 : 0)
+    assert.deepEqual(f.listenerCounts(), f.initialListeners)
+  }
+})

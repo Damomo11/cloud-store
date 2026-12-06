@@ -27,9 +27,10 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
   // 拿 1.21.11 的数字 id 喂 26.3 的 bot.recipesAll → 查成完全不相干的配方：
   // piston 的 id 在 26.3 是 orange_concrete_slab，ingredient_mismatch 循环失败）。
   const setCatalog = nextCatalog => {
-    if (!nextCatalog || nextCatalog === catalog) return
-    catalog = nextCatalog
+    if (!nextCatalog) return
     const nextRegistry = bot.registry || nextCatalog.mcData
+    if (nextCatalog === catalog && nextRegistry === registry) return
+    catalog = nextCatalog
     if (nextRegistry !== registry) {
       registry = nextRegistry
       Item = require('prismarine-item')(registry)

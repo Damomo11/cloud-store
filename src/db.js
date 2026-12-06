@@ -154,6 +154,8 @@ class StoreDb {
         updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
       );
 
+      CREATE INDEX IF NOT EXISTS idx_item_name_overrides_key ON item_name_overrides(item_key);
+
       CREATE TABLE IF NOT EXISTS global_item_aliases (
         alias_lower TEXT PRIMARY KEY,
         alias TEXT NOT NULL,
@@ -654,11 +656,18 @@ class StoreDb {
     }
   }
 
+  catalogKeysInUse () {
+    return this.hasPendingPacking() || this.hasPendingSlotLedger() || Boolean(this.db.prepare(`
+      SELECT EXISTS(SELECT 1 FROM inventory_reservations) OR EXISTS(SELECT 1 FROM shulker_repack_recovery)
+        OR EXISTS(SELECT 1 FROM bot_recovery_tasks) AS busy
+    `).get().busy)
+  }
+
   setCatalog (catalog) {
     this.catalog = catalog
     // A durable craft journal refers to exact itemKeys. Do not migrate those
     // identities underneath an interrupted operation during process startup.
-    if (this.hasPendingCraft() || this.hasPendingPacking() || this.hasPendingSlotLedger()) {
+    if (this.hasPendingCraft() || this.catalogKeysInUse()) {
       this.catalogMigrationDeferred = true
       return { deferred: true }
     }
@@ -667,7 +676,7 @@ class StoreDb {
 
   applyCatalogMigration () {
     this.assertNoPendingCraftStrict()
-    if (this.hasPendingPacking()) {
+    if (this.catalogKeysInUse()) {
       this.catalogMigrationDeferred = true
       return { deferred: true }
     }
@@ -779,7 +788,7 @@ class StoreDb {
 
   canonicalizeItemKeys () {
     this.assertNoPendingCraftStrict()
-    if (this.hasPendingPacking()) {
+    if (this.catalogKeysInUse()) {
       this.catalogMigrationDeferred = true
       return { deferred: true, moved: 0, mergedBalances: 0 }
     }
@@ -849,9 +858,7 @@ class StoreDb {
       const deleteOldItem = this.db.prepare('DELETE FROM items WHERE item_key = ?')
       const manualOverrideStmt = this.db.prepare(`
         UPDATE item_name_overrides
-        SET item_key = COALESCE(item_key, ?),
-            item_id = COALESCE(item_id, ?),
-            updated_at = CURRENT_TIMESTAMP
+        SET item_key = ?, item_id = ?, updated_at = CURRENT_TIMESTAMP
         WHERE short_code = ?
       `)
 
@@ -880,12 +887,13 @@ class StoreDb {
         }
         moveGlobalAliases.run(move.canonical.itemKey, move.old.itemKey)
 
-        const oldCode = this.shortCodeForItemKey(move.old.itemKey)
-        const newCode = this.shortCodeForItemKey(move.canonical.itemKey)
-        if (oldCode && oldCode !== newCode) {
-          manualOverrideStmt.run(move.canonical.itemKey, move.canonical.itemId, oldCode)
+        const manual = this.getItemNameOverride(move.old.itemKey)
+        if (manual) {
+          manualOverrideStmt.run(move.canonical.itemKey, move.canonical.itemId, manual.shortCode)
+          const preferred = this.getItemNameOverride(move.canonical.itemKey)
+          this.db.prepare('UPDATE items SET display_name = ?, display_name_manual = 1 WHERE item_key = ?')
+            .run(preferred.displayName, move.canonical.itemKey)
         }
-
         deleteOldItem.run(move.old.itemKey)
       }
     })
@@ -966,6 +974,7 @@ class StoreDb {
 
   clearRecoveryTask (botId = 'legacy') {
     this.db.prepare('DELETE FROM bot_recovery_tasks WHERE bot_id = ?').run(String(botId || 'legacy'))
+    if (this.catalogMigrationDeferred && !this.db.inTransaction) this.runDeferredMigrations()
   }
 
   beginPackingInventoryHandoff (botId, operationId) {
@@ -1477,6 +1486,7 @@ class StoreDb {
 
   releaseInventoryReservation (reservationId) {
     this.db.prepare('DELETE FROM inventory_reservations WHERE reservation_id = ?').run(String(reservationId))
+    if (this.catalogMigrationDeferred && !this.db.inTransaction) this.runDeferredMigrations()
   }
 
   consumeInventoryReservation (reservationId, ownerUuid, items) {
@@ -1535,9 +1545,12 @@ class StoreDb {
     if (!shortCode) return null
     return this.db.prepare(`
       SELECT short_code AS shortCode, item_key AS itemKey, item_id AS itemId, display_name AS displayName
-      FROM item_name_overrides
-      WHERE short_code = ?
-    `).get(shortCode) || null
+      FROM item_name_overrides WHERE item_key = @itemKey OR
+        (short_code = @shortCode AND NULLIF(item_key, '') IS NULL AND (NULLIF(item_id, '') IS NULL OR item_id = @itemId)
+          AND NOT EXISTS (SELECT 1 FROM items WHERE item_key != @itemKey
+            AND lower(substr(item_key, instr(item_key, '|') + 1, 6)) = @shortCode))
+      ORDER BY (item_key = @itemKey) DESC, (short_code = @shortCode) DESC, updated_at DESC, short_code LIMIT 1
+    `).get({ shortCode, itemKey, itemId: itemKey.split('|')[0] }) || null
   }
 
   listItemNameOverrides (query = '') {
@@ -1691,13 +1704,15 @@ class StoreDb {
   saveItemNameOverride (itemKey, displayName) {
     const item = this.getItemByKey(itemKey)
     if (!item) throw new Error(`找不到物品：${itemKey}`)
-    const shortCode = this.shortCodeForItemKey(itemKey)
+    const shortCode = this.getItemNameOverride(itemKey)?.shortCode || this.shortCodeForItemKey(itemKey)
     if (!shortCode) throw new Error('这个物品没有 6 位码，无法设置别名。')
     const nextName = String(displayName || '').trim()
     if (!nextName) throw new Error('别名不能为空。')
     if ([...nextName].length > 80) throw new Error('别名不能超过 80 个字。')
 
     this.transaction(() => {
+      const existing = this.db.prepare('SELECT 1 FROM item_name_overrides WHERE short_code = ?').get(shortCode)
+      if (existing && !this.getItemNameOverride(itemKey)) throw new Error(`短码 ${shortCode} 已被其他物品使用，无法覆盖其名称。`)
       this.db.prepare(`
         INSERT INTO item_name_overrides (short_code, item_key, item_id, display_name, updated_at)
         VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
@@ -1726,6 +1741,10 @@ class StoreDb {
       WHERE short_code = ?
     `).get(code)
     if (!row) return { changed: 0, shortCode: code }
+    if (!row.itemKey) {
+      const candidate = this.findItemByShortCode(code)
+      if (candidate && this.getItemNameOverride(candidate.itemKey)?.shortCode === code) row.itemKey = candidate.itemKey
+    }
 
     this.transaction(() => {
       this.db.prepare('DELETE FROM item_name_overrides WHERE short_code = ?').run(code)
@@ -1916,6 +1935,8 @@ class StoreDb {
       for (const row of rows) {
         const shortCode = this.shortCodeForItemKey(row.itemKey)
         if (!shortCode) continue
+        const assigned = this.getItemNameOverride(row.itemKey)
+        if (assigned?.itemKey || (!assigned && this.db.prepare('SELECT 1 FROM item_name_overrides WHERE short_code=?').get(shortCode))) continue
         stmt.run({ ...row, shortCode })
       }
     })
@@ -4188,14 +4209,15 @@ class StoreDb {
     `).all(limit)
   }
 
-  listChestSlots () {
+  listChestSlots (chestId = null) {
     return this.db.prepare(`
       SELECT c.chest_id AS chestId, c.x, c.y, c.z, c.block_name AS blockName,
              cs.slot, cs.item_key AS itemKey, cs.amount
       FROM chests c
       LEFT JOIN chest_slots cs ON cs.chest_id = c.chest_id
+      ${chestId == null ? '' : 'WHERE c.chest_id = ?'}
       ORDER BY c.y, c.x, c.z, cs.slot
-    `).all()
+    `).all(...(chestId == null ? [] : [chestId]))
   }
 
   // 全仓同步前的清空：只清实物记录，格子账留着——随后逐桶重写时引擎要拿格子账当旧状态做对比。
@@ -5361,11 +5383,12 @@ class StoreDb {
     for (const extra of extras) {
       let need = extraLeft.get(extra.id) ?? 0
       if (need <= 0) continue
-      for (const missing of missings) {
+      const candidates = missings.filter(row => missingLeft.get(row.id) > 0 && matchesContent(extra, row))
+      if (new Set(candidates.map(row => row.ownerUuid)).size !== 1) continue
+      for (const missing of candidates) {
         if (need <= 0) break
         const left = missingLeft.get(missing.id) ?? 0
         if (left <= 0) continue
-        if (!matchesContent(extra, missing)) continue
         // 钳制到 momo 当前实际持有量：余额可能已被查看器转移/后续同步消耗
         const move = Math.min(need, left, this.getBalance(this.momoOwner, extra.itemKey))
         if (move <= 0) continue

@@ -78,7 +78,7 @@ test('sequential craft candidates cannot reuse shared raw stock', () => {
 
   assert.equal(calls.length, 2)
   assert.deepEqual(calls[0].available, { wheat: 1 })
-  assert.deepEqual(calls[1].available, { wheat: 0, bread: 1 })
+  assert.deepEqual(calls[1].available, { wheat: 0 }, '未记录产出的规划不能给下一个请求增加库存')
   assert.equal(result.craft[0].status, 'planned')
   assert.equal(result.craft[1].status, 'unavailable')
   assert.equal(result.craft[1].reason, 'needs_collection')
@@ -176,4 +176,25 @@ test('mixed item variants do not produce a generic craft candidate', () => {
 
   assert.equal(result.craft[0].status, 'unsupported')
   assert.equal(result.craft[0].reason, 'item_variant_not_craftable')
+})
+
+test('four planks fund sticks and a pressure plate in either order, three fund only one request', () => {
+  const requests = [{ itemId: 'minecraft:stick', amount: 4 }, { itemId: 'minecraft:oak_pressure_plate', amount: 1 }]
+  for (const order of [requests, [...requests].reverse()]) {
+    const preview = count => planShortages({ requests: order, availableCraftStockByOwner: { alice: { oak_planks: count } } }).craft
+    assert.deepEqual(preview(4).map(row => row.status), ['planned', 'planned'])
+    assert.equal(preview(3).filter(row => row.status === 'planned').length, 1)
+  }
+})
+test('shortage previews use the connected recipe version and the plain physical item identity', () => {
+  const ItemCatalog = require('../src/itemCatalog')
+  const catalog = new ItemCatalog('1.21.11')
+  const Item = require('prismarine-item')(catalog.mcData)
+  for (const name of ['note_block', 'shulker_box']) {
+    const physical = catalog.fromPrismarineItem(new Item(catalog.mcData.itemsByName[name].id, 1))
+    assert.equal(catalog.fromItemIdAmount(physical.itemId, 1).itemKey, physical.itemKey)
+  }
+  const args = { requests: [{ itemId: 'minecraft:name_tag', amount: 1 }], availableCraftStock: { paper: 1, gold_nugget: 1 },
+    config: { server: { version: '1.21.11' } }, bot: { registry: { version: { minecraftVersion: '26.3' } } } }
+  assert.equal(planShortages(args).craft[0].status, 'planned')
 })

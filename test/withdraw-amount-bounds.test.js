@@ -12,7 +12,7 @@ function fixture (counts) {
   config.debug = false
   config.timing.containerSettleMs = 0
   config.timing.withdrawConfirmPasses = 1
-  const slots = new Array(27).fill(null)
+  const slots = new Array(63).fill(null)
   counts.forEach((count, slot) => {
     slots[slot] = { slot, name: 'stone', count }
   })
@@ -31,6 +31,7 @@ function fixture (counts) {
     fromPrismarineItem: item => ({ itemKey: ITEM_KEY, itemId: 'minecraft:stone' }),
     getStackSize: () => 64
   }, config)
+  warehouse.bot.clickWindow = (slot, button, mode) => { assert.equal(mode, 1); return warehouse.moveContainerSlotToInventory(container, slot) }
   warehouse.trace = (phase, event, details) => trace.push({ phase, event, ...details })
   warehouse.ensureWindowCursorCleared = async () => true
   warehouse.waitForInventoryTransfer = async (_container, _itemKey, _inventoryBefore, _windowBefore, expected) => expected

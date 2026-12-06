@@ -24,61 +24,39 @@ function diamond (amount) {
   return { itemKey: 'diamond-key', itemId: 'minecraft:diamond', displayName: '钻石', nbtJson: '', metaJson: '', amount }
 }
 
-test('deductConfirmedMissing deducts balance, writes sync_deduct transaction and one mismatch', () => {
-  const fixture = createDb()
-  try {
-    fixture.db.addBalanceItems('player-a', [diamond(4)])
+const { moveStock } = require('./helpers/physical-stock')
 
-    const results = fixture.db.deductConfirmedMissing('player-a', 'player-a', [diamond(3)], '取货时确认缺失')
-
-    assert.deepEqual(results, [{ itemKey: 'diamond-key', requested: 3, deducted: 3 }])
-    assert.equal(fixture.db.getBalance('player-a', 'diamond-key'), 1)
-    const tx = fixture.db.db.prepare("SELECT * FROM transactions WHERE type = 'sync_deduct'").get()
-    assert.ok(tx, '写入 sync_deduct 流水')
-    assert.match(tx.message, /取货时确认缺失/)
-    const mismatches = fixture.db.db.prepare("SELECT * FROM inventory_mismatches WHERE status = 'open'").all()
-    assert.equal(mismatches.length, 1)
-    assert.match(mismatches[0].note, /已自动扣除 3/)
-
-    // 重复调用：修账照常执行，但 open 异常不重复登记。
-    fixture.db.addBalanceItems('player-a', [diamond(2)])
-    fixture.db.deductConfirmedMissing('player-a', 'player-a', [diamond(1)], '取货时确认缺失')
-    const stillOpen = fixture.db.db.prepare("SELECT COUNT(*) AS count FROM inventory_mismatches WHERE status = 'open'").get()
-    assert.equal(stillOpen.count, 1, '同 owner+item 不重复登记 open 异常')
-  } finally {
-    fixture.close()
+test('可靠整桶刷新扣去三颗钻石，重复报告缺货不会扣第二次', t => {
+  const { db, close } = createDb()
+  t.after(close)
+  moveStock(db, 'player-a', diamond(4), 4)
+  db.replaceChestSlots('0,64,0', [{ ...diamond(1), slot: 0 }], { cause: 'sync' })
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual(db.deductConfirmedMissing('player-a', 'A', [diamond(3)]), [{ itemKey: 'diamond-key', requested: 3, deducted: 0 }])
   }
+  assert.equal(db.getBalance('player-a', 'diamond-key'), 1)
+  const rows = db.db.prepare("SELECT amount, balance_adjusted FROM inventory_mismatches WHERE status='open' AND kind='missing'").all()
+  assert.deepEqual(rows, [{ amount: 3, balance_adjusted: 3 }])
 })
 
-test('deductConfirmedMissing clamps to the current balance', () => {
-  const fixture = createDb()
-  try {
-    fixture.db.addBalanceItems('player-a', [diamond(1)])
-
-    const results = fixture.db.deductConfirmedMissing('player-a', 'player-a', [diamond(5)], '取货时确认缺失')
-
-    assert.deepEqual(results, [{ itemKey: 'diamond-key', requested: 5, deducted: 1 }])
-    assert.equal(fixture.db.getBalance('player-a', 'diamond-key'), 0)
-    const row = fixture.db.db.prepare('SELECT note FROM inventory_mismatches WHERE status = \'open\'').get()
-    assert.match(row.note, /账面仅剩 1/)
-  } finally {
-    fixture.close()
-  }
+test('只有缺货报告时保留已有余额并记录待复核的全量', t => {
+  const { db, close } = createDb()
+  t.after(close)
+  db.addBalanceItems('player-a', [diamond(1)])
+  db.deductConfirmedMissing('player-a', 'A', [diamond(5)])
+  assert.equal(db.getBalance('player-a', 'diamond-key'), 1)
+  assert.deepEqual(db.db.prepare("SELECT amount, balance_adjusted FROM inventory_mismatches WHERE kind='missing'").all(),
+    [{ amount: 5, balance_adjusted: 0 }])
 })
 
-test('creditExtraToMomo credits momo, writes transaction and extra mismatch', () => {
-  const fixture = createDb()
-  try {
-    const result = fixture.db.creditExtraToMomo(diamond(2), 2, 'withdraw_barrel_extra; chest=c1')
-
-    assert.deepEqual(result, { itemKey: 'diamond-key', amount: 2 })
-    assert.equal(fixture.db.getBalance(fixture.db.momoOwner, 'diamond-key'), 2)
-    const tx = fixture.db.db.prepare("SELECT * FROM transactions WHERE type = 'sync' AND player_uuid = ?").get(fixture.db.momoOwner)
-    assert.ok(tx, '写入 sync 流水')
-    const row = fixture.db.db.prepare("SELECT kind, amount FROM inventory_mismatches WHERE status = 'open'").get()
-    assert.equal(row.kind, 'extra')
-    assert.equal(row.amount, 2)
-  } finally {
-    fixture.close()
+test('空格中发现的额外实物在回读时只入一次账', t => {
+  const { db, close } = createDb()
+  t.after(close)
+  db.upsertChest({ chestId: '0,64,0', x: 0, y: 64, z: 0, blockName: 'barrel' })
+  for (let i = 0; i < 2; i++) {
+    db.replaceChestSlots('0,64,0', [{ ...diamond(2), slot: 0 }], { cause: 'sync' })
+    db.creditExtraToMomo(diamond(2), 2)
   }
+  assert.equal(db.getBalance(db.momoOwner, 'diamond-key'), 2)
+  assert.deepEqual(db.db.prepare("SELECT kind, amount FROM inventory_mismatches WHERE status='open'").all(), [{ kind: 'extra', amount: 2 }])
 })

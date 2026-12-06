@@ -41,6 +41,7 @@ test('craft batch delegates reserved shulker allocations to the confirmed extrac
       }
     },
     // 合成批次取料会按当前位置解析木桶落脚点，夹具带上真实方法。
+    createContainerGeometryCache: Warehouse.prototype.createContainerGeometryCache,
     containerRouteResolver: Warehouse.prototype.containerRouteResolver,
     mergeItems: Warehouse.prototype.mergeItems
   }
@@ -126,7 +127,8 @@ test('craft batch extraction runs under its own operation context', async () => 
           missing: []
         }
       },
-      containerRouteResolver: Warehouse.prototype.containerRouteResolver,
+      createContainerGeometryCache: Warehouse.prototype.createContainerGeometryCache,
+    containerRouteResolver: Warehouse.prototype.containerRouteResolver,
       mergeItems: Warehouse.prototype.mergeItems
     }
 

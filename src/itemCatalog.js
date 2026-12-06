@@ -298,15 +298,7 @@ class ItemCatalog {
     const normalized = this.normalizeItemId(itemId)
     const nbtJson = stableStringify(null)
     const metaJson = stableStringify({ metadata: null, components: null })
-    const fingerprint = sha1(stableStringify({ itemId: normalized, nbtJson, metaJson }))
-    return {
-      itemKey: `${normalized}|${fingerprint}`,
-      itemId: normalized,
-      displayName: this.getDisplayName(normalized),
-      nbtJson,
-      metaJson,
-      amount
-    }
+    return this.canonicalizeStoredItem({ itemId: normalized, displayName: this.getDisplayName(normalized), nbtJson, metaJson, amount })
   }
 
   canonicalizeStoredItem (row) {
@@ -339,7 +331,7 @@ class ItemCatalog {
     // 数字（存量旧形状）：按当前目录解，蜂箱条目归一到 bee_nest。
     let item = null
     if (typeof entry.itemId === 'string') {
-      const name = entry.itemId.replace(/^minecraft:/, '')
+      const name = (this.isBeeContainerEntry(entry) ? this.canonicalBeeContainerFullItemId(entry) : entry.itemId).replace(/^minecraft:/, '')
       item = this.mcData.itemsByName[name] || null
     } else if (Number.isInteger(entry.itemId)) {
       const entryItemId = this.isBeeContainerEntry(entry) ? this.canonicalBeeContainerItemId(entry) : entry.itemId
@@ -772,7 +764,7 @@ class ItemCatalog {
     }
     if (Number.isFinite(nested.duration) && nested.duration !== 0) out.duration = nested.duration
     if (Number.isFinite(nested.amplifier) && nested.amplifier !== 0) out.amplifier = nested.amplifier
-    if (nested.ambient === true) out.ambient = true
+    if (nested.ambient === true || nested.ambient === 1) out.ambient = true
     const showIcon = nested.showIcon ?? nested.show_icon
     if (showIcon === false || showIcon === 0) out.showIcon = false
     const showParticles = nested.showParticles ?? nested.show_particles
@@ -1102,7 +1094,7 @@ class ItemCatalog {
     const entryIsDurable = !fixedBeeContainer && this.isDurableItem(fingerprintItemId)
     let components = !fixedBeeContainer && Array.isArray(entry.components)
       ? normalizeUpdateComponents(entry.components)
-        .filter(component => this.shouldKeepComponentForFingerprint(component))
+        .filter(component => this.shouldKeepComponentForFingerprint(component) || this.hasTobysCameraMediaId({ components: [component] }))
         .filter(component => !(entryIsDurable && component?.type === 'damage'))
         .map(component => this.normalizeContainerComponentForFingerprint(component, isBreweryX))
       : []
@@ -1117,13 +1109,16 @@ class ItemCatalog {
         component?.type !== 'custom_model_data' &&
         component?.type !== 'tooltip_display')
     }
+    if (this.hasTobysCameraMediaId({ components })) {
+      components = this.stripTobysTextComponentsForFingerprint({ components }).components
+    }
     components.sort((a, b) => this.compareFingerprintValues(a, b))
     const removeComponents = !fixedBeeContainer && Array.isArray(entry.removeComponents) && entry.removeComponents.length
       ? [...entry.removeComponents].sort()
       : []
 
     return {
-      itemId: fixedBeeContainer ? this.canonicalBeeContainerItemId(entry) : fingerprintItemId,
+      itemId: fixedBeeContainer ? this.canonicalBeeContainerFullItemId(entry) : fingerprintItemId,
       itemCount: count,
       components,
       removeComponents
@@ -1333,8 +1328,7 @@ class ItemCatalog {
   // 蜂箱容器条目的全名版 canonical（与 canonicalBeeContainerItemId 同语义）：
   // 本尊蜂箱（beehive/bee_nest）保留原名，带蜂数据的杂牌物品归一到 bee_nest。
   canonicalBeeContainerFullItemId (entry) {
-    const nestedItem = this.mcData.items[entry.itemId]
-    const nestedItemId = nestedItem ? `minecraft:${nestedItem.name}` : null
+    const nestedItemId = this.containerEntryFullItemId(entry).itemId
     if (this.isBeeContainer(nestedItemId)) return nestedItemId
     return `minecraft:${this.mcData.itemsByName.bee_nest?.name || 'bee_nest'}`
   }
@@ -1367,9 +1361,8 @@ class ItemCatalog {
   // 潜影盒内 2 瓶 BreweryX 龙涎酒被改写成 2 个 bee_nest，盒子 missing 销账
   // 一只、extra 划 momo 一只，pair 配对器因签名差异漏配）。
   isBeeContainerEntry (entry) {
-    if (!entry || !Number.isInteger(entry.itemId)) return false
-    const nestedItem = this.mcData.items[entry.itemId]
-    const nestedItemId = nestedItem ? `minecraft:${nestedItem.name}` : null
+    if (!entry || (typeof entry.itemId !== 'string' && !Number.isInteger(entry.itemId))) return false
+    const nestedItemId = this.containerEntryFullItemId(entry).itemId
     if (this.isBeeContainer(nestedItemId)) return true
 
     if (Array.isArray(entry.removeComponents) && entry.removeComponents.some(component => {

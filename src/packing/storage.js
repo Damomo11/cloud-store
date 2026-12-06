@@ -212,7 +212,7 @@ class PackingStorage {
   async returnBaseline (chestId, player, check) {
     const snapshot = await this.read(chestId, check, false)
     if (!same(snapshot.player, player)) throw new Error('Packing return player changed between destinations')
-    const recorded = this.db.listChestSlots().filter(row => row.chestId === chestId && Number.isInteger(row.slot))
+    const recorded = this.db.listChestSlots(chestId).filter(row => Number.isInteger(row.slot))
     if (!this.warehouse.sameCraftChestSlots(snapshot.slots, recorded)) throw new Error('Packing destination snapshot differs from registered slots')
     return { chestId, before: snapshot.items }
   }
