@@ -2457,12 +2457,17 @@ class Warehouse {
         // 关窗重开一次（证据随窗口重取），用新窗口重算放行格子与占用格子；重开后
         // 某物品已不在桶里则跳过该物品，剩余量由批次收尾统一计入缺失，不静默少取。
         // 格子账下只登记、也只数本条分配对应的主人自己的格子：同一个桶里可能有别人的同款物品。
-        const entryOwnSlots = entry => entry.group.slots
-          .filter(row => {
+        const entryOwnSlots = entry => {
+          // Ownership can change while walking/waiting even when the server's
+          // itemKey and count are unchanged. Never reuse a planned owner.
+          const owners = this.db.listSlotOwners?.(chest.chestId)
+          return entry.group.slots.filter(row => {
             const stack = container.slots[row.slot]
-            return stack && this.catalog.fromPrismarineItem(stack).itemKey === entry.allocation.itemKey
+            return (!owners || owners.get(row.slot) === entry.allocation.ownerUuid) &&
+              stack && this.catalog.fromPrismarineItem(stack).itemKey === entry.allocation.itemKey
           })
           .map(row => row.slot)
+        }
         {
           const collectTargetSlots = () => {
             const slots = new Set()

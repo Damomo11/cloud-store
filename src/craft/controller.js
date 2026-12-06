@@ -526,6 +526,47 @@ class CraftController {
     return merge([...slots, ...this.inventory()])
   }
 
+  recoveryItemKeys (operation) {
+    // The old snapshot contains the entire warehouse. Only this order's exact
+    // identities can prove its conversion; unrelated completed work is neither
+    // a shortage nor an unexplained gain of this order.
+    const keys = new Set()
+    const ids = new Set()
+    const add = values => {
+      for (const item of values || []) {
+        for (const key of [item?.itemKey, item?.sourceShulkerItemKey, item?.reservationItemKey]) {
+          if (key) keys.add(String(key))
+        }
+        if (!item?.itemKey && item?.itemId) ids.add(String(item.itemId))
+      }
+    }
+    const data = operation?.data || {}
+    add(operation?.reservations)
+    if (operation?.id) add(this.ledger.listCraftReservations?.(operation.id))
+    add(data.inputs)
+    add(data.boxReservations)
+    add(data.held)
+    add(data.recoveryIntent?.observed)
+    add(this.inventory())
+    for (const pending of [data.pending, data.recoveryIntent?.pending]) {
+      add(pending?.before)
+      add(pending?.expectedConsumed)
+      add(pending?.expectedProduced)
+    }
+    // Old journals may declare expected products by itemId only. Keep every
+    // observed/catalogued exact variant in their comparison, never guess one.
+    for (const values of [data.physicalTotals, data.recoveryBaseline, data.recoveryIntent?.baseline]) {
+      add((values || []).filter(item => ids.has(item.itemId)))
+    }
+    for (const id of ids) add(this.db.getItemsByItemId?.(id))
+    return keys
+  }
+
+  sameRecoveryTotals (operation, left, right) {
+    const keys = this.recoveryItemKeys(operation)
+    return same(left.filter(item => keys.has(item.itemKey)), right.filter(item => keys.has(item.itemKey)))
+  }
+
   checkQuota (owner, plan) {
     const quota = this.quota?.(owner)
     if (this.quota && (!Number.isSafeInteger(quota?.quotaSlots) || quota.quotaSlots < 0)) throw new Error('仓库额度配置无效。')
@@ -934,7 +975,7 @@ class CraftController {
             if (this.canFinishAfterTargetChestReconciliation(operation, error)) {
               operation = this.finishAfterTargetChestReconciliation(operation, error)
             } else if (operation.phase === 'withdrawing' && !interrupted && !error.uncertainTransfer &&
-              same(this.physicalTotals(), operation.data.physicalTotals)) {
+              this.sameRecoveryTotals(operation, this.physicalTotals(), operation.data.physicalTotals)) {
               operation = this.ledger.checkpoint(id, 'storing', { ...operation.data, held: this.inventory(), pending: null, physicalTotals: this.physicalTotals() })
               operation = await this.store(operation, check)
               this.ledger.finish(id, 'failed', error.message)
@@ -1352,8 +1393,10 @@ class CraftController {
     const baselineByKey = new Map(baselineLedger.map(item => [item.itemKey, item]))
     const currentByKey = new Map(this.db.getLedgerTotals().map(item => [item.itemKey, item]))
     const physicalByKey = new Map(physicalBaseline.map(item => [item.itemKey, item]))
+    const keys = this.recoveryItemKeys(operation)
     const adjusted = []
     for (const itemKey of new Set([...baselineByKey.keys(), ...currentByKey.keys(), ...physicalByKey.keys()])) {
+      if (!keys.has(itemKey)) continue
       const baselineLedgerItem = baselineByKey.get(itemKey)
       const current = currentByKey.get(itemKey)
       const physical = physicalByKey.get(itemKey)
@@ -1373,11 +1416,14 @@ class CraftController {
     if (!Array.isArray(baseline)) throw new Error('恢复差异结算缺少原始实物基线。')
     const ledgerBaseline = this.recoveryLedgerBaseline(operation)
     const accountingBaseline = this.recoveryAccountingBaseline(operation, baseline)
+    const itemKeys = [...this.recoveryItemKeys(operation)]
+    const reconciliation = () => this.db.reconcileRecoveryDeltaToMomo(accountingBaseline, actual, operation.id,
+      { itemKeys, ownerUuid: operation.owner.uuid })
     return this.ledger.transaction(() => {
       check()
       const result = this.db.runWithBotContext
-        ? this.db.runWithBotContext({ botId: this.botId }, () => this.db.reconcileRecoveryDeltaToMomo(accountingBaseline, actual, operation.id))
-        : this.db.reconcileRecoveryDeltaToMomo(accountingBaseline, actual, operation.id)
+        ? this.db.runWithBotContext({ botId: this.botId }, reconciliation)
+        : reconciliation()
       this.ledger.checkpoint(operation.id, 'ready', { ...operation.data, held: [], pending: null,
         physicalTotals: actual, recoveryBaseline: baseline, recoveryLedgerBaseline: ledgerBaseline, recoveryReconciled: true })
       this.ledger.finish(operation.id, 'failed', `恢复对账重试 ${RECOVER_RETRY_ATTEMPTS} 次未通过，已同步实物账目并登记差异：${error.message}`)
@@ -1412,7 +1458,7 @@ class CraftController {
         const expectedActual = operation?.data?.physicalTotals
         const actual = this.physicalTotals()
         if (!operation || operation.botId !== this.botId || this.ledger.pending(this.botId).length !== 1 ||
-          !Array.isArray(baseline) || !Array.isArray(expectedActual) || !same(actual, expectedActual) ||
+          !Array.isArray(baseline) || !Array.isArray(expectedActual) || !this.sameRecoveryTotals(operation, actual, expectedActual) ||
           operation.phase !== 'ready' || operation.data.pending || operation.data.pendingReturnChestId != null ||
           operation.data.held?.length || this.inventory().length || this.hasInventoryResidue() || !this.db.listChests().length) {
           throw new Error(`续跑失败后仓库实物状态已变化，无法安全核验差异；恢复记录仍保留：${error.message}`)
@@ -1542,7 +1588,7 @@ class CraftController {
             pending.expectedConsumed, triggers, done)
           if (!consumed || !produced) continue
           const expectedInventory = converted(pending.before, consumed, produced)
-          if (!same(actual, converted(baseline, consumed, produced)) || !same(intent.observed, expectedInventory)) continue
+          if (!this.sameRecoveryTotals(operation, actual, converted(baseline, consumed, produced)) || !same(intent.observed, expectedInventory)) continue
           const absoluteTrigger = pending.progressBefore.nextTrigger + done
           const step = operation.data.plan?.craftSteps?.[pending.progressBefore.stepIndex]
           const progress = step && absoluteTrigger >= step.times
@@ -1573,12 +1619,12 @@ class CraftController {
           expectedProduced: this.summarizeItems(pending.expectedProduced || [])
         })
       }
-      if (!stateProven && same(actual, baseline) && same(intent.observed, pending.before)) {
+      if (!stateProven && this.sameRecoveryTotals(operation, actual, baseline) && same(intent.observed, pending.before)) {
         stateProven = true
         completedTriggers = 0
         provenProgress = pending.progressBefore || intent.progress || operation.data.progress || null
       }
-      if (!stateProven && same(actual, converted(baseline, pending.expectedConsumed, pending.expectedProduced)) &&
+      if (!stateProven && this.sameRecoveryTotals(operation, actual, converted(baseline, pending.expectedConsumed, pending.expectedProduced)) &&
         same(intent.observed, pending.expectedProduced)) {
         stateProven = true
         conversion = true
@@ -1597,7 +1643,7 @@ class CraftController {
         throw mismatch('无法确认中断合成的实际消耗和产出；已回库，需要同步核对。')
       }
       pending.recoveryProgress = provenProgress
-    } else if (!same(actual, baseline)) throw mismatch('中断取存的实物与记录不一致，需要同步核对。')
+    } else if (!this.sameRecoveryTotals(operation, actual, baseline)) throw mismatch('中断取存的实物与记录不一致，需要同步核对。')
     check()
     const resumable = Array.isArray(operation.data.plan?.craftSteps) &&
       operation.data.progress && Number.isSafeInteger(operation.data.progress.stepIndex) &&

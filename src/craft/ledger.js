@@ -361,6 +361,9 @@ class CraftLedger {
       if (!operation) throw new Error(`craft operation not found: ${operationId}`)
       if (TERMINAL.has(operation.state)) throw new Error(`craft operation is already ${operation.state}`)
       const nextData = this.normalizeData(data)
+      if (phase === 'storing') nextData.returning = true
+      else if (phase === 'ready' && !nextData.held.length && !nextData.pending) delete nextData.returning
+      else if (operation.data.returning) nextData.returning = true
       if (Array.isArray(data.physicalTotals)) nextData.physicalLedgerTotals = this.db.getLedgerTotals()
       this.db.db.prepare(`UPDATE craft_operations SET phase = ?, data_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`)
         .run(String(phase || ''), JSON.stringify(nextData), operationId)
@@ -512,6 +515,7 @@ class CraftLedger {
         VALUES (?, ?, ?, ?, ?, ?)`)
         .run(operationId, batchKey, JSON.stringify(before), JSON.stringify(after), JSON.stringify(consumed), JSON.stringify(produced))
       if (Array.isArray(nextData.physicalTotals)) nextData.physicalLedgerTotals = this.db.getLedgerTotals()
+      nextData.returning = true
       this.db.db.prepare(`UPDATE craft_operations
         SET phase = 'storing', data_json = ?, reservations_json = ?, updated_at = CURRENT_TIMESTAMP
         WHERE id = ?`)
