@@ -158,6 +158,7 @@ test('shortage preview includes boxed chains but excludes shells already assigne
   const Service = require('../../src/service')
   const request = [{ itemId: 'minecraft:dark_prismarine', displayName: '暗海晶石', amount: 64, requestIndex: 0 }]
   f.craftAvailableRows = ownerUuid => f.db.getCraftAvailableRows(ownerUuid)
+  f.buildShortageCraftStock = Service.prototype.buildShortageCraftStock
   const plan = allocations => Service.prototype.buildShortageCraftPlan.call(f, { uuid: 'alice' }, request, allocations)
   assert.equal(plan([]).craft[0].status, 'planned')
   assert.notEqual(plan([{ ...source, ownerUuid: 'alice', amount: 1 }]).craft[0].status, 'planned')
@@ -174,6 +175,7 @@ test('pickup preview counts a shared mixed source box once and leaves the other 
   f.db.db.prepare('UPDATE chest_slots SET amount = 2 WHERE item_key = ?').run(source.itemKey)
   const Service = require('../../src/service')
   f.craftAvailableRows = ownerUuid => f.db.getCraftAvailableRows(ownerUuid)
+  f.buildShortageCraftStock = Service.prototype.buildShortageCraftStock
   const allocations = ['prismarine_shard', 'ink_sac'].map(name => ({
     ...f.catalog.fromPrismarineItem(f.make(name)), ownerUuid: 'alice', amount: 1,
     withdrawMode: 'shulker_extract', sourceShulkerItemKey: source.itemKey,

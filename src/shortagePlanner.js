@@ -120,7 +120,7 @@ function craftTargetVariant (shortage, requests, catalog) {
     : null
 }
 
-function planShortages ({ requests = [], allocations = [], availableCraftStock = {}, availableCraftStockByOwner = null, config, catalog, craftPlanner = defaultCraftPlanner } = {}) {
+function planShortages ({ requests = [], allocations = [], availableCraftStock = {}, availableCraftStockByOwner = null, loadAvailableCraftStockByOwner = null, config, catalog, craftPlanner = defaultCraftPlanner } = {}) {
   const normalizedRequests = requests.map((request, requestIndex) => ({
     ...request,
     requestIndex,
@@ -171,6 +171,10 @@ function planShortages ({ requests = [], allocations = [], availableCraftStock =
     })
   }
 
+  // Ordinary withdrawals often have full coverage. Do not read the entire
+  // warehouse's craft inputs (and reservation journals) unless there is a gap.
+  if (!shortages.length) return { requested, allocated, shortages, craft: [] }
+  if (loadAvailableCraftStockByOwner) availableCraftStockByOwner = loadAvailableCraftStockByOwner()
   const craftStock = cloneCraftStock(availableCraftStock)
   const ownerStocks = availableCraftStockByOwner
     ? [...(availableCraftStockByOwner instanceof Map
