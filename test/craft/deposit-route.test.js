@@ -100,3 +100,79 @@ test('craft return does not reopen a chest after its pass is complete', async ()
   assert.deepEqual(opened.map(entry => entry.skipped), [[], ['near']])
   assert.deepEqual(inventory, [])
 })
+
+test('nextDepositChest pre-sorts large negative-coordinate empty chest pools by distance without exhausting approach budget or spamming traces', () => {
+  const warehouse = Object.create(Warehouse.prototype)
+  const rows = []
+  // 模拟线上 3900+ 负坐标空桶：字符串字典序 "-23015" 排在最前，而 bot 站在 -23054，最近空桶在 -23059。
+  for (let x = -23015; x >= -23068; x--) {
+    for (let y = -45; y >= -58; y--) {
+      for (let z = -24774; z >= -24778; z--) {
+        rows.push({
+          chestId: `${x},${y},${z}`,
+          x, y, z,
+          blockName: 'barrel',
+          slot: null,
+          itemKey: null,
+          amount: 0
+        })
+      }
+    }
+  }
+  const traces = []
+  let resolveCalls = 0
+  const spyResolveContainerApproach = Warehouse.prototype.resolveContainerApproach
+  Object.assign(warehouse, {
+    config: { warehouse: { containerSlots: 27 } },
+    bot: {
+      entity: { position: { x: -23054.22, y: -53, z: -24777.5 } },
+      inventory: { items: () => [{ name: 'tnt', count: 64, stackSize: 64 }] }
+    },
+    db: { listChestSlots: () => rows },
+    warehouseState: { barrelLeases: new Map() },
+    hasForeignSlotLeases: () => false,
+    catalog: {
+      fromPrismarineItem: item => ({ itemKey: item.name }),
+      getStackSize: () => 64
+    },
+    describeChest: chest => `barrel@${chest.chestId}`,
+    trace: (phase, event, fields) => traces.push({ phase, event, ...fields }),
+    debug: () => {},
+    createContainerGeometryCache: () => ({ blocks: new Map() }),
+    resolveContainerApproach (chest, options = {}) {
+      resolveCalls++
+      // 复现圆筒模式每桶消耗 ~8 点共享预算：预算耗尽后一律返回 budget_exhausted (Infinity)。
+      if (options.budget) {
+        if (options.budget.remaining < 8) {
+          options.budget.remaining = 0
+          if (options.trace !== false) this.traceContainerApproach(chest, { status: 'unknown', distance: Infinity, reason: 'budget_exhausted' }, options.fromPosition)
+          return { status: 'unknown', distance: Infinity, reason: 'budget_exhausted' }
+        }
+        options.budget.remaining -= 8
+      }
+      const from = options.fromPosition
+      const approach = {
+        status: 'ready',
+        position: { x: chest.x + 0.5, y: from.y, z: from.z },
+        distance: Math.hypot((chest.x + 0.5) - from.x, (chest.y + 0.5) - from.y, (chest.z + 0.5) - from.z),
+        reason: 'openable_stand'
+      }
+      if (options.trace !== false) this.traceContainerApproach(chest, approach, from)
+      return approach
+    },
+    traceContainerApproach: Warehouse.prototype.traceContainerApproach
+  })
+  assert.equal(typeof spyResolveContainerApproach, 'function')
+
+  const ordinary = warehouse.nextDepositChest(new Set())
+  assert.equal(ordinary?.x, -23055, '普通存货应优先命中身边最近一列空桶（-23054.5 中心距 -23054.22 仅 0.28），而非远端 23+ 格的 -23031')
+  assert.ok(ordinary.approach.distance < 1, `expected nearby stand distance, got ${ordinary.approach.distance}`)
+  assert.ok(resolveCalls < 1500 && resolveCalls < rows.length / 2, `expected pruned approach checks, got ${resolveCalls}`)
+  assert.equal(traces.length, 0, '选桶评估不应向 withdraw-trace 刷出大量 container_approach 日志')
+
+  resolveCalls = 0
+  const craftBest = warehouse.nextDepositChest(new Set(), { craftBatch: true })
+  assert.equal(craftBest?.x, -23055, '合成回库进入空桶平局层时同样应先命中近处空桶')
+  assert.ok(resolveCalls < 1500 && resolveCalls < rows.length / 2, `expected pruned approach checks in craftBatch, got ${resolveCalls}`)
+  assert.equal(traces.length, 0)
+})
