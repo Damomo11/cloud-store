@@ -525,6 +525,88 @@ test('grid items a full backpack cannot take back: the cleanup must not make the
   assert.deepEqual(clickTrace(f.clicks), [PROBE], 'nothing is picked up that could not be put down')
 })
 
+test('recovery assertSettledResidue rereads and clears crafting slots before pending-return verification', async t => {
+  const StoreDb = require('../../src/db')
+  const CraftLedger = require('../../src/craft/ledger')
+  const { DEFAULT_CONFIG } = require('../../src/config')
+  const f = menuFixture()
+  const db = new StoreDb(':memory:', DEFAULT_CONFIG)
+  t.after(() => {
+    f.executor.cancel()
+    db.close()
+  })
+  // Reproduce 1.21+ set_player_inventory writing hotbar slot 0 into slots[0] (result slot)
+  // and a real crafting input stuck in slots[1] before recovery rechecks pendingReturnChestId.
+  staleResultSlot(f)
+  f.server.updateSlot(1, copy(f.item('stick', 3)))
+  f.bot.inventory.updateSlot(1, copy(f.item('stick', 3)))
+  const expectedTotals = f.catalog.aggregatePrismarineItems([f.item('shulker_box', 1), f.item('stick', 3)])
+  db.upsertPlayer('alice', 'Alice')
+  db.addBalanceItems('alice', expectedTotals)
+  const chest = { chestId: '0,64,0', x: 0, y: 64, z: 0, blockName: 'barrel' }
+  db.upsertChest(chest)
+  const ledger = new CraftLedger(db)
+  const id = 'craft:stuck-slots'
+  ledger.begin({
+    id,
+    botId: 'bot-a',
+    owner: { uuid: 'alice', username: 'Alice' },
+    actor: 'Alice',
+    allocations: expectedTotals,
+    data: {
+      pendingReturnChestId: chest.chestId,
+      recoveryPhase: 'storing',
+      recoveryBaseline: expectedTotals,
+      physicalTotals: expectedTotals,
+      accountTotalsAtStart: db.getLedgerTotals()
+    }
+  })
+  let recheckSawCleanSlots = false
+  const warehouse = {
+    withWarehouseLock: fn => fn(),
+    goHomeIfAway: async () => {},
+    refreshUnconfirmedCraftReturn: async () => {
+      recheckSawCleanSlots = f.bot.inventory.slots.slice(0, 5).every(value => !value) && !f.bot.inventory.selectedItem
+      if (!recheckSawCleanSlots) throw new Error('crafting_slots_nonempty')
+    },
+    depositAllPossible: async () => {
+      const items = f.bot.inventory.items()
+      const deposited = f.catalog.aggregatePrismarineItems(items)
+      for (let slot = 9; slot < 45; slot++) f.bot.inventory.updateSlot(slot, null)
+      db.replaceChestSlots(chest.chestId, items.map((item, slot) => ({ ...f.catalog.fromPrismarineItem(item), slot })),
+        { owner: 'alice', cause: 'return' })
+      return { deposited, leftover: [], stopReason: '' }
+    }
+  }
+  const controller = new CraftController({
+    bot: f.bot, db, catalog: f.catalog, config: f.config, warehouse, executor: f.executor,
+    botId: 'bot-a', ledger
+  })
+
+  const res = await controller.recover()
+
+  assert.equal(recheckSawCleanSlots, true)
+  assert.equal(res.status, 'recovered')
+  assert.ok(f.bot.inventory.slots.slice(0, 5).every(value => !value))
+  assert.equal(ledger.pending('bot-a').length, 0)
+})
+
+test('recovery assertSettledResidue rejects clearly when backpack is full and crafting slots stay blocked', async t => {
+  const f = menuFixture()
+  t.after(() => f.executor.cancel())
+  const boxes = f.item('shulker_box', 1)
+  fill(f.server, range(9, 45), boxes)
+  fill(f.bot.inventory, range(9, 45), copy(boxes))
+  f.server.updateSlot(1, copy(f.item('diamond', 2)))
+  f.bot.inventory.updateSlot(1, copy(f.item('diamond', 2)))
+  const controller = new CraftController({
+    bot: f.bot, db: {}, catalog: f.catalog, config: f.config, warehouse: {}, executor: f.executor,
+    botId: 'bot-a', ledger: { pending: () => [] }
+  })
+
+  await assert.rejects(controller.assertSettledResidue(() => {}), /自愈后仍存在光标\/窗口\/合成格残留：.*合成格1/)
+})
+
 function range (from, to) {
   return Array.from({ length: to - from }, (_, index) => from + index)
 }

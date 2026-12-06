@@ -354,9 +354,19 @@ class CraftController {
     return { collected: [], blocked }
   }
 
-  // One settle attempt must clear window + cursor; crafting-grid phantoms are
-  // server-side-packet staleness and get corrected by the container re-read.
+  // 恢复前可能遗留容器弹窗、光标或 2×2 合成格状态（包含重启/开桶/1.21+
+  // set_player_inventory 错位写入 slots[0..4] 的幻影，以及中断残留的真实物品）。
+  // 只开目标木桶只会刷新 36 格主背包，不会刷新 slots[0..4]；若执行器支持服务端
+  // 确认点击，则先向服务端重读玩家菜单并安全收拢窗口/光标/合成格残留。
   async assertSettledResidue (check) {
+    if (typeof this.executor?.collectNonBackpackResidue === 'function' && this.executor.supportsConfirmedClicks?.()) {
+      const settled = await this.collectNonBackpackResidue(check)
+      if (settled?.blocked || this.bot.currentWindow || this.bot.inventory.selectedItem ||
+        this.bot.inventory.slots?.slice(0, 5).some(Boolean)) {
+        throw new Error(`自愈后仍存在光标/窗口/合成格残留：${this.residueDescription()}；需要人工核对。`)
+      }
+      return
+    }
     await this.settleResidue(check)
     if (this.bot.currentWindow || this.bot.inventory.selectedItem) {
       throw new Error(`自愈后仍存在光标/窗口残留：${this.residueDescription()}；需要人工核对。`)
