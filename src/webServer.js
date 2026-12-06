@@ -7,6 +7,7 @@ const { parseTslcCents } = require('./utils')
 const { parseLitematicData } = require('../scripts/litematic-materials')
 const { signCloudStoreToken } = require('./botPlatformSso')
 const { logLocalError } = require('./localErrorLog')
+const { compactInventory, detailVersion } = require('./inventorySummary')
 const { snapshotConsoleLogs, pushPanelLog, isConsoleLogBufferInstalled } = require('./consoleLogBuffer')
 
 class CloudStoreWebServer {
@@ -21,6 +22,7 @@ class CloudStoreWebServer {
     this.loginChallenges = new Map()
     this.server = null
     this.lastSessionCleanupAt = 0
+    this.inventorySnapshots = new Map()
   }
 
   start () {
@@ -79,6 +81,14 @@ class CloudStoreWebServer {
       if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/admin')) return this.sendHtml(res, HTML)
       if (req.method === 'GET' && url.pathname === '/api/me') return this.sendJson(res, this.apiMe(session))
       if (req.method === 'GET' && url.pathname === '/api/inventory') return this.sendJson(res, this.apiInventory(session, url))
+      if (req.method === 'POST' && url.pathname === '/api/inventory/query') {
+        const body = await this.readJson(req)
+        return this.sendJson(res, this.apiInventoryQuery(session, body))
+      }
+      if (req.method === 'POST' && url.pathname === '/api/inventory/details') {
+        const body = await this.readJson(req)
+        return this.sendJson(res, this.apiInventoryDetails(session, body))
+      }
       if (req.method === 'GET' && url.pathname === '/api/online-players') return this.sendJson(res, this.apiOnlinePlayers(session, url))
       if (req.method === 'GET' && url.pathname === '/api/transactions') return this.sendJson(res, this.apiTransactions(session, url))
       if (req.method === 'GET' && url.pathname === '/api/my/organizations') return this.sendJson(res, this.apiMyOrganizations(session))
@@ -452,9 +462,31 @@ class CloudStoreWebServer {
     const entitlement = this.quotaEntitlement(ownerUuid)
     const quotaSlots = entitlement.quotaSlots
     const usedSlots = this.adminOwnerUsedSlots(ownerUuid)
+    const inventory = this.db.getWebInventory(ownerUuid, user.uuid)
+    if (url.searchParams.get('view') === 'summary') {
+      const summary = compactInventory(inventory)
+      summary.quota = { ...entitlement, usedSlots, quotaSlots }
+      const revision = crypto.createHash('sha256').update(JSON.stringify(summary)).digest('hex')
+      const scope = `${user.uuid}\u0000${ownerUuid}`
+      const previous = this.inventorySnapshots.get(scope)
+      this.inventorySnapshots.delete(scope)
+      this.inventorySnapshots.set(scope, { revision, summary })
+      if (this.inventorySnapshots.size > 32) this.inventorySnapshots.delete(this.inventorySnapshots.keys().next().value)
+      if (url.searchParams.get('since') === revision) return { ok: true, unchanged: true, revision, ownerUuid }
+      if (previous && url.searchParams.get('since') === previous.revision) {
+        const old = new Map(previous.summary.items.map(row => [row.itemKey, row]))
+        const changed = summary.items.filter(row => {
+          const before = old.get(row.itemKey)
+          old.delete(row.itemKey)
+          return !before || JSON.stringify(before) !== JSON.stringify(row)
+        })
+        return { ok: true, ...summary, items: changed, removed: [...old.keys()], delta: true, baseRevision: previous.revision, revision }
+      }
+      return { ok: true, ...summary, revision }
+    }
     const result = {
       ok: true,
-      ...this.db.getWebInventory(ownerUuid, user.uuid),
+      ...inventory,
       quota: { ...entitlement, usedSlots, quotaSlots, usagePercent: quotaSlots > 0 ? Math.round(usedSlots / quotaSlots * 1000) / 10 : 0 },
       active: this.activeSnapshot()
     }
@@ -463,6 +495,28 @@ class CloudStoreWebServer {
       console.warn(`[web] slow inventory ${ownerUuid}: ${elapsed}ms, ${result.items?.length || 0} rows`)
     }
     return result
+  }
+
+  apiInventoryQuery (session, body) {
+    const user = this.requireUser(session)
+    const owner = String(body.ownerUuid || user.uuid).trim()
+    this.requireOwnerAccess(user, owner)
+    if (!Array.isArray(body.items) || !body.items.length || body.items.length > 512) throw new Error('每次查询需提供 1–512 种材料。')
+    const items = body.items.map(row => {
+      const item = String(row?.item || '')
+      const amount = row?.amount
+      if (!/^[a-z0-9_.-]+:[a-z0-9_./-]+$/.test(item) || !Number.isSafeInteger(amount) || amount <= 0 || amount > 1000000000) throw new Error('材料标识或数量无效。')
+      return { item, amount }
+    })
+    return { ok: true, ...this.requireService().previewWithdrawShortage(user, owner, items, { stockOnly: true }), ownActive: this.activeSnapshot(user) }
+  }
+
+  apiInventoryDetails (session, body) {
+    const user = this.requireUser(session)
+    const owner = String(body.ownerUuid || user.uuid).trim()
+    this.requireOwnerAccess(user, owner)
+    if (!Array.isArray(body.itemKeys) || !body.itemKeys.length || body.itemKeys.length > 16 || body.itemKeys.some(key => typeof key !== 'string' || key.length > 2048)) throw new Error('每次最多查询 16 种物品详情。')
+    return { ok: true, items: this.db.getWebItemDetails(owner, body.itemKeys).map(row => ({ ...row, detailsVersion: detailVersion(row) })) }
   }
 
   apiTransactions (session, url) {
