@@ -2,6 +2,22 @@ const test = require('node:test')
 const assert = require('node:assert/strict')
 const { planShortages } = require('../src/shortagePlanner')
 
+test('craft stock is loaded lazily once only when direct allocations leave a shortage', () => {
+  let reads = 0
+  const options = {
+    requests: [{ itemId: 'minecraft:stick', amount: 4 }],
+    loadAvailableCraftStockByOwner: () => { reads++; return new Map([['alice', { oak_planks: 2 }]]) },
+    craftPlanner: () => ({ ok: true, plan: { inventoryUses: [], craftSteps: [] } })
+  }
+  const complete = planShortages({ ...options, allocations: [{ itemId: 'minecraft:stick', amount: 4 }] })
+  assert.deepEqual(complete.shortages, [])
+  assert.equal(reads, 0)
+  const partial = planShortages({ ...options, allocations: [{ itemId: 'minecraft:stick', amount: 2 }] })
+  assert.equal(reads, 1)
+  assert.equal(partial.shortages[0].missing, 2)
+  assert.equal(partial.craft[0].ownerUuid, 'alice')
+})
+
 test('aggregates direct allocations and reports a craftable shortage without mutating stock', () => {
   const availableCraftStock = { oak_planks: 4 }
   const result = planShortages({

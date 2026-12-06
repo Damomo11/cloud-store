@@ -1958,6 +1958,16 @@ class CloudStoreService {
   }
 
   buildShortageCraftPlan (owner, requests, allocations = [], options = {}) {
+    return planShortages({
+      requests,
+      allocations,
+      loadAvailableCraftStockByOwner: () => this.buildShortageCraftStock(owner, allocations, options),
+      config: this.config,
+      catalog: this.catalog
+    })
+  }
+
+  buildShortageCraftStock (owner, allocations = [], options = {}) {
     const reservationsAlreadyApplied = Boolean(options?.reservationsAlreadyApplied)
     const primaryOwnerUuid = typeof owner === 'string' ? owner : owner?.uuid
     const ownerUuids = new Set()
@@ -2025,14 +2035,7 @@ class CloudStoreService {
       stockByOwner.set(ownerUuid, availableCraftStock)
     }
 
-    return planShortages({
-      requests,
-      allocations,
-      availableCraftStock: {},
-      availableCraftStockByOwner: stockByOwner,
-      config: this.config,
-      catalog: this.catalog
-    })
+    return stockByOwner
   }
 
   resolveWebStorageOwner (user, ownerUuid) {
