@@ -171,3 +171,20 @@ test('a dead notification owner lock can be recovered', async t => {
   assert.equal(await f.deliver(), true)
   assert.equal(fs.existsSync(lockPath), false)
 })
+
+test('reload gates new work at shutdown, reports a timeout accurately and reopens a failed shutdown', async t => {
+  const { BotTaskPool } = require('../src/taskPool')
+  const pool = new BotTaskPool()
+  pool.packingRecoveryLeases.add({})
+  const messages = []
+  const result = await fixture(t).reload({ taskPool: pool, waitForIdle: async () => false,
+    notify: message => messages.push(message),
+    shutdown: async () => {
+      await assert.rejects(pool.enqueue({ type: 'deposit' }), /重启/)
+      throw new Error('fixture')
+    } })
+  assert.equal(result.status, 'shutdown_failed')
+  assert.ok(messages.some(text => text.includes('等待超时')))
+  assert.ok(messages.every(text => !text.includes('机器人已空闲')))
+  assert.equal(pool.reloadStopping, false)
+})

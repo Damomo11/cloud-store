@@ -119,14 +119,14 @@ test('owned return leases only safe destinations and restores its prior lease', 
   warehouse.leaseBarrelSlots(source.chestId, [2])
   warehouse.warehouseState.barrelSlotLeases.get(source.chestId).set('other-bot', new Set([3]))
   warehouse.tryDepositPlannedInto = async () => {
-    const leased = warehouse.warehouseState.barrelSlotLeases.get(source.chestId).get(warehouse.botId)
+    const leased = warehouse.warehouseState.barrelSlotLeases.get(source.chestId).get(warehouse.leaseOwner)
     assert.equal(leased.has(0), false)
     assert.equal(leased.has(1), true)
     assert.equal(leased.has(3), false)
     return { moved: 1 }
   }
   assert.equal(await warehouse.tryDepositOwnedInto(container, raw(stone, 1), source.chestId, 'owner'), 1)
-  assert.deepEqual([...warehouse.warehouseState.barrelSlotLeases.get(source.chestId).get(warehouse.botId)], [2])
+  assert.deepEqual([...warehouse.warehouseState.barrelSlotLeases.get(source.chestId).get(warehouse.leaseOwner)], [2])
 })
 
 test('snapshot refresh preserves another bot occupied and newly empty slots', t => {
@@ -296,4 +296,41 @@ test('an update outside pinned slots preserves that slot owner without redirecti
   assert.equal(result.withdrawn[0].amount, 3)
   assert.equal(db.getBalance('owner', updated.itemKey), 5)
   assert.equal(db.getBalance('owner', stone.itemKey), 2)
+})
+
+test('same-slot acquisition rechecks after waiting and a whole barrel conflicts with every slot', async t => {
+  const { warehouse: first } = fixture(t)
+  const { warehouse: second } = fixture(t)
+  second.warehouseState = first.warehouseState
+  second.botId = 'second'
+  const id = '1,64,0'
+  const acquire = async (worker, slots) => {
+    await worker.waitBarrelSlotsFree(id, slots, 0)
+    worker.leaseBarrelSlots(id, slots)
+  }
+  const results = await Promise.allSettled([acquire(first, [0]), acquire(second, [0])])
+  assert.deepEqual(results.map(r => r.status), ['fulfilled', 'rejected'])
+  await acquire(second, [1])
+  assert.throws(() => second.leaseBarrel(id), /占用/)
+  first.releaseBarrelSlots(id)
+  second.releaseBarrelSlots(id)
+  first.leaseBarrel(id)
+  assert.throws(() => second.leaseBarrelSlots(id, [1]), /占用/)
+  first.releaseBarrel(id)
+  second.leaseBarrelSlots(id, [1])
+  second.releaseBarrelSlots(id)
+  first.invalidateConnection('断线测试')
+  await assert.rejects(acquire(first, [0]), /失效/)
+})
+
+test('a late release from an old task cannot clear the next task on the same bot', t => {
+  const { BotTaskPool } = require('../src/taskPool')
+  const { warehouse } = fixture(t)
+  const context = new BotTaskPool().warehouseState.taskContext
+  warehouse.warehouseState.taskContext = context
+  const old = {}, next = {}, id = '2,64,0'
+  context.run(old, () => { warehouse.leaseBarrelSlots(id, [2]); warehouse.releaseBarrelSlots(id) })
+  context.run(next, () => warehouse.leaseBarrelSlots(id, [2]))
+  context.run(old, () => { warehouse.releaseBarrelSlots(id); assert.equal(warehouse.isSlotLeasedByOther(id, 2), true) })
+  context.run(next, () => warehouse.releaseBarrelSlots(id))
 })

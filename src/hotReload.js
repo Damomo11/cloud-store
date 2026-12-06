@@ -226,6 +226,7 @@ function gitPull ({ exec = defaultGitExec, cwd = process.cwd() } = {}) {
 // worker 标志优先于 snapshot：snapshot 只反映 active 任务，看不到恢复中/急救中的 bot。
 function isTaskPoolIdle (taskPool) {
   if (!taskPool) return true
+  if (taskPool.inFlight?.size || taskPool.packingRecoveryLeases?.size) return false
   for (const worker of taskPool.workers || []) {
     if (worker?.active || worker?.recoveringFromDeath || worker?.emergencyRescueActive) return false
   }
@@ -242,22 +243,16 @@ function defaultSleep (ms) {
 
 // 等到空闲再返回 true；等不到（超时）返回 false。判定空闲后再多等 1 秒收尾。
 // 轮询定时器保持 ref：热重载等待期间进程必须活着，不能被当成“空闲”退出。
-function waitForIdle ({ taskPool, timeoutMs = DEFAULT_IDLE_TIMEOUT_MS, pollMs = DEFAULT_IDLE_POLL_MS, sleep = defaultSleep, now = Date.now } = {}) {
-  if (isTaskPoolIdle(taskPool)) return sleep(1000).then(() => true)
-  return new Promise(resolve => {
-    const startedAt = now()
-    const timer = setInterval(() => {
-      if (isTaskPoolIdle(taskPool)) {
-        clearInterval(timer)
-        sleep(1000).then(() => resolve(true))
-        return
-      }
-      if (now() - startedAt >= timeoutMs) {
-        clearInterval(timer)
-        resolve(false)
-      }
-    }, pollMs)
-  })
+async function waitForIdle ({ taskPool, timeoutMs = DEFAULT_IDLE_TIMEOUT_MS, pollMs = DEFAULT_IDLE_POLL_MS, sleep = defaultSleep, now = Date.now } = {}) {
+  const deadline = now() + timeoutMs
+  while (true) {
+    if (isTaskPoolIdle(taskPool)) {
+      await sleep(1000)
+      if (isTaskPoolIdle(taskPool)) return true
+    }
+    if (now() >= deadline) return false
+    await defaultSleep(Math.min(pollMs, deadline - now()))
+  }
 }
 
 // 拉起接替进程：新进程先初始化，旧进程随后退出，避免 Web 面板长时间不可用。
@@ -359,33 +354,43 @@ async function runHotReload ({
 
   const headShort = gitHeadShort(cwd)
   safeNotify(`代码更新完成${headShort ? `（版本 ${headShort}）` : ''}，等待机器人空闲……如果一直有任务在跑，超时后会直接重启（进行中的任务会在重启后自动恢复）。`)
-  const idle = await runWaitForIdle({ taskPool, timeoutMs: idleTimeoutMs, pollMs, sleep, now })
-  if (!idle) {
-    safeNotify('等待超时：仍有任务未结束，现在直接重启（进行中的任务会在重启后自动恢复）。')
-  }
+  const deadline = now() + (idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS)
+  let idle
+  do {
+    idle = await runWaitForIdle({ taskPool, timeoutMs: Math.max(0, deadline - now()), pollMs, sleep, now })
+    if (!idle || isTaskPoolIdle(taskPool)) break
+    idle = false
+  } while (now() < deadline)
 
-  // 退出前先告知管理员；继任进程在收尾成功且提醒准备好后安排启动。
-  if (spawnSuccessor) {
-    safeNotify('机器人已空闲，程序将在几秒后用新代码重启；如果几分钟后机器人没上线，请手动启动一次。')
-  } else {
-    safeNotify('机器人已空闲，程序即将退出并由外层守护用新代码重新拉起。')
-  }
-
+  // 最后一次复查和关闭派单在同一轮事件循环内完成。收尾失败时恢复派单。
+  if (taskPool) taskPool.reloadStopping = true
   try {
-    await shutdown?.()
-  } catch (error) {
-    safeNotify(`热重载中止：退出前收尾失败（${error.message}）。本次不重启。`)
-    return { status: 'shutdown_failed', error }
-  }
+    if (!idle) {
+      safeNotify('等待超时，仍有任务未结束，程序即将按配置重启。')
+    } else if (spawnSuccessor) {
+      safeNotify('机器人已空闲，程序将在几秒后用新代码重启。')
+    } else {
+      safeNotify('机器人已空闲，程序即将退出并由外层守护用新代码重新拉起。')
+    }
+    try {
+      await shutdown?.()
+    } catch (error) {
+      safeNotify(`热重载中止：退出前收尾失败（${error.message}）。本次不重启。`)
+      return { status: 'shutdown_failed', error }
+    }
 
-  // 收尾成功才写提醒；失败时不覆盖或删除其他进程的提醒。
-  if (notifyTarget) {
-    await stageHotReloadNotify({ pendingNotifyPath, target: notifyTarget, version: headShort, requestedAt, now })
+    if (notifyTarget) {
+      await stageHotReloadNotify({ pendingNotifyPath, target: notifyTarget, version: headShort, requestedAt, now })
+    }
+    const successor = spawnSuccessor ? startSuccessor({ entryFile, spawnImplementation }) : null
+    await exitProcess?.()
+    return { status: 'restarting', pullResult, successor }
+  } finally {
+    if (taskPool) {
+      taskPool.reloadStopping = false
+      taskPool.dispatch?.()
+    }
   }
-  // 提醒准备好后再拉起继任者，避免其在收尾等待期间上线却读不到提醒。
-  const successor = spawnSuccessor ? startSuccessor({ entryFile, spawnImplementation }) : null
-  await exitProcess?.()
-  return { status: 'restarting', pullResult, successor }
 }
 module.exports = {
   DEFAULT_IDLE_TIMEOUT_MS,

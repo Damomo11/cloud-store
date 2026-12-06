@@ -50,11 +50,8 @@ function createPlannedHarness ({ barrelSlots, inventorySlots, onClick }) {
       }
     }
   }
-  const warehouseState = {
-    barrelLeases: new Map(),
-    barrelSlotLeases: new Map([['-23053,-55,-24781', new Map([['xmcbot01', new Set(Array.from({ length: 27 }, (_, i) => i))]])]])
-  }
-  const warehouse = new Warehouse(bot, { listChests: () => [], listChestSlots: () => [] }, catalog, config, null, warehouseState)
+  const warehouse = new Warehouse(bot, { listChests: () => [], listChestSlots: () => [] }, catalog, config)
+  warehouse.leaseBarrelSlots('-23053,-55,-24781', Array.from({ length: 27 }, (_, i) => i))
   return { catalog, container, clicks, warehouse }
 }
 

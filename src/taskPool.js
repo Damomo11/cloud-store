@@ -1,3 +1,4 @@
+const { AsyncLocalStorage } = require('node:async_hooks')
 const { CushionLeaseRegistry } = require('./path/cushion-lease-registry')
 
 function notifyTaskCancelled (task, reason) {
@@ -46,12 +47,6 @@ class AsyncMutex {
     }
   }
 
-  // 管理员强制清场用：抛弃当前等待链。持有者结束时的 release() 解析的是它自己
-  // 捕获的那颗 promise，不受影响；新调用从空链起步。挂死在旧链上的等待者被
-  // 一并放弃（配合 hardClearAll 抛弃对应任务），不会泄漏成新的阻塞。
-  reset () {
-    this.tail = Promise.resolve()
-  }
 }
 
 class BotTaskPool {
@@ -73,9 +68,9 @@ class BotTaskPool {
       ttlMs: config.travel?.cushion?.leaseTtlMs
     })
     this.warehouseMutex = new AsyncMutex()
-    // barrelSlotLeases：chestId -> Map<botId, Set<槽位号>>，散装取货登记的
+    // barrelSlotLeases：chestId -> Map<任务, Set<槽位号>>，散装取货登记的
     // 任务占用：精确到桶内槽位，归登记的 bot 专用，任务结束即解除。
-    this.warehouseState = { revision: 0, chestRevisions: new Map(), barrelSlotLeases: new Map() }
+    this.warehouseState = { taskContext: new AsyncLocalStorage(), revision: 0, chestRevisions: new Map(), barrelSlotLeases: new Map() }
   }
 
   register (service) {
@@ -137,6 +132,11 @@ class BotTaskPool {
 
   enqueue (task) {
     return new Promise((resolve, reject) => {
+      if (this.reloadStopping) {
+        notifyTaskCancelled(task, 'hot-reload')
+        reject(new Error('机器人即将重启，请上线后重试。'))
+        return
+      }
       if (this.fused) {
         notifyTaskCancelled(task, 'fused')
         resolve(null)
@@ -206,13 +206,15 @@ class BotTaskPool {
       }
     }
     const deadline = Date.now() + 30000
-    while (Date.now() < deadline) {
-      if (![...this.inFlight.values()].some(isTarget)) {
-        return { cancelledQueued: cancelledQueued.length, stopRequested, drained: true }
+    while (true) {
+      const pending = new Set(this.packingRecoveryLeases)
+      for (const [worker, task] of this.inFlight) if (isTarget(task)) pending.add(worker)
+      const pendingBots = [...pending].map(worker => worker.botId || worker.bot?.username || '未知机器人')
+      if (!pending.size || Date.now() >= deadline) {
+        return { cancelledQueued: cancelledQueued.length, stopRequested, drained: !pending.size, pendingBots }
       }
       await new Promise(resolve => setTimeout(resolve, 200))
     }
-    return { cancelledQueued: cancelledQueued.length, stopRequested, drained: false }
   }
 
   resolveFuseDrain () {
@@ -224,10 +226,7 @@ class BotTaskPool {
     fuse.resolveDrained()
   }
 
-  // !任务清空：连挂死任务一起强制清场。熔断只能"请求"运行任务停止，任务若
-  // 卡死在不可取消的 await 上（2026-12-04 事故：合成回库恢复重试全程持有仓库
-  // 大锁，所有存货在选桶处无限等锁），熔断永远清不掉。这里做硬复位：抛弃
-  // 任务链、强制解除 worker 占坑、重置仓库大锁等待链与桶级占用表。
+  // 排队任务立即取消。在途任务保留 worker、仓位和锁，直至原调用退出。
   hardClearAll (reason = '!任务清空') {
     const cancelled = this.queue.splice(0)
     for (const task of cancelled) {
@@ -235,28 +234,20 @@ class BotTaskPool {
       task.resolve?.(null)
     }
     let stopRequested = 0
-    for (const worker of this.workers) {
+    for (const worker of new Set([...this.workers, ...this.inFlight.keys(), ...this.packingRecoveryLeases])) {
       try {
         if (worker.cancelActiveTask?.(reason)) stopRequested++
       } catch (error) {
         console.warn(`[task-clear] failed to stop ${worker.botId || worker.bot?.username || 'worker'}: ${error.message}`)
       }
     }
-    const inFlightCleared = this.inFlight.size
-    for (const [worker, task] of this.inFlight) {
-      try { task.resolve?.(null) } catch {}
-      if (worker) worker.active = null
-    }
-    this.inFlight.clear()
-    this.packingRecoveryLeases.clear()
-    this.fused = false
-    this.fuseDrain = null
-    if (this.warehouseMutex?.reset) this.warehouseMutex.reset()
-    this.warehouseState?.barrelLeases?.clear?.()
-    this.resolveCraftDrainWaiters()
-    this.resolvePackingDrainWaiters()
-    this.dispatch()
-    return { cancelledQueued: cancelled.length, stopRequested, inFlightCleared }
+    return { cancelledQueued: cancelled.length, stopRequested, draining: this.inFlight.size }
+  }
+
+  isWorkerDraining (worker) {
+    if (this.inFlight.has(worker) || this.packingRecoveryLeases.has(worker)) return true
+    if (!worker.botId) return false
+    return [...this.inFlight.keys(), ...this.packingRecoveryLeases].some(other => other.botId === worker.botId)
   }
 
   eligibleWorkerForTask (task) {
@@ -268,16 +259,13 @@ class BotTaskPool {
         ? [...this.workers].find(worker => worker.botId === original.botId)
         : null
       if (!sticky) return null
-      return sticky.ready && !sticky.connectionInvalidated && !sticky.active && !this.inFlight.has(sticky) &&
-        !(sticky.botId && this.hasInFlightPacking(sticky.botId)) &&
-        !(sticky.botId && this.hasInFlightCraft(sticky.botId)) && !sticky.recoveringFromDeath && !sticky.emergencyRescueActive ? sticky : null
+      return sticky.ready && !sticky.connectionInvalidated && !sticky.active && !this.isWorkerDraining(sticky) && !sticky.recoveringFromDeath && !sticky.emergencyRescueActive ? sticky : null
     }
     // 私聊进来的业务任务优先发给接收私信的机器人；它忙或身上挂着未恢复的
     // 合成记录时，退回任意空闲机器人，避免一条恢复循环把队列粘死
     // （2026-11-22 活塞恢复期间全站排队，空闲机器人空转 19 分钟）。
     const sticky = task.stickyWorker && this.workers.has(task.stickyWorker) ? task.stickyWorker : null
-    const available = candidate => candidate.ready && !candidate.active && !this.inFlight.has(candidate) &&
-      !(candidate.botId && this.hasInFlightPacking(candidate.botId)) &&
+    const available = candidate => candidate.ready && !candidate.connectionInvalidated && !candidate.active && !this.isWorkerDraining(candidate) &&
       !candidate.recoveringFromDeath && !candidate.emergencyRescueActive &&
       !candidate.db?.hasPendingCraft?.(candidate.botId)
     if (sticky && available(sticky)) return sticky
@@ -290,9 +278,13 @@ class BotTaskPool {
   }
 
   async withPackingRecoveryLease (worker, fn) {
-    if (this.hasInFlightPacking(worker.botId)) throw new Error('Previous packing calls must drain before lifecycle recovery')
+    if (this.reloadStopping) throw new Error('机器人即将重启，请上线后恢复装盒。')
+    const current = this.warehouseState.taskContext.getStore()
+    const busy = [...this.inFlight].some(([other, task]) =>
+      (task.exclusive || (worker.botId && other.botId === worker.botId)) && task !== current)
+    if (busy || this.hasInFlightPacking(worker.botId)) throw new Error('Previous packing calls must drain before lifecycle recovery')
     this.packingRecoveryLeases.add(worker)
-    try { return await fn() } finally {
+    try { return await this.warehouseState.taskContext.run({ worker }, fn) } finally {
       this.packingRecoveryLeases.delete(worker)
       this.resolvePackingDrainWaiters()
       this.resolveFuseDrain()
@@ -350,7 +342,7 @@ class BotTaskPool {
   }
 
   dispatch () {
-    if (this.fused) return
+    if (this.fused || this.reloadStopping) return
     // A queued exclusive request may be bypassed, but a running one owns the
     // pool until its original promise drains (including disconnect cleanup).
     if ([...this.inFlight.values()].some(task => task.exclusive)) return
@@ -363,7 +355,7 @@ class BotTaskPool {
       // Pending exclusive requests do not starve ordinary tasks while waiting
       // for the pool to become idle. Once started, the guard above protects it.
       if (task.exclusive) {
-        if (this.inFlight.size || [...this.workers].some(current => current.active) || !worker) continue
+        if (this.inFlight.size || this.packingRecoveryLeases.size || [...this.workers].some(current => current.active) || !worker) continue
         this.queue.splice(index, 1)
         this.run(worker, task)
         return
@@ -378,12 +370,12 @@ class BotTaskPool {
   async run (worker, task) {
     this.inFlight.set(worker, task)
     try {
-      const result = await worker.runExclusive(task.username, task.type, () => task.run(worker), {
+      const result = await this.warehouseState.taskContext.run(task, () => worker.runExclusive(task.username, task.type, () => task.run(worker), {
         taskId: task.id,
         commandLogId: task.commandLogId || 0,
         exclusive: Boolean(task.exclusive),
         resumeOperationId: task.resumeOperationId
-      })
+      }))
       task.resolve(result)
     } catch (error) {
       if (task.rejectOnError) {
@@ -393,7 +385,7 @@ class BotTaskPool {
         task.resolve(null)
       }
     } finally {
-      this.inFlight.delete(worker)
+      if (this.inFlight.get(worker) === task) this.inFlight.delete(worker)
       this.resolveCraftDrainWaiters()
       this.resolvePackingDrainWaiters()
       this.resolveFuseDrain()

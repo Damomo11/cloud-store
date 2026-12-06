@@ -39,7 +39,7 @@ class Warehouse {
     // 桶级租约：存桶段允许多只 bot 并行（各存各的桶）。租约登记在共享
     // warehouseState 上，选桶（锁内）时跳过他 bot 正在存的桶，杜绝撞桶。
     if (!this.warehouseState.barrelLeases) this.warehouseState.barrelLeases = new Map()
-    // 任务占用（chestId -> Map<botId, Set<槽位号>>）：散装取货登记、精确到桶内
+    // 任务占用（chestId -> Map<任务, Set<槽位号>>）：散装取货登记、精确到桶内
     // 槽位，归登记的 bot 专用，任务结束即解除；与桶级租约并存兜底初始化。
     if (!this.warehouseState.barrelSlotLeases) this.warehouseState.barrelSlotLeases = new Map()
     this.botId = String(config.server?.botName || config.server?.username || bot.username || 'bot').toLowerCase()
@@ -454,7 +454,7 @@ class Warehouse {
         if (options.barrelLease) {
           // 开窗后按窗口实际内容重算候选占用格子，同步换登记（release +
           // re-lease 之间不许有 await，防止别的 bot 抢先登记同一批格子）。
-          let candidates = this.depositWindowCandidates(container, ownerFor, chest.chestId)
+          const candidates = this.depositWindowCandidates(container, ownerFor, chest.chestId)
           this.releaseBarrelSlots(chest.chestId)
           this.leaseBarrelSlots(chest.chestId, candidates.slots)
           this.trace('deposit', 'deposit_slots_preoccupied', {
@@ -464,17 +464,7 @@ class Warehouse {
             sameKeySlots: candidates.sameKeySlots,
             decision: `开窗后按实际窗口重算任务占用：空槽 ${candidates.emptySlots} 个 + 同 key 格 ${candidates.sameKeySlots} 个`
           })
-          if (await this.waitBarrelSlotsFree(chest.chestId, candidates.slots)) {
-            // 等待期间他 bot 可能已搬动窗口内容：关窗重开一次并按新窗口重算
-            // （单次，不循环）；重开后仍见占用则按闯入语义照常放货。
-            this.closeContainerQuietly(container)
-            await sleep(Math.max(0, Number(this.config.timing.containerSettleMs ?? 250)))
-            container = await this.openContainerAt(chest)
-            candidates = this.depositWindowCandidates(container, ownerFor, chest.chestId)
-            this.releaseBarrelSlots(chest.chestId)
-            this.leaseBarrelSlots(chest.chestId, candidates.slots)
-            await this.waitBarrelSlotsFree(chest.chestId, candidates.slots)
-          }
+
         }
         if (options.craftBatch) options.check?.()
         const emitDebug = options.onCraftDepositDebug && ((event, details) => options.onCraftDepositDebug(event, { ...details, chestId: chest.chestId }))
@@ -878,58 +868,66 @@ class Warehouse {
     return totals(left) === totals(right)
   }
 
-  // ---- 桶级租约（并行存桶） ----
+  // 同一任务的嵌套仓库操作共享身份。重连或迟到的 finally 只能释放自己登记的占用。
+  get leaseOwner () {
+    return this.warehouseState.taskContext?.getStore() || this
+  }
+
+  hasForeignBarrelLease (chestId) {
+    const lease = this.warehouseState.barrelLeases.get(chestId)
+    return Boolean(lease && lease !== this.leaseOwner)
+  }
+
   leaseBarrel (chestId) {
-    this.warehouseState.barrelLeases.set(chestId, { bot: this.botId, since: Date.now() })
+    this.assertConnectionHealthy()
+    if (this.hasForeignBarrelLease(chestId) || this.hasForeignSlotLeases(chestId)) {
+      throw new Error(`木桶 ${chestId} 仍被其他任务占用，请稍后重试。`)
+    }
+    this.warehouseState.barrelLeases.set(chestId, this.leaseOwner)
   }
 
   releaseBarrel (chestId) {
-    const lease = this.warehouseState.barrelLeases.get(chestId)
-    if (lease && lease.bot === this.botId) this.warehouseState.barrelLeases.delete(chestId)
+    if (this.warehouseState.barrelLeases.get(chestId) === this.leaseOwner) this.warehouseState.barrelLeases.delete(chestId)
   }
 
   async waitBarrelLeaseRelease (chestId, timeoutMs = 8000) {
-    const start = Date.now()
-    while (this.warehouseState.barrelLeases.has(chestId) && Date.now() - start < timeoutMs) {
+    const deadline = Date.now() + timeoutMs
+    while (this.hasForeignBarrelLease(chestId)) {
+      this.assertConnectionHealthy()
+      if (Date.now() >= deadline) throw new Error(`木桶 ${chestId} 仍被其他任务占用，请稍后重试。`)
       await sleep(200)
     }
+    this.assertConnectionHealthy()
   }
 
-  // ---- 任务占用（散装取货登记，精确到桶内槽位；与桶级租约并存） ----
   leaseBarrelSlots (chestId, slots = []) {
     if (!chestId) return
-    const perBot = this.warehouseState.barrelSlotLeases.get(chestId) || new Map()
-    const own = perBot.get(this.botId) || new Set()
-    for (const slot of slots) {
-      if (Number.isInteger(slot) && slot >= 0) own.add(slot)
+    this.assertConnectionHealthy()
+    if (this.hasForeignBarrelLease(chestId) || (slots.length && this.hasForeignSlotLeases(chestId, slots))) {
+      throw new Error(`木桶 ${chestId} 的目标槽位仍被其他任务占用，请稍后重试。`)
     }
-    perBot.set(this.botId, own)
-    this.warehouseState.barrelSlotLeases.set(chestId, perBot)
+    if (!slots.length) return
+    const owners = this.warehouseState.barrelSlotLeases.get(chestId) || new Map()
+    const held = owners.get(this.leaseOwner) || new Set()
+    for (const slot of slots) {
+      if (Number.isInteger(slot) && slot >= 0) held.add(slot)
+    }
+    owners.set(this.leaseOwner, held)
+    this.warehouseState.barrelSlotLeases.set(chestId, owners)
   }
 
   releaseBarrelSlots (chestId) {
-    if (!chestId) return
-    const perBot = this.warehouseState.barrelSlotLeases.get(chestId)
-    if (!perBot) return
-    perBot.delete(this.botId)
-    if (!perBot.size) this.warehouseState.barrelSlotLeases.delete(chestId)
-  }
-
-  // 管理员同步前的兜底清理：清空全部任务占用（barrelLeases 独占租约 +
-  // barrelSlotLeases 桶内槽位占用）。正常路径下占用由任务自己的 finally 解除，
-  // 这里处理强停后的陈旧/漏网条目；warehouseState 是多 bot 共享对象，
-  // 任意一个 bot 实例清的就是同一份。
-  clearAllWarehouseOccupations () {
-    this.warehouseState.barrelLeases.clear()
-    this.warehouseState.barrelSlotLeases.clear()
-    this.debug('admin sync cleared all warehouse occupations (barrelLeases + barrelSlotLeases)')
+    const owners = this.warehouseState.barrelSlotLeases.get(chestId)
+    if (!owners) return
+    owners.delete(this.leaseOwner)
+    if (!owners.size) this.warehouseState.barrelSlotLeases.delete(chestId)
   }
 
   isSlotLeasedByOther (chestId, slot) {
     const perBot = this.warehouseState.barrelSlotLeases?.get(chestId)
     if (!perBot) return false
-    for (const [botId, leased] of perBot) {
-      if (botId === this.botId) continue
+    for (const [owner, leased] of perBot) {
+      if (owner === this.leaseOwner) continue
       if (leased?.has(slot)) return true
     }
     return false
@@ -939,8 +937,8 @@ class Warehouse {
   hasForeignSlotLeases (chestId, slots = []) {
     const perBot = this.warehouseState.barrelSlotLeases?.get(chestId)
     if (!perBot) return false
-    for (const [botId, leased] of perBot) {
-      if (botId === this.botId || !leased?.size) continue
+    for (const [owner, leased] of perBot) {
+      if (owner === this.leaseOwner || !leased?.size) continue
       if (!slots.length) return true
       for (const slot of slots) {
         if (leased.has(slot)) return true
@@ -950,19 +948,19 @@ class Warehouse {
   }
 
   // 等待条件 = 无他 bot 独占租约（barrelLeases）且目标格子无他 bot 登记的任务占用；
-  // 超时后照旧往下走（与 waitBarrelLeaseRelease 的闯入语义一致），连接断开尽快返回。
+  // 等待只用于决定是否重读。真正登记前同步复查冲突，超时不授权点击。
   // 返回 true = 等待期间观察到过他 bot 的独占租约或目标格子的任务占用（窗口内容可能
   // 已被他 bot 改动，调用方需要关窗重读）。
   async waitBarrelSlotsFree (chestId, slots = [], timeoutMs = 8000) {
     const start = Date.now()
     let sawForeignBlock = false
     while (Date.now() - start < timeoutMs && !this.isClientClosed()) {
-      const lease = this.warehouseState.barrelLeases.get(chestId)
-      const foreignExclusive = Boolean(lease && lease.bot !== this.botId)
-      if (!foreignExclusive && !this.hasForeignSlotLeases(chestId, slots)) return sawForeignBlock
+      this.assertConnectionHealthy()
+      if (!this.hasForeignBarrelLease(chestId) && !this.hasForeignSlotLeases(chestId, slots)) return sawForeignBlock
       sawForeignBlock = true
       await sleep(200)
     }
+    this.assertConnectionHealthy()
     return sawForeignBlock
   }
 
@@ -1262,7 +1260,7 @@ class Warehouse {
       const stack = container.slots?.[slot]
       if (!stack || (this.catalog.fromPrismarineItem(stack).itemKey === key && owners.get(slot) === owner)) slots.push(slot)
     }
-    const held = new Set(this.warehouseState.barrelSlotLeases.get(chestId)?.get(this.botId) || [])
+    const held = new Set(this.warehouseState.barrelSlotLeases.get(chestId)?.get(this.leaseOwner) || [])
     this.leaseBarrelSlots(chestId, slots.filter(slot => !this.isSlotLeasedByOther(chestId, slot)))
     try {
       return (await this.tryDepositPlannedInto(container, [item], chestId, () => owner)).moved
@@ -1393,7 +1391,7 @@ class Warehouse {
   // （光标只有一份）：每叠拿起→按规划逐格放下→等光标清空→源格清空才记账；
   // 规划放不完的叠本轮跳过留给下一桶；执行失败把光标放回源格，不丢物品。
   async tryDepositPlannedInto (container, items, chestId, ownerFor = null) {
-    const own = this.warehouseState.barrelSlotLeases?.get(chestId)?.get(this.botId)
+    const own = this.warehouseState.barrelSlotLeases?.get(chestId)?.get(this.leaseOwner)
     const ownSlots = [...(own || new Set())]
       .filter(slot => Number.isInteger(slot) && slot >= 0 && slot < Number(container.inventoryStart))
       .sort((a, b) => a - b)
@@ -1918,12 +1916,14 @@ class Warehouse {
     })
     // 这次可拿的格子：窗口里装着目标物品、且是这位主人的；claimOnly 时只挑 momo 的格子
     //（这位主人账上有无着账时，momo 替仓库还账，可以动 momo 的同物品格子，最多动用无着账的数量）。
+    let leasedTargets
     const allowedSlotsFor = (job, claimOnly = false) => {
       const allowed = new Set()
       const key = job.allocation.itemKey
       const ownerUuid = String(job.allocation.ownerUuid || '')
       const slotOwners = typeof this.db.listSlotOwners === 'function' ? this.db.listSlotOwners(chest.chestId) : null
       for (let slot = 0; slot < (container.inventoryStart ?? this.expectedContainerSlots()); slot++) {
+        if (leasedTargets && !leasedTargets.has(slot)) continue
         const item = container.slots[slot]
         if (!item || this.catalog.fromPrismarineItem(item).itemKey !== key) continue
         const owner = slotOwners ? slotOwners.get(slot) : undefined
@@ -2042,6 +2042,7 @@ class Warehouse {
           slotsToLease = collectTargetSlots()
           await this.waitBarrelSlotsFree(chest.chestId, slotsToLease)
         }
+        leasedTargets = new Set(slotsToLease)
         if (slotsToLease.length) {
           this.leaseBarrelSlots(chest.chestId, slotsToLease)
           this.trace('take', 'barrel_slots_leased', {
@@ -2454,11 +2455,13 @@ class Warehouse {
         // 关窗重开一次（证据随窗口重取），用新窗口重算放行格子与占用格子；重开后
         // 某物品已不在桶里则跳过该物品，剩余量由批次收尾统一计入缺失，不静默少取。
         // 格子账下只登记、也只数本条分配对应的主人自己的格子：同一个桶里可能有别人的同款物品。
+        let leasedTargets
         const entryOwnSlots = entry => {
           // Ownership can change while walking/waiting even when the server's
           // itemKey and count are unchanged. Never reuse a planned owner.
           const owners = this.db.listSlotOwners?.(chest.chestId)
           return entry.group.slots.filter(row => {
+            if (leasedTargets && !leasedTargets.has(row.slot)) return false
             const stack = container.slots[row.slot]
             return (!owners || owners.get(row.slot) === entry.allocation.ownerUuid) &&
               stack && this.catalog.fromPrismarineItem(stack).itemKey === entry.allocation.itemKey
@@ -2498,6 +2501,7 @@ class Warehouse {
             await this.waitBarrelSlotsFree(chest.chestId, slotsToLease)
             reopenedForSlotLease = true
           }
+          leasedTargets = new Set(slotsToLease)
           if (slotsToLease.length) {
             this.leaseBarrelSlots(chest.chestId, slotsToLease)
             this.trace('take', 'craft_route_slots_leased', {
@@ -2658,7 +2662,7 @@ class Warehouse {
 
     // 桶级租约：搜货同样先等他 bot 放租再登记本 bot 的租约，从开桶到关窗的
     // 整段处理（含各提前返回与异常路径）都在租约保护下进行，finally 放租。
-    await this.waitBarrelLeaseRelease(chest.chestId)
+    await this.waitBarrelSlotsFree(chest.chestId)
     this.leaseBarrel(chest.chestId)
     try {
       let container = null
@@ -3845,7 +3849,7 @@ class Warehouse {
       const settleMs = Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250))
       // 桶级租约：异常回存也要先等他 bot 放租再登记，关窗后在 finally 放租。
       if (lease) {
-        await this.waitBarrelLeaseRelease(chest.chestId)
+        await this.waitBarrelSlotsFree(chest.chestId)
         this.leaseBarrel(chest.chestId)
       }
       let container
@@ -4582,11 +4586,14 @@ class Warehouse {
       const chest = this.db.listChests().find(value => value.chestId === chestId)
       if (!chest) throw new Error(`上次搬运的木桶 ${chestId} 未登记，需先核对后再回存。`)
       await this.waitBarrelSlotsFree(chest.chestId)
-      if (this.hasForeignSlotLeases(chest.chestId)) throw new Error('上次搬运的木桶仍被其他机器人使用，稍后再恢复。')
-      const snapshot = await readServerContainer(this, chest, this.catalog, this.bot, { validateOffhand: true })
-      if (this.hasForeignSlotLeases(chest.chestId)) throw new Error('复核期间木桶被其他机器人占用，暂不更新账本。')
-      this.replaceSyncedChestSlots(chest.chestId, snapshot.chestSlots)
-      this.noteChestMutation(chest.chestId)
+      this.leaseBarrel(chestId)
+      try {
+        const snapshot = await readServerContainer(this, chest, this.catalog, this.bot, { validateOffhand: true })
+        this.replaceSyncedChestSlots(chestId, snapshot.chestSlots)
+        this.noteChestMutation(chestId)
+      } finally {
+        this.releaseBarrel(chestId)
+      }
     }
   }
 
@@ -4594,6 +4601,7 @@ class Warehouse {
   // context 说明这次是谁在往桶里放东西（owner / ownerByKey）、这次流程自己要取什么（takeKeys），
   // db.replaceChestSlots 会让格子账跟着实物走。取货、回存、搜货这些「只拿不放」的流程传 takeKeys。
   refreshChestSnapshot (chest, container, context = {}) {
+    if (this.hasForeignBarrelLease(chest.chestId)) throw new Error(`木桶 ${chest.chestId} 正被其他任务占用，暂不刷新库存。`)
     const foreignPending = (this.db.listSlotLedgerPending?.() || []).filter(row => row.chestId === chest.chestId && row.botId && row.botId !== this.botId)
     if (foreignPending.length && !this.hasForeignSlotLeases(chest.chestId)) {
       throw Object.assign(new Error('这个木桶还有其他机器人的搬运记录待复核，暂不覆盖，请先恢复任务或同步木桶。'), { uncertainTransfer: true })

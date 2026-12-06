@@ -199,3 +199,31 @@ test('unregistering retains cushion leases until active cleanup finishes', () =>
   assert.equal(pool.cushionLeaseRegistry.renew(lease), true)
   assert.equal(pool.cushionLeaseRegistry.release(lease), true)
 })
+
+test('clearing tasks keeps an unwinding bot and its replacement isolated', async () => {
+  const pool = new BotTaskPool()
+  const old = createWorker('A')
+  old.botId = 'a'
+  old.cancelActiveTask = () => true
+  pool.register(old)
+  let finish
+  const active = pool.enqueue({ type: 'withdraw', run: () => new Promise(resolve => { finish = resolve }) })
+  const queued = pool.enqueue({ type: 'deposit', run: () => assert.fail('cancelled task ran') })
+  pool.hardClearAll()
+  assert.equal(await queued, null)
+  assert.equal(pool.inFlight.get(old)?.type, 'withdraw')
+  pool.unregister(old)
+  const replacement = createWorker('A')
+  replacement.botId = 'a'
+  pool.register(replacement)
+  let nextStarted = false
+  const next = pool.enqueue({ type: 'deposit', run: worker => { nextStarted = true; return worker.botId } })
+  assert.equal(nextStarted, false)
+  const other = createWorker('B')
+  other.botId = 'b'
+  pool.register(other)
+  assert.equal(await next, 'b')
+  finish('drained')
+  assert.equal(await active, 'drained')
+  assert.equal(await pool.enqueue({ type: 'withdraw', stickyWorker: replacement, run: worker => worker.botId }), 'a')
+})

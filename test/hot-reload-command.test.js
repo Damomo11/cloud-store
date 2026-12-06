@@ -249,3 +249,24 @@ test('scheduleSuccessorProcess spawns node with the entry file and can be cancel
   await new Promise(resolve => setTimeout(resolve, 50))
   assert.equal(cancelledSpawnCount, 0, 'cancelled successor never spawns')
 })
+
+test('reload rechecks the quiet interval and counts disconnected and recovering workers', async () => {
+  const taskPool = { workers: new Set(), inFlight: new Map(), packingRecoveryLeases: new Set() }
+  const idle = await hotReload.waitForIdle({ taskPool, timeoutMs: 10, pollMs: 1, sleep: async () => {
+    taskPool.inFlight.set({}, { type: 'withdraw' })
+  } })
+  assert.equal(idle, false)
+  taskPool.inFlight.clear()
+  taskPool.packingRecoveryLeases.add({})
+  assert.equal(hotReload.isTaskPoolIdle(taskPool), false)
+})
+
+test('an admin sync that times out leaves the warehouse occupied and does not start a scan', async () => {
+  const f = createService()
+  f.taskPool.cancelAndDrainWarehouseTasks = async () => ({ drained: false, pendingBots: ['BotOne'], stopRequested: 1 })
+  let cleared = false
+  f.service.warehouse.clearAllWarehouseOccupations = () => { cleared = true }
+  f.service.enqueueTask = () => assert.fail('started sync while physical calls were unwinding')
+  await assert.rejects(f.service.resyncBarrelForAdmin({ x: 0, y: 64, z: 0 }, { username: 'Admin' }), /BotOne/)
+  assert.equal(cleared, false)
+})

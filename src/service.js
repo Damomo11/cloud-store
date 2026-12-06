@@ -703,7 +703,7 @@ class CloudStoreService {
       if (now - taskClearProcessState.lastAt < 2000) return
       taskClearProcessState.lastAt = now
       const result = this.taskPool.hardClearAll('!任务清空')
-      this.msg(username, `任务已强制清空：排队 ${result.cancelledQueued} 个、运行中 ${result.inFlightCleared} 个（请求停止 ${result.stopRequested} 个），任务大锁与格子占用已复位。挂死任务直接抛弃，背包残留可用 !急救 处理。`)
+      this.msg(username, `已清除排队任务 ${result.cancelledQueued} 个，请求停止 ${result.stopRequested} 个。仍在收尾 ${result.draining} 个，机器人将在原任务退出后接单。`)
       return
     }
     // 玩家输入记录：原样保留玩家怎么输入的（公屏/私聊渠道、原始文本），
@@ -846,7 +846,7 @@ class CloudStoreService {
     }
     if (TASK_CLEAR_COMMAND.test(text)) {
       const result = this.taskPool.hardClearAll('!任务清空')
-      this.msg(username, `任务已强制清空：排队 ${result.cancelledQueued} 个、运行中 ${result.inFlightCleared} 个（请求停止 ${result.stopRequested} 个），任务大锁与格子占用已复位。挂死任务直接抛弃，背包残留可用 !急救 处理。`)
+      this.msg(username, `已清除排队任务 ${result.cancelledQueued} 个，请求停止 ${result.stopRequested} 个。仍在收尾 ${result.draining} 个，机器人将在原任务退出后接单。`)
       return
     }
     const match = text.match(CRAFT_DEBUG_COMMAND)
@@ -988,7 +988,7 @@ class CloudStoreService {
         return false
       }
       const result = this.taskPool.hardClearAll('!任务清空')
-      if (reply) this.msg(username, `任务已强制清空：排队 ${result.cancelledQueued} 个、运行中 ${result.inFlightCleared} 个（请求停止 ${result.stopRequested} 个），任务大锁与格子占用已复位。挂死任务直接抛弃，背包残留可用 !急救 处理。`)
+      if (reply) this.msg(username, `已清除排队任务 ${result.cancelledQueued} 个，请求停止 ${result.stopRequested} 个。仍在收尾 ${result.draining} 个，机器人将在原任务退出后接单。`)
       return true
     }
 
@@ -1762,7 +1762,7 @@ class CloudStoreService {
       shutdown: () => {
         // 让本 bot 手头任务尽快收尾：标记取消并断开连接（其他 bot 由 index.js 的收尾钩子处理）。
         this.invalidateConnection('hot reload restart')
-        this.hotReloadShutdownHook?.()
+        return this.hotReloadShutdownHook?.()
       },
       exitProcess: async () => {
         finish()
@@ -4043,15 +4043,16 @@ class CloudStoreService {
   }
 
   // 管理员同步入口的前置流程：先强停全池的存取/合成/打包业务任务并等它们退出
-  // （格子占用由任务自身 finally 解除），再清掉共享 warehouseState 上的陈旧/漏网
-  // 占用条目。必须在管理员校验通过之后调用；notify=false 供 Web 路径静默执行。
+  // （格子占用由任务自身 finally 解除）。等待超时保留原任务的占用。必须在管理员校验通过之后调用；notify=false 供 Web 路径静默执行。
   async forceStopWarehouseTasksBeforeSync (username, label, { notify = true } = {}) {
     const drain = await this.taskPool?.cancelAndDrainWarehouseTasks('admin sync')
+    if (drain?.drained === false) {
+      throw new Error(`${label}暂缓，机器人仍在收尾（${drain.pendingBots?.join('、') || '未知机器人'}），请稍后重试。`)
+    }
     const stopped = (drain?.cancelledQueued || 0) + (drain?.stopRequested || 0)
     if (notify && stopped > 0) {
-      this.msg(username, `已停止 ${stopped} 个进行中的存取/合成任务（${label}），占用状态已清空，开始同步。`)
+      this.msg(username, `已停止 ${stopped} 个进行中的存取/合成任务（${label}），已退出，准备同步。`)
     }
-    this.warehouse.clearAllWarehouseOccupations()
   }
 
   async syncWarehouseWithTeam (coordinator, radius, trace, options = {}) {
