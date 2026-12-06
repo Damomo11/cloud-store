@@ -47,7 +47,11 @@ test('craft physical totals reject fractional storage counts even when their sum
   const db = new StoreDb(':memory:', DEFAULT_CONFIG)
   try {
     db.upsertChest({ chestId: 'a', x: 0, y: 64, z: 0, blockName: 'barrel' })
-    db.replaceChestSlots('a', [0, 1].map(slot => ({ slot, itemKey: 'stone', itemId: 'minecraft:stone', displayName: 'Stone', nbtJson: 'null', metaJson: '{}', amount: 0.5 })))
+    // 格子账入口已经拒绝小数量；绕过它直写实物记录，确认合成快照自己也会拦住。
+    db.upsertItem({ itemKey: 'stone', itemId: 'minecraft:stone', displayName: 'Stone', nbtJson: 'null', metaJson: '{}' })
+    for (const slot of [0, 1]) {
+      db.db.prepare('INSERT INTO chest_slots (chest_id, slot, item_key, amount) VALUES (?, ?, ?, ?)').run('a', slot, 'stone', 0.5)
+    }
     const controller = new CraftController({ db, catalog: { aggregatePrismarineItems: () => [] }, bot: { inventory: { items: () => [] } } })
     assert.throws(() => controller.physicalTotals(), /invalid craft inventory snapshot/)
   } finally { db.close() }

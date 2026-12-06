@@ -21,9 +21,10 @@ function fixture ({ mutateRevision = false, sendContent = true, rejectTransfer =
   const Item = require('prismarine-item')(catalog.mcData)
   const stoneRow = catalog.fromItemIdAmount('minecraft:stone', 12)
   const db = new StoreDb(':memory:', config)
-  const chest = { chestId: 'source', x: 0, y: 64, z: 0, blockName: 'barrel' }
+  const chest = { chestId: '0,64,0', x: 0, y: 64, z: 0, blockName: 'barrel' }
   db.upsertChest(chest)
-  db.replaceChestSlots(chest.chestId, [{ ...stoneRow, slot: 0 }])
+  // 格子账下合成取料只动主人自己的格子：桶里的石头记在 alice 名下。
+  db.replaceChestSlots(chest.chestId, [{ ...stoneRow, slot: 0 }], { cause: 'deposit', owner: 'alice' })
   const server = windows.createWindow(5, 'minecraft:generic_9x3', 'Barrel')
   server.updateSlot(0, new Item(catalog.mcData.itemsByName.stone.id, 12))
   const bot = Object.assign(new EventEmitter(), {
@@ -51,7 +52,7 @@ function fixture ({ mutateRevision = false, sendContent = true, rejectTransfer =
       pendingResponses--
       if (!rejectTransfer) server.acceptClick({ ...packet, item: server.slots[packet.slot] })
       if (sendContent) emitContent()
-      if (mutateRevision) warehouse.warehouseState.chestRevisions.set('source', 99)
+      if (mutateRevision) warehouse.warehouseState.chestRevisions.set(chest.chestId, 99)
       if (dirtyCraftSlot && !server.selectedItem) {
         bot._client.emit('set_slot', { windowId: 0, slot: 1, item: Item.toNotch(new Item(catalog.mcData.itemsByName.stone.id, 1)) })
       }
@@ -74,7 +75,7 @@ function fixture ({ mutateRevision = false, sendContent = true, rejectTransfer =
     return opened
   }
   return {
-    warehouse, bot, db, server, catalog, stoneKey: stoneRow.itemKey,
+    warehouse, bot, db, server, catalog, chest, stoneKey: stoneRow.itemKey,
     initialListeners, listenerCounts,
     maxPendingResponses: () => maxPendingResponses,
     get openCalls () { return openCalls }
@@ -87,6 +88,7 @@ async function runBatch (options, verify) {
     const result = await f.warehouse.withdrawCraftBatchAllocationsLocked([{
       itemKey: f.stoneKey,
       amount: 4,
+      ownerUuid: 'alice',
       displayName: '石头'
     }], { requireServerEvidence: true })
     assert.deepEqual(result.withdrawn.map(value => [value.itemId, value.amount]), [['minecraft:stone', 4]])
@@ -149,6 +151,7 @@ test('craft batch stops after one reread when the target barrel window is still 
     await assert.rejects(f.warehouse.withdrawCraftBatchAllocationsLocked([{
       itemKey: f.stoneKey,
       amount: 4,
+      ownerUuid: 'alice',
       displayName: '石头'
     }], { requireServerEvidence: true }), error => error.uncertainTransfer === true)
     assert.equal(f.openCalls, 2)
@@ -168,29 +171,34 @@ test('craft batch refreshes only the stable target barrel record when the ledger
     }
   })
   try {
-    const unrelated = { chestId: 'other', x: 1, y: 64, z: 0, blockName: 'barrel' }
+    const unrelated = { chestId: '1,64,0', x: 1, y: 64, z: 0, blockName: 'barrel' }
     f.db.upsertChest(unrelated)
     f.db.replaceChestSlots(unrelated.chestId, [{ ...f.catalog.fromItemIdAmount('minecraft:dirt', 3), slot: 0 }])
     await assert.rejects(f.warehouse.withdrawCraftBatchAllocationsLocked([{
       itemKey: f.stoneKey,
       amount: 4,
+      ownerUuid: 'alice',
       displayName: '石头'
     }], { requireServerEvidence: true, operationId: 'craft:test' }), error => {
       assert.equal(error.uncertainTransfer, true)
-      assert.equal(error.recoveryChestDiff.chestId, 'source')
-      assert.deepEqual(error.recoveryChestDiff.chest, { chestId: 'source', x: 0, y: 64, z: 0, blockName: 'barrel' })
+      assert.equal(error.recoveryChestDiff.chestId, '0,64,0')
+      assert.deepEqual(error.recoveryChestDiff.chest, { chestId: '0,64,0', x: 0, y: 64, z: 0, blockName: 'barrel' })
       assert.deepEqual(error.recoveryChestDiff.missing.map(item => [item.itemId, item.amount]), [['minecraft:stone', 4]])
       assert.deepEqual(error.recoveryChestDiff.extra.map(item => [item.itemId, item.amount]), [['minecraft:dirt', 2]])
       assert.deepEqual(error.recoveryChestDiff.addedToMomo.map(item => [item.itemId, item.amount]), [['minecraft:dirt', 2]])
       assert.deepEqual(error.recoveryChestDiff.removedFromMomo, [])
-      assert.deepEqual(error.recoveryChestDiff.unresolved.map(item => [item.itemId, item.amount]), [['minecraft:stone', 4]])
+      // 格子账跟着实物走：少掉的 4 个石头记在石头格的主人名下，留一条缺失异常，不再有定不了归属的差额。
+      assert.deepEqual(error.recoveryChestDiff.unresolved, [])
+      assert.deepEqual(f.db.db.prepare(
+        "SELECT kind, owner_uuid AS ownerUuid, item_id AS itemId, amount FROM inventory_mismatches WHERE kind = 'missing'").all(),
+      [{ kind: 'missing', ownerUuid: 'alice', itemId: 'minecraft:stone', amount: 4 }])
       return true
     })
     assert.equal(f.openCalls, 2)
     assert.deepEqual(f.bot.inventory.items(), [])
-    assert.equal(f.db.listChestSlots().find(row => row.chestId === 'source' && row.slot === 0).amount, 8)
-    assert.equal(f.db.listChestSlots().find(row => row.chestId === 'source' && row.slot === 1).amount, 2)
-    assert.equal(f.db.listChestSlots().find(row => row.chestId === 'other' && row.slot === 0).amount, 3)
+    assert.equal(f.db.listChestSlots().find(row => row.chestId === '0,64,0' && row.slot === 0).amount, 8)
+    assert.equal(f.db.listChestSlots().find(row => row.chestId === '0,64,0' && row.slot === 1).amount, 2)
+    assert.equal(f.db.listChestSlots().find(row => row.chestId === '1,64,0' && row.slot === 0).amount, 3)
     assert.equal(f.bot.currentWindow, null)
     assert.deepEqual(f.listenerCounts(), f.initialListeners)
   } finally { f.db.close() }
@@ -205,15 +213,17 @@ test('craft batch rolls back the target barrel refresh when reconciliation fails
     }
   })
   try {
-    f.db.reconcileTotalsToMomoAllowed = () => { throw new Error('注入对账失败') }
+    // 对账在整桶改写之后登记差异：让这一步失败，刷新必须一起回滚。
+    f.db.recordSlotLedgerAnomalies = () => { throw new Error('注入对账失败') }
     await assert.rejects(f.warehouse.withdrawCraftBatchAllocationsLocked([{
       itemKey: f.stoneKey,
       amount: 4,
+      ownerUuid: 'alice',
       displayName: '石头'
     }], { requireServerEvidence: true, operationId: 'craft:test' }), /注入对账失败/)
     assert.equal(f.openCalls, 2)
     assert.deepEqual(f.bot.inventory.items(), [])
-    assert.deepEqual(f.db.listChestSlots().filter(row => row.chestId === 'source')
+    assert.deepEqual(f.db.listChestSlots().filter(row => row.chestId === '0,64,0')
       .map(row => [row.slot, row.amount]), [[0, 12]])
     assert.equal(f.bot.currentWindow, null)
     assert.deepEqual(f.listenerCounts(), f.initialListeners)
@@ -228,6 +238,7 @@ test('craft batch accepts the live player slots when bot inventory still has an 
     const result = await f.warehouse.withdrawCraftBatchAllocationsLocked([{
       itemKey: f.stoneKey,
       amount: 4,
+      ownerUuid: 'alice',
       displayName: '石头'
     }], { requireServerEvidence: true })
     assert.deepEqual(result.withdrawn.map(value => [value.itemId, value.amount]), [['minecraft:stone', 4]])
@@ -245,7 +256,7 @@ test('failed craft withdrawal logs window and invalidating packet metadata', asy
     await assert.rejects(CraftController.prototype.measurePhase.call({
       debug: (event, details) => events.push({ event, ...details })
     }, 'withdraw', { operationId: 'craft:test', stepId: '0:0+4' }, () => f.warehouse.withdrawCraftBatchAllocationsLocked([
-      { itemKey: f.stoneKey, amount: 4 }
+      { itemKey: f.stoneKey, amount: 4, ownerUuid: 'alice' }
     ], { requireServerEvidence: true })), /没有收到当前容器完整的服务端快照/)
     const failure = events.find(event => event.event === 'controller.phase_failure')
     const snapshot = failure.containerSnapshot
@@ -254,7 +265,7 @@ test('failed craft withdrawal logs window and invalidating packet metadata', asy
     assert.equal(snapshot.windowId, 5)
     assert.equal(snapshot.currentWindowId, 5)
     assert.equal(snapshot.expectedSlotCount, 63)
-    assert.equal(snapshot.chestId, 'source')
+    assert.equal(snapshot.chestId, '0,64,0')
     assert.deepEqual(snapshot.lastInvalidation.previousContent, { windowId: 5, stateId: 1, slotCount: 63 })
     assert.deepEqual(JSON.parse(JSON.stringify(snapshot.packets)), [
       { event: 'open_window', windowId: 5 },
@@ -278,7 +289,7 @@ test('failed craft opening does not overwrite the inventory refreshed after a se
   f.bot._client.write = (name, packet) => writes.push([name, packet.windowId])
   try {
     await assert.rejects(f.warehouse.withdrawCraftBatchAllocationsLocked([
-      { itemKey: f.stoneKey, amount: 4 }
+      { itemKey: f.stoneKey, amount: 4, ownerUuid: 'alice' }
     ], { requireServerEvidence: true }), error => error.uncertainTransfer === true)
     assert.equal(f.bot.inventory.slots[36]?.name, 'iron_ingot')
     assert.deepEqual(writes, [])
@@ -296,6 +307,7 @@ test('craft batch fails closed when a partial split receives no cursor evidence'
     await assert.rejects(f.warehouse.withdrawCraftBatchAllocationsLocked([{
       itemKey: f.stoneKey,
       amount: 4,
+      ownerUuid: 'alice',
       displayName: '石头'
     }], { requireServerEvidence: true }), error => error.uncertainTransfer === true)
     assert.equal(f.bot.currentWindow, null)
@@ -310,12 +322,13 @@ test('craft batch reuses one confirmed barrel for different materials', async ()
     const iron = new Item(f.catalog.mcData.itemsByName.iron_ingot.id, 4)
     const ironRow = f.catalog.fromPrismarineItem(iron)
     f.server.updateSlot(1, iron)
-    f.db.replaceChestSlots('source', [
+    f.db.replaceChestSlots('0,64,0', [
       { ...f.catalog.fromItemIdAmount('minecraft:stone', 12), slot: 0 },
       { ...ironRow, slot: 1, amount: 4 }
-    ])
+    ], { cause: 'deposit', owner: 'alice' })
     const result = await f.warehouse.withdrawCraftBatchAllocationsLocked([
-      { itemKey: f.stoneKey, amount: 4 }, { itemKey: ironRow.itemKey, amount: 2 }
+      { itemKey: f.stoneKey, amount: 4, ownerUuid: 'alice' },
+      { itemKey: ironRow.itemKey, amount: 2, ownerUuid: 'alice' }
     ], { requireServerEvidence: true })
     assert.deepEqual(result.withdrawn.map(value => [value.itemId, value.amount]).sort(), [['minecraft:iron_ingot', 2], ['minecraft:stone', 4]])
     assert.deepEqual(f.bot.inventory.items().map(value => [value.name, value.count]).sort(), [['iron_ingot', 2], ['stone', 4]])
@@ -329,7 +342,7 @@ test('craft batch refuses a partial split when the server never supplies cursor 
   const f = fixture({ sendContent: false, rejectTransfer: true })
   try {
     await assert.rejects(f.warehouse.withdrawCraftBatchAllocationsLocked([
-      { itemKey: f.stoneKey, amount: 4 }
+      { itemKey: f.stoneKey, amount: 4, ownerUuid: 'alice' }
     ], { requireServerEvidence: true }), error => error.uncertainTransfer === true)
     assert.equal(f.openCalls, 1)
     assert.deepEqual(f.bot.inventory.items(), [])
@@ -343,7 +356,7 @@ test('craft batch refuses to finish when the player crafting grid becomes occupi
   const f = fixture({ dirtyCraftSlot: true })
   try {
     await assert.rejects(f.warehouse.withdrawCraftBatchAllocationsLocked([
-      { itemKey: f.stoneKey, amount: 4 }
+      { itemKey: f.stoneKey, amount: 4, ownerUuid: 'alice' }
     ], { requireServerEvidence: true }), error => error.uncertainTransfer === true)
     assert.equal(f.bot.currentWindow, null)
     assert.deepEqual(f.listenerCounts(), f.initialListeners)

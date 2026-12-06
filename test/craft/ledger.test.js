@@ -27,13 +27,31 @@ const boxedDiamond = {
 }
 const qty = (item, amount) => ({ ...item, amount })
 
+// 格子账下余额跟着实物走：合成单只动预留，取料和回库是实物搬运。
+// 库存放主人名下的一个木桶格里，登记入口和线上 Warehouse 一样是 replaceChestSlots。
+function barrel (db) {
+  const chest = { chestId: '0,64,0', x: 0, y: 64, z: 0, blockName: 'barrel' }
+  db.upsertChest(chest)
+  const stored = new Map()
+  return (ownerUuid, items, context = {}) => {
+    for (const item of items) {
+      if (!stored.has(item.itemKey)) stored.set(item.itemKey, { ...db.getItemByKey(item.itemKey), ...item, slot: stored.size })
+      stored.get(item.itemKey).amount = item.amount
+    }
+    return db.replaceChestSlots(chest.chestId,
+      [...stored.values()].filter(item => item.amount > 0),
+      { cause: 'deposit', owner: ownerUuid, ...context })
+  }
+}
+
 function fixture () {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'cloud-store-craft-ledger-'))
   const dbPath = path.join(directory, 'store.sqlite')
   const db = new StoreDb(dbPath, structuredClone(DEFAULT_CONFIG))
   const ledger = new CraftLedger(db)
-  db.addBalanceItems(owner.uuid, [qty(plank, 8), qty(named, 3)])
-  return { db, dbPath, ledger, close () { if (db.db.open) db.close(); fs.rmSync(directory, { recursive: true, force: true }) } }
+  const store = barrel(db)
+  store(owner.uuid, [qty(plank, 8), qty(named, 3)])
+  return { db, dbPath, ledger, store, close () { if (db.db.open) db.close(); fs.rmSync(directory, { recursive: true, force: true }) } }
 }
 
 function input (overrides = {}) {
@@ -107,6 +125,9 @@ test('confirmed shulker repack transfers the craft reservation to extracted mate
         reservationAmount: 1
       }]
     }))
+    const initial = f.ledger.get('craft:1')
+    f.ledger.checkpoint(initial.id, 'withdrawing', { ...initial.data,
+      boxReservations: [{ itemKey: boxedPlank.itemKey, amount: 1 }] })
     f.db.beginShulkerRepackRecovery('bot-a', {
       ownerUuid: owner.uuid,
       ownerUsername: owner.username,
@@ -115,19 +136,20 @@ test('confirmed shulker repack transfers the craft reservation to extracted mate
       targetItem: stick,
       beforeAmount: 60,
       requestedAmount: 4,
-      reservationContext: { reservationId: 'craft:1' }
+      reservationContext: { reservationId: 'craft:1', sourceBox: true }
     })
     f.db.markShulkerRepackPhysicalChange('bot-a', remainingBox, [qty(stick, 4)])
+    const balances = f.db.getOwnerBalances(owner.uuid)
 
     f.db.transactionContext.run({ botId: 'bot-a' }, () => f.db.commitShulkerRepackRecovery('bot-a'))
 
     assert.deepEqual(
       f.db.db.prepare('SELECT item_key AS itemKey, amount FROM inventory_reservations WHERE reservation_id = ? ORDER BY item_key').all('craft:1'),
-      [{ itemKey: stick.itemKey, amount: 4 }]
+      [{ itemKey: remainingBox.itemKey, amount: 1 }, { itemKey: stick.itemKey, amount: 4 }]
     )
-    assert.equal(f.db.getBalance(owner.uuid, boxedPlank.itemKey), 0)
-    assert.equal(f.db.getBalance(owner.uuid, remainingBox.itemKey), 1)
-    assert.equal(f.db.getBalance(owner.uuid, stick.itemKey), 4)
+    // 余额跟着实物搬运走，拆盒提交只整理预留：拆出来的东西在机器人手上，有预留、没有余额。
+    assert.deepEqual(f.db.getOwnerBalances(owner.uuid), balances)
+    assert.equal(f.db.getBalance(owner.uuid, stick.itemKey), 0)
 
     const operation = f.ledger.get('craft:1')
     f.ledger.checkpoint('craft:1', 'crafting', {
@@ -146,8 +168,8 @@ test('confirmed shulker repack transfers the craft reservation to extracted mate
       stepIndex: 1
     })
     assert.deepEqual(
-      f.db.db.prepare('SELECT item_key AS itemKey, amount FROM inventory_reservations WHERE reservation_id = ?').all('craft:1'),
-      [{ itemKey: plank.itemKey, amount: 4 }]
+      f.db.db.prepare('SELECT item_key AS itemKey, amount FROM inventory_reservations WHERE reservation_id = ? ORDER BY item_key').all('craft:1'),
+      [{ itemKey: remainingBox.itemKey, amount: 1 }, { itemKey: plank.itemKey, amount: 4 }]
     )
   } finally { f.close() }
 })
@@ -199,7 +221,7 @@ test('confirmed shulker repack moves the craft source-box ledger and baselines t
   } finally { f.close() }
 })
 
-test('repack commit for a released craft reservation books balances without reservations', () => {
+test('repack commit for a released craft reservation writes no reservations and leaves balances alone', () => {
   const f = fixture()
   const remainingBox = { ...boxedPlank, itemKey: 'box|oak-released', metaJson: '{"contents":56}' }
   try {
@@ -217,12 +239,12 @@ test('repack commit for a released craft reservation books balances without rese
       reservationContext: { reservationId: 'craft:missing', sourceBox: true }
     })
     f.db.markShulkerRepackPhysicalChange('bot-a', remainingBox, [qty(stick, 4)])
+    const balances = f.db.getOwnerBalances(owner.uuid)
 
     f.db.commitShulkerRepackRecovery('bot-a')
 
-    assert.equal(f.db.getBalance(owner.uuid, boxedPlank.itemKey), 0)
-    assert.equal(f.db.getBalance(owner.uuid, remainingBox.itemKey), 1)
-    assert.equal(f.db.getBalance(owner.uuid, stick.itemKey), 4)
+    // 余额只跟着实物搬运走，提交既不记余额也不写预留。
+    assert.deepEqual(f.db.getOwnerBalances(owner.uuid), balances)
     assert.deepEqual(
       f.db.db.prepare('SELECT item_key AS itemKey, amount FROM inventory_reservations WHERE reservation_id = ?').all('craft:missing'),
       []
@@ -290,16 +312,24 @@ test('confirm is idempotent and reserves exact output keys until physical return
     prepare(f)
     const op = confirm(f)
     assert.equal(op.phase, 'storing')
-    assert.deepEqual(op.data, stepData())
-    assert.equal(f.db.getBalance(owner.uuid, plank.itemKey), 6)
-    assert.equal(f.db.getBalance(owner.uuid, stick.itemKey), 4)
+    assert.deepEqual(op.data, { ...stepData(), returning: true })
+    // 余额跟着实物搬运走，确认只把预留从原料换到成品；成品还在机器人手上，仓库里没有可取的。
+    assert.equal(f.db.getBalance(owner.uuid, plank.itemKey), 8)
     assert.equal(f.db.getOwnerItemsByItemKey(owner.uuid, stick.itemKey).length, 0)
+    assert.deepEqual(f.ledger.listCraftReservations('craft:1').map(row => [row.itemKey, row.amount]),
+      [[plank.itemKey, 2], [stick.itemKey, 4]])
     assert.deepEqual(confirm(f), op)
     assert.equal(f.db.db.prepare('SELECT COUNT(*) AS n FROM craft_batches').get().n, 1)
     assert.deepEqual(f.db.db.prepare('SELECT type, deduction_key AS key FROM transactions ORDER BY id').all(), [
       { type: 'craft_consume', key: 'craft:1:step-1:consume' }, { type: 'craft_produce', key: 'craft:1:step-1:produce' }
     ])
     assert.throws(() => f.ledger.confirm('craft:1', 'step-1', [qty(plank, 1)], [qty(stick, 4)], stepData()), /idempot|mismatch/i)
+    // 成品回库落地后才有余额；回库收尾前它仍归本单预留，别的任务拿不走。
+    f.store(owner.uuid, [qty(stick, 4)], { cause: 'return' })
+    f.ledger.checkpoint('craft:1', 'stored', { ...stepData(), held: [] })
+    assert.equal(f.db.getOwnerItemsByItemKey(owner.uuid, stick.itemKey).length, 0)
+    f.ledger.finish('craft:1', 'complete', 'returned')
+    assert.equal(f.db.getOwnerItemsByItemKey(owner.uuid, stick.itemKey)[0].amount, 4)
   } finally { f.close() }
 })
 
@@ -327,6 +357,8 @@ test('partial batches settle independently and finishing records one summary', (
     f.ledger.confirm('craft:1', 'step-2', [qty(plank, 2)], [qty(stick, 4)], { held: [qty(stick, 8)], pending: null, stepIndex: 2 })
     assert.throws(() => f.ledger.finish('craft:1', 'complete'), /held|pending|return/i)
     f.ledger.checkpoint('craft:1', 'stored', { held: [], pending: null, stepIndex: 2 })
+    // 成品回库落地后才记到主人名下。
+    f.store(owner.uuid, [qty(stick, 8)], { cause: 'return' })
     assert.equal(f.ledger.finish('craft:1', 'complete', 'returned').state, 'completed')
     assert.equal(f.ledger.pending().length, 0)
     assert.equal(f.db.getOwnerItemsByItemKey(owner.uuid, stick.itemKey)[0].amount, 8)
@@ -384,12 +416,13 @@ test('confirm carries the craft operation through the balance transaction contex
     f.ledger.begin(input())
     prepare(f)
     const contexts = []
-    const adjustBalance = f.db.adjustBalance.bind(f.db)
-    f.db.adjustBalance = (...args) => {
+    const upsertItem = f.db.upsertItem.bind(f.db)
+    f.db.upsertItem = (...args) => {
       contexts.push(f.db.transactionContext.getStore())
-      return adjustBalance(...args)
+      return upsertItem(...args)
     }
     f.db.transactionContext.run({ botId: 'bot-a', botName: 'Bot A' }, () => confirm(f))
+    // 消耗品和成品各写一次物品档案，都带着本单的操作号和机器人身份。
     assert.equal(contexts.length, 2)
     assert.ok(contexts.every(context => context?.craftOperationId === 'craft:1'))
     assert.ok(contexts.every(context => context?.botId === 'bot-a' && context?.botName === 'Bot A'))
@@ -436,6 +469,8 @@ test('recovery preserves held/pending data and reservation until physical return
   try {
     f.ledger.begin(input())
     const prepared = prepare(f)
+    // 本批取走 4 个木板是实物搬运，余额随之减少。
+    f.store(owner.uuid, [qty(plank, 4)], { cause: 'craft', takeKeys: [plank.itemKey] })
     const op = f.ledger.markRecovery('craft:1', 'connection lost')
     assert.equal(op.phase, 'recovery_required')
     assert.deepEqual(op.data, prepared.data)
@@ -443,6 +478,8 @@ test('recovery preserves held/pending data and reservation until physical return
     assert.equal(f.db.getOwnerItemsByItemKey(owner.uuid, plank.itemKey)[0].amount, 4)
     assert.throws(() => f.ledger.finish('craft:1', 'failed'), /held|pending|return/i)
     f.ledger.checkpoint('craft:1', 'stored', { held: [], pending: null })
+    // 材料回库落地，余额恢复。
+    f.store(owner.uuid, [qty(plank, 8)], { cause: 'return' })
     f.ledger.finish('craft:1', 'failed', 'materials returned')
     assert.equal(f.db.getOwnerItemsByItemKey(owner.uuid, plank.itemKey)[0].amount, 8)
   } finally { f.close() }
@@ -461,11 +498,14 @@ test('reopen retains pending craft output reservations while releasing ordinary 
     reopened = new StoreDb(f.dbPath, structuredClone(DEFAULT_CONFIG))
     const ledger = new CraftLedger(reopened)
     assert.equal(ledger.pending('bot-a').length, 1)
-    assert.deepEqual(ledger.get('craft:1').data, stepData())
+    assert.deepEqual(ledger.get('craft:1').data, { ...stepData(), returning: true })
     assert.equal(reopened.getOwnerItemsByItemKey(owner.uuid, stick.itemKey).length, 0)
     assert.equal(reopened.getOwnerItemsByItemKey(owner.uuid, named.itemKey)[0].amount, 3)
     ledger.confirm('craft:1', 'step-1', [qty(plank, 2)], [qty(stick, 4)], stepData())
-    assert.equal(reopened.getBalance(owner.uuid, stick.itemKey), 4)
+    // 成品还在机器人手上：确认不记余额，只保留它的预留，回库前不会被重复结算。
+    assert.equal(reopened.getBalance(owner.uuid, stick.itemKey), 0)
+    assert.deepEqual(ledger.listCraftReservations('craft:1').map(row => [row.itemKey, row.amount]),
+      [[plank.itemKey, 2], [stick.itemKey, 4]])
     assert.equal(reopened.db.prepare('SELECT COUNT(*) AS n FROM craft_batches').get().n, 1)
   } finally { if (reopened?.db.open) reopened.close(); f.close() }
 })

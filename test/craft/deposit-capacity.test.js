@@ -54,6 +54,7 @@ test('craft capacity is rechecked after any asynchronous transfer attempt', asyn
 test('ordinary deposits keep checking every source through the original helper', async () => {
   const f = fixture(Array(30).fill('minecart'))
   await f.warehouse.depositAllPossible()
+  // 普通存入先批量预检：每个来源都单独查一次容量，没有空间的来源不再逐个尝试。
   assert.equal(f.checks.length, 30)
-  assert.equal(f.attempts.length, 30)
+  assert.equal(f.attempts.length, 0)
 })

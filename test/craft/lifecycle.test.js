@@ -156,11 +156,13 @@ test('respawn waits for the cancelled craft lease and then attempts recovery', a
 
 test('respawn completion dispatches a queued task after the craft lease has drained', async () => {
   const pool = new BotTaskPool()
+  // 身上挂着未恢复的合成记录时，这台机器人不接普通任务；恢复完成后记录清掉。
+  let pendingCraft = true
   const service = {
     botId: 'A', ready: true, bot: { username: 'A' }, deathContext: { type: 'craft' },
-    db: { hasPendingCraft: () => true }, taskPool: pool,
+    db: { hasPendingCraft: () => pendingCraft }, taskPool: pool,
     craftController: { cancel: () => {}, isBusy: () => false },
-    getCraftController: () => ({ recover: async () => {} }),
+    getCraftController: () => ({ recover: async () => { pendingCraft = false } }),
     runExclusive: async (username, type, fn) => fn(), handleCommandError: () => {}
   }
   pool.register(service)
