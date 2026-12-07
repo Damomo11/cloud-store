@@ -155,3 +155,60 @@ test('no fallback row available still reports missing', async () => {
   assert.deepEqual(result.missing.map(item => item.amount), [64])
   assert.equal(mismatches.length, 1)
 })
+
+
+test('a failed box return retried with the fresh changed box continues the original extraction exactly once', async () => {
+  const { warehouse } = createFixture()
+  const returned = []
+  const committed = []
+  const physical = []
+  const changed = { name: 'shulker_box', itemKeyHint: 'after', slot: 41, count: 1 }
+  const resynced = { ...changed, slot: 42 }
+  warehouse.waitForChangedShulkerItem = async () => {
+    warehouse.bot.inventory.items = () => [changed]
+    return changed
+  }
+  warehouse.db.markShulkerRepackPhysicalChange = (...args) => physical.push(args)
+  warehouse.db.commitShulkerRepackRecovery = botId => committed.push(botId)
+  warehouse.returnShulkerToChest = async (chest, item, options) => {
+    returned.push({ chest, item, options })
+    if (returned.length === 1) {
+      warehouse.bot.inventory.items = () => [resynced]
+      throw new Error('放回木桶失败，实际放入 0 个潜影盒。')
+    }
+    assert.equal(item, resynced, 'retry must locate the changed box in the live inventory')
+    assert.equal(item.slot, 42, 'retry must not reuse the old inventory slot')
+    warehouse.bot.inventory.items = () => []
+  }
+
+  const result = await warehouse.withdrawFromShulkerBoxes(structuredClone(allocation))
+
+  assert.equal(returned.length, 2)
+  assert.equal(returned[1].options.ownerUuid, allocation.ownerUuid)
+  assert.deepEqual(returned[1].options, returned[0].options)
+  assert.equal(physical.length, 1, 'physical extraction must not be repeated')
+  assert.equal(physical[0][1].itemKey, 'box-real-after')
+  assert.deepEqual(committed, [warehouse.botId], 'only the confirmed return commits the repack')
+  assert.equal(result.withdrawn.reduce((sum, item) => sum + item.amount, 0), 64)
+  assert.deepEqual(result.missing, [])
+})
+
+test('persistently failed changed-box returns preserve the repack and do not claim withdrawal success', async () => {
+  const { warehouse } = createFixture()
+  let committed = 0
+  let physical = 0
+  const changed = { name: 'shulker_box', itemKeyHint: 'after', slot: 41, count: 1 }
+  warehouse.waitForChangedShulkerItem = async () => {
+    warehouse.bot.inventory.items = () => [changed]
+    return changed
+  }
+  warehouse.db.markShulkerRepackPhysicalChange = () => { physical++ }
+  warehouse.db.commitShulkerRepackRecovery = () => { committed++ }
+  warehouse.returnShulkerToChest = async () => { throw new Error('放回木桶失败，实际放入 0 个潜影盒。') }
+
+  await assert.rejects(warehouse.withdrawFromShulkerBoxes(structuredClone(allocation)), /实际放入 0/)
+
+  assert.equal(physical, 1)
+  assert.equal(committed, 0)
+  assert.deepEqual(warehouse.bot.inventory.items(), [changed])
+})

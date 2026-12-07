@@ -3249,7 +3249,21 @@ class Warehouse {
             )
             repackState = 'physical_changed'
 
-            await this.returnShulkerToChest(chest, boxToReturn, { lease, ownerUuid: allocation.ownerUuid })
+            try {
+              await this.returnShulkerToChest(chest, boxToReturn, { lease, ownerUuid: allocation.ownerUuid })
+            } catch (error) {
+              // A failed return can resync the inventory and move the changed box.
+              // Retry only that exact box; a confirmed return must still reach the normal commit below.
+              const retryBox = this.findInventoryItemByKey(newBox.itemKey)
+              if (!retryBox) throw error
+              this.trace('return', 'shulker_return_retry', {
+                chest: this.describeChest(chest),
+                box: { keyTail: shortKey(newBox.itemKey) },
+                message: error?.message || String(error),
+                decision: '按实物重新定位拆后源盒，有限重试回存；确认成功后继续原取货流程'
+              })
+              await this.returnShulkerToChest(chest, retryBox, { lease, ownerUuid: allocation.ownerUuid })
+            }
             returned = true
             this.db.commitShulkerRepackRecovery(this.botId)
             repackState = ''
