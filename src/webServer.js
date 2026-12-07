@@ -3441,6 +3441,9 @@ class CloudStoreWebServer {
         if (!text) return resolve({})
         try {
           const value = JSON.parse(text)
+          // 旧版客户端 mod 会把无参 POST 的 body 序列化成字面量 "null"（Gson.toJson(null)），
+          // 这里与空 body 一样放行为空对象，避免登录 challenge 等接口被严格校验误伤。
+          if (value === null) return resolve({})
           if (!value || typeof value !== 'object' || Array.isArray(value)) return reject(new Error('请求体必须是 JSON 对象。'))
           resolve(value)
         } catch {
