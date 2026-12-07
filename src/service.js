@@ -4634,6 +4634,7 @@ class CloudStoreService {
     const origin = this.bot?.entity?.position || this.warehouse.homePosition || null
     const approaches = new Map()
     const approachBudget = { remaining: 20000 }
+    const passBudget = () => Math.min(200000, Math.max(20000, chests.size * 32))
     const geometryCache = this.warehouse.createContainerGeometryCache?.()
     const directedApproaches = new Map()
     const resolveApproach = (chest, { fromPosition } = {}) => {
@@ -4641,7 +4642,7 @@ class CloudStoreService {
       if (approachOverrides.has(key)) return approachOverrides.get(key)
       if (approachOverrides.has(chest.chestId)) return approachOverrides.get(chest.chestId)
       if (!directedApproaches.has(key)) directedApproaches.set(key,
-        this.warehouse.resolveContainerApproach(chest, { fromPosition, budget: approachBudget, geometryCache }))
+        this.warehouse.resolveContainerApproach(chest, { fromPosition, budget: approachBudget, geometryCache, trace: false }))
       return directedApproaches.get(key)
     }
     const slotsFor = (ownerUuid, key) => read('slots', `${ownerUuid}|${key}`, () => this.db.listSlotsForItemKey(key, ownerUuid))
@@ -4702,11 +4703,12 @@ class CloudStoreService {
         }
       }
     }
-    if (!snapshotOnly) {
-      // This lower bound only schedules expensive geometry queries; final
-      // source selection always uses verified interaction feet, never centers.
-      const lowerBound = chest => origin && [chest.x, chest.y, chest.z].every(Number.isFinite)
-        ? Math.max(0, Math.hypot(chest.x - origin.x, chest.y - origin.y, chest.z - origin.z) - 7) : Infinity
+    // This lower bound only schedules expensive geometry queries; final
+    // source selection always uses verified interaction feet, never centers.
+    const lowerBound = chest => origin && [chest.x, chest.y, chest.z].every(Number.isFinite)
+      ? Math.max(0, Math.hypot(chest.x - origin.x, chest.y - origin.y, chest.z - origin.z) - 7) : Infinity
+    const resolveInitialApproaches = () => {
+      if (snapshotOnly) return
       const ordered = [...chests.values()].sort((a, b) => lowerBound(a) - lowerBound(b) || a.chestId.localeCompare(b.chestId))
       for (const chest of ordered) {
         approaches.set(chest.chestId, approachBudget.remaining > 0
@@ -4715,13 +4717,18 @@ class CloudStoreService {
       }
       for (const action of actions) action.source.approach = approaches.get(action.source.chestId)
     }
+    if (!snapshotOnly) {
+      approachBudget.remaining = passBudget()
+      resolveInitialApproaches()
+    }
     // Includes every stock/contents/slot query, not just the eventual winners.
     const signature = JSON.stringify([...cache].map(([key, rows]) => [key, rows]))
-    return { requests, owners, jobs, actions, budgets, physical, chests, origin, signature, resolveApproach, legacyUnlocated,
+    return { requests, owners, jobs, actions, budgets, physical, chests, origin, signature, resolveApproach, resolveInitialApproaches, legacyUnlocated,
       resetGeometryCache: () => {
         geometryCache?.blocks.clear()
         directedApproaches.clear()
         approaches.clear()
+        approachBudget.remaining = passBudget()
       } }
   }
 
@@ -4895,8 +4902,11 @@ class CloudStoreService {
           else overrides.set(key, approach || { status: 'unknown', reason: 'path_probe_incomplete' })
           // A path probe yielded to the event loop; don't reuse planning geometry afterward.
           context.resetGeometryCache?.()
-          const actions = context.actions.map(action => ({ ...action, source: { ...action.source,
-            approach: context.resolveApproach(action.source, { fromPosition: context.origin }) } }))
+          context.resolveInitialApproaches?.()
+          const actions = typeof context.resolveInitialApproaches === 'function'
+            ? context.actions
+            : context.actions.map(action => ({ ...action, source: { ...action.source,
+                approach: context.resolveApproach(action.source, { fromPosition: context.origin }) } }))
           plan = this.buildWithdrawSourcePlan({ ...context, actions })
         }
       }
