@@ -15,6 +15,28 @@ function workstationFromConfig (config) {
   const blockPos = normalizeBlockPos(config?.craft?.table)
   return blockPos ? { blockPos, containerType: 'crafting_table' } : null
 }
+// Preview allocations protect building stock, but a later craft can select a
+// different compatible plank variant. These hints affect client ordering only.
+function possiblePlankInputs (graph, steps) {
+  const planks = input => input.names.length > 0 && input.names.every(name => name.endsWith('_planks'))
+  const signature = recipe => JSON.stringify([
+    recipe.type, recipe.requiresTable, recipe.result, recipe.outputs,
+    recipe.inputs.map(input => [input.count, planks(input) ? ['#planks'] : [...input.names].sort()])
+      .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))
+  ])
+  const alternatives = new Set()
+  for (const step of steps) {
+    const recipes = graph.getRecipesFor(step.result.name)
+    const selected = recipes.find(recipe => recipe.id === step.recipeId)
+    if (!selected?.inputs.some(planks)) continue
+    const key = signature(selected)
+    for (const recipe of recipes) {
+      if (signature(recipe) !== key) continue
+      for (const input of recipe.inputs) if (planks(input)) for (const name of input.names) alternatives.add(name)
+    }
+  }
+  return [...alternatives].sort()
+}
 // Olela supplies planning. Warehouse and CraftLedger own all physical storage
 // and accounting; internal movements do not create deposit/withdraw balances.
 function planToCraftCommand ({ item, quantity, available, config, forceCraft = false, allowMixedPlanks = false, bot }) {
@@ -54,6 +76,8 @@ function planToCraftCommand ({ item, quantity, available, config, forceCraft = f
   if (!plan.ok) return { ok: false, reason: 'plan_unreachable', plan }
   if (plan.collectGaps?.length) return { ok: false, reason: 'needs_collection', plan }
   if (!plan.craftSteps?.length) return { ok: false, reason: 'already_in_warehouse', plan }
+  const alternatives = possiblePlankInputs(graph, plan.craftSteps)
+  if (alternatives.length > 1) plan.possiblePlankInputs = alternatives
   const budgetMs = config?.craft?.timeoutMs ?? DEFAULT_CRAFT_TIMEOUT_MS
   if (!Number.isSafeInteger(budgetMs) || budgetMs <= 0) return { ok: false, reason: 'invalid_timeout', plan }
   return {

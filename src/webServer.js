@@ -529,7 +529,8 @@ class CloudStoreWebServer {
       const item = String(row?.item || '')
       const amount = row?.amount
       if (!/^[a-z0-9_.-]+:[a-z0-9_./-]+$/.test(item) || !Number.isSafeInteger(amount) || amount <= 0 || amount > 1000000000) throw new Error('材料标识或数量无效。')
-      return { item, amount }
+      if (Object.prototype.hasOwnProperty.call(row, 'looseOnly') && typeof row.looseOnly !== 'boolean') throw new Error('散装交付选项必须为布尔值。')
+      return { item, amount, ...(row.looseOnly === true ? { looseOnly: true } : {}) }
     })
     return { ok: true, ...this.requireService().previewWithdrawShortage(user, owner, items, { stockOnly: true }), ownActive: this.activeSnapshot(user) }
   }

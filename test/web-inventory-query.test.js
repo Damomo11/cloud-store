@@ -103,3 +103,15 @@ test('alias queries handle more unique item keys than SQLite bind variables', ()
     assert.equal(db.getPlayerItemDisplayNames('alice', keys).size, 0)
   } finally { db.close() }
 })
+
+test('material query retains explicit loose delivery and rejects ambiguous option values', () => {
+  const { db, server, session } = fixture()
+  try {
+    let received
+    server.serviceProvider = () => ({ previewWithdrawShortage: (...args) => { received = args; return { allocated: [] } } })
+    server.apiInventoryQuery(session, { items: [{ item: 'minecraft:stone', amount: 64, looseOnly: true }] })
+    assert.deepEqual(received.slice(1), ['alice', [{ item: 'minecraft:stone', amount: 64, looseOnly: true }], { stockOnly: true }])
+    for (const looseOnly of ['true', 1, null, {}]) assert.throws(() =>
+      server.apiInventoryQuery(session, { items: [{ item: 'minecraft:stone', amount: 64, looseOnly }] }), /布尔值/)
+  } finally { db.close() }
+})
