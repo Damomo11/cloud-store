@@ -739,7 +739,7 @@ class CloudStoreService {
       traceEvent(inputTrace, 'input', 'command_rejected_busy', { decision: '机器人正忙或重复消息被拦截，命令未受理' })
       return
     }
-    if (!this.taskPool && !botGameCommand && this.isDuplicateCommand(username, normalizedCommand, source)) {
+    if (!this.taskPool && !botGameCommand && !dedupeScope.startsWith('private:') && this.isDuplicateCommand(username, normalizedCommand, source)) {
       traceEvent(inputTrace, 'input', 'command_rejected_duplicate', { decision: '重复命令，在去重窗口内忽略' })
       return
     }
