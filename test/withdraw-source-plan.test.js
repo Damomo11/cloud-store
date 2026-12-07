@@ -479,3 +479,36 @@ test('web withdrawal preserves an explicit loose flag and rejects ambiguous opti
   for (const looseOnly of ['true', 1, null, {}]) assert.throws(() =>
     data.service.normalizeWebWithdrawRequests(data.player, [{ itemKey: 'stone', amount: 10, looseOnly }]), /布尔值/)
 })
+
+test('large multi-item withdraw replenishes geometry budget on cache reset and suppresses candidate trace spam', async () => {
+  const requests = []
+  const loose = []
+  const slots = []
+  let nextX = 1
+  for (let i = 0; i < 65; i++) {
+    const key = `item-${i}`
+    requests.push({ itemKey: key, itemId: `minecraft:stone_${i}`, displayName: `物品${i}`, amount: 64 })
+    loose.push({ itemKey: key, itemId: `minecraft:stone_${i}`, amount: 1280 })
+    for (let j = 0; j < 20; j++) {
+      const x = nextX++
+      slots.push(slot(key, `chest-${x}`, x, 64))
+    }
+  }
+  const traceFlags = []
+  const data = fixture({
+    loose,
+    slots,
+    resolve: (chest, { fromPosition, budget, trace }) => {
+      traceFlags.push(trace)
+      if (!budget || budget.remaining < 8) return { status: 'unknown', reason: 'budget_exhausted' }
+      budget.remaining -= 8
+      const position = { x: chest.x, y: chest.y, z: chest.z }
+      return { status: 'ready', position, distance: Math.abs(position.x - (fromPosition?.x || 0)) }
+    }
+  })
+  data.service.warehouse.prepareContainerApproach = async (_source, { approach }) => ({ ...approach, pathVerified: true })
+  const plan = await runtime(data, requests)
+  assert.equal(plan.allocations.length, 65)
+  assert.ok(traceFlags.length > 1300)
+  assert.ok(traceFlags.every(flag => flag === false), '批量取货选源评估不应触发 container_approach trace 刷屏')
+})
