@@ -433,3 +433,49 @@ test('unreachable probe on second route leg only rejects that leg, not origin ac
     .map(source => [source.chestId, source])).values()].sort((a, b) => a.routeIndex - b.routeIndex)
   assert.deepEqual(ordered.map(source => source.chestId), ['west', 'east'])
 })
+
+test('explicit loose delivery extracts contents even when the owner prefers whole boxes', async () => {
+  const data = fixture({ quick: false, boxes: [box('partial', 64)], slots: [slot('partial', 'partial', 1)] })
+  const request = { ...data.item, amount: 10, looseOnly: true }
+  const preview = data.service.buildWithdrawPlan('owner', [request])
+  assert.equal(preview.allocations[0].withdrawMode, 'shulker_extract')
+  assert.equal(preview.allocations[0].amount, 10)
+  const actual = await runtime(data, [request])
+  assert.equal(actual.allocations[0].withdrawMode, 'shulker_extract')
+  assert.equal(actual.allocations[0].itemKey, 'stone')
+  assert.equal(actual.allocations[0].amount, 10)
+  assert.equal(data.service.db.isQuickShulkerExtractionEnabled(), false)
+  assert.deepEqual(data.calls.reserved, [])
+})
+
+test('explicit loose delivery does not substitute a full box for a large material request', async () => {
+  const data = fixture({ boxes: [box('full', 1728)], slots: [slot('full', 'full', 1)] })
+  const request = { ...data.item, amount: 1728, looseOnly: true }
+  const preview = data.service.buildWithdrawPlan('owner', [request])
+  assert.equal(preview.allocations[0].withdrawMode, 'shulker_extract')
+  const actual = await runtime(data, [request])
+  assert.equal(actual.allocations[0].withdrawMode, 'shulker_extract')
+  assert.equal(actual.allocations[0].amount, 1728)
+  assert.equal(actual.allocations[0].reservationAmount, 1)
+})
+
+test('loose delivery is scoped to one request and is bound into the source snapshot', async () => {
+  const data = fixture({ quick: false, boxes: [box('full', 1728, 2)], slots: [slot('full', 'full', 1, 2)] })
+  const requests = [{ ...data.item, amount: 64, looseOnly: true }, { ...data.item, amount: 1728 }]
+  const plan = await runtime(data, requests)
+  assert.equal(plan.allocations.find(row => row.requestIndex === 0).withdrawMode, 'shulker_extract')
+  assert.equal(plan.allocations.find(row => row.requestIndex === 1).withdrawMode, undefined)
+  data.service.assertWithdrawSourceAvailability(plan, data.player, data.owner, requests)
+  assert.throws(() => data.service.assertWithdrawSourceAvailability(plan, data.player, data.owner,
+    requests.map(row => ({ ...row, looseOnly: false }))), /固定货源已变化/)
+})
+
+test('web withdrawal preserves an explicit loose flag and rejects ambiguous option types', () => {
+  const data = fixture()
+  data.service.db.getItemByKey = key => key === data.item.itemKey ? data.item : null
+  const plain = data.service.normalizeWebWithdrawRequests(data.player, [{ itemKey: 'stone', amount: 10 }])[0]
+  assert.equal(Object.hasOwn(plain, 'looseOnly'), false)
+  assert.equal(data.service.normalizeWebWithdrawRequests(data.player, [{ itemKey: 'stone', amount: 10, looseOnly: true }])[0].looseOnly, true)
+  for (const looseOnly of ['true', 1, null, {}]) assert.throws(() =>
+    data.service.normalizeWebWithdrawRequests(data.player, [{ itemKey: 'stone', amount: 10, looseOnly }]), /布尔值/)
+})

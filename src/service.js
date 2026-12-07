@@ -1926,6 +1926,9 @@ class CloudStoreService {
     if (!Array.isArray(webRequests) || !webRequests.length) throw new Error('请先选择要取出的物品。')
     return webRequests.map((entry, requestIndex) => {
       const count = this.parsePositiveAmount(entry?.amount, '取出数量')
+      if (Object.prototype.hasOwnProperty.call(entry || {}, 'looseOnly') && typeof entry.looseOnly !== 'boolean') {
+        throw new Error('散装交付选项必须为布尔值。')
+      }
       let resolved = null
       if (entry?.itemKey) {
         const item = this.db.getItemByKey(entry.itemKey)
@@ -1936,7 +1939,7 @@ class CloudStoreService {
         if (!item) throw new Error('请填写要取出的物品。')
         resolved = this.resolveStoredItem(item, user.uuid)
       }
-      return { ...resolved, amount: count, requestIndex }
+      return { ...resolved, amount: count, requestIndex, ...(entry.looseOnly === true ? { looseOnly: true } : {}) }
     })
   }
 
@@ -4668,9 +4671,11 @@ class CloudStoreService {
     }
     for (let ownerIndex = 0; ownerIndex < owners.length; ownerIndex++) {
       const owner = owners[ownerIndex]
-      const quick = read('quick', owner.uuid, () => !this.db.isQuickShulkerExtractionEnabled || this.db.isQuickShulkerExtractionEnabled(owner.uuid))
+      const ownerQuick = read('quick', owner.uuid, () => !this.db.isQuickShulkerExtractionEnabled || this.db.isQuickShulkerExtractionEnabled(owner.uuid))
       for (let requestIndex = 0; requestIndex < requests.length; requestIndex++) {
         const request = { ...requests[requestIndex], requestIndex: Number.isInteger(requests[requestIndex].requestIndex) ? requests[requestIndex].requestIndex : requestIndex }
+        const looseOnly = read('looseOnly', `${owner.uuid}|${requestIndex}`, () => request.looseOnly === true)
+        const quick = ownerQuick || looseOnly
         const selector = request.itemKey ? `key:${request.itemKey}` : `id:${request.itemId}`
         const rows = read('stock', `${owner.uuid}|${selector}`, () => request.itemKey
           ? this.db.getOwnerItemsByItemKey(owner.uuid, request.itemKey)
@@ -4690,7 +4695,7 @@ class CloudStoreService {
           const perBox = Number(row.containedAmount || 0)
           const capacity = Number(row.shulkerAmount || 0)
           if (!(perBox > 0 && capacity > 0) || (request.itemKey && row.containedItemKey !== request.itemKey)) continue
-          if (!quick || (request.amount >= WHOLE_SHULKER_WITHDRAW_THRESHOLD && this.isFullSingleItemShulkerRow(row))) {
+          if (!looseOnly && (!quick || (request.amount >= WHOLE_SHULKER_WITHDRAW_THRESHOLD && this.isFullSingleItemShulkerRow(row)))) {
             add(job, row, 'whole', row.shulkerItemKey, capacity, perBox)
           }
           if (quick) add(job, row, 'extract', row.shulkerItemKey, capacity, perBox)
@@ -4770,7 +4775,7 @@ class CloudStoreService {
     for (const job of context.jobs) {
       const pool = byJob.get(job.id) || []
       const byDistance = (a, b) => Number(a.source.approach.distance || 0) - Number(b.source.approach.distance || 0) || a.id.localeCompare(b.id)
-      const stages = !job.quick || job.request.amount >= WHOLE_SHULKER_WITHDRAW_THRESHOLD
+      const stages = job.request.looseOnly ? ['loose', 'extract'] : !job.quick || job.request.amount >= WHOLE_SHULKER_WITHDRAW_THRESHOLD
         ? ['preferred', 'loose', job.quick ? 'extract' : 'remainder']
         : ['loose', 'extract']
       for (const stage of stages) {
@@ -4970,7 +4975,7 @@ class CloudStoreService {
         notices.push(`${ownerLabel}散装和潜影盒内合计只有 ${available} 个${displayName}，将尽量取出。`)
       }
 
-      if (this.db.isQuickShulkerExtractionEnabled && !this.db.isQuickShulkerExtractionEnabled(ownerUuid)) {
+      if (!request.looseOnly && this.db.isQuickShulkerExtractionEnabled && !this.db.isQuickShulkerExtractionEnabled(ownerUuid)) {
         this.planLegacyWholeShulkerWithdrawals({
           shulkerRows,
           availableRows,
@@ -4985,7 +4990,7 @@ class CloudStoreService {
       }
 
       let remainingRequest = Math.min(request.amount, available)
-      const deliverWholeShulkers = request.amount >= WHOLE_SHULKER_WITHDRAW_THRESHOLD
+      const deliverWholeShulkers = !request.looseOnly && request.amount >= WHOLE_SHULKER_WITHDRAW_THRESHOLD
 
       for (const row of deliverWholeShulkers ? shulkerRows : []) {
         if (remainingRequest <= 0) break
