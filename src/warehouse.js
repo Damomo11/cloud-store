@@ -13,6 +13,7 @@ const { traceEvent, shortKey } = require('./traceLog')
 const { openServerContainer, readServerContainer, snapshotCraftWindow } = require('./craft/server-container-evidence')
 const { createConfirmedDepositor } = require('./craft/confirmed-deposit')
 const { createConfirmedWindowClicker } = require('./craft/confirmed-window')
+const { planTransfer } = require('./craft/transfer-plan')
 const { planCraftChestRoute } = require('./craft/withdraw-route')
 const { orderWithdrawCandidates } = require('./withdrawRoute')
 const { ServuxClient } = require('./servux')
@@ -4776,6 +4777,10 @@ class Warehouse {
       let actions = fillStack
         ? [[sourceSlot, 0], [destSlot, 0], [sourceSlot, 0]]
         : [[sourceSlot, 0], ...Array.from({ length: count }, () => [destSlot, 1]), [sourceSlot, 0]]
+      // 取货期间背包也必须遵守额度，禁用先多放进目标格再裁减的合成动作。
+      const split = planTransfer(sourceCount, count, targetCount, { allowTargetTrim: false })
+        .map(action => [action.target ? destSlot : sourceSlot, action.button])
+      if (split.length < actions.length) actions = split
       for (const [button, picked] of [[0, sourceCount], [1, Math.ceil(sourceCount / 2)]]) {
         if (picked < count || picked - count + 2 >= actions.length) continue
         actions = [[sourceSlot, button],

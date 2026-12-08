@@ -51,7 +51,10 @@ function fixture (sourceCount = 64, targetCount = 0, name = 'stone') {
 }
 
 test('native half-stack and near-half withdrawal confirm exact amounts with fewer clicks', async () => {
-  for (const [sourceCount, take, expected] of [[64, 32, 2], [64, 31, 3], [5, 3, 2], [64, 22, 12], [5, 4, 3]]) {
+  for (const [sourceCount, take, expected] of [
+    [64, 32, 2], [64, 31, 3], [5, 3, 2], [64, 22, 12], [5, 4, 3],
+    [56, 31, 7], [64, 33, 5]
+  ]) {
     const f = fixture(sourceCount)
     const key = catalog.fromPrismarineItem(f.container.slots[0]).itemKey
     const receipts = []

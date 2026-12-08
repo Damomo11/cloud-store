@@ -2,7 +2,7 @@
 
 // One click plan for both cost estimation and execution. A populated target
 // cannot use the empty-cell trim shortcut, including later sources for a cell.
-function planTransfer (available, amount, targetCount = 0) {
+function planTransfer (available, amount, targetCount = 0, { allowTargetTrim = true } = {}) {
   if (![available, amount, targetCount].every(Number.isSafeInteger) || amount <= 0 || available < amount || targetCount < 0) {
     throw new Error('invalid craft stack transfer')
   }
@@ -24,7 +24,7 @@ function planTransfer (available, amount, targetCount = 0) {
       targetCount += picked
       continue
     }
-    if (!targetCount) {
+    if (!targetCount && allowTargetTrim) {
       const trim = []
       let count = picked
       let excess = picked - remaining
