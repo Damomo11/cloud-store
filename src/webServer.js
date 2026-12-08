@@ -3228,7 +3228,14 @@ class CloudStoreWebServer {
     const matches = task => Boolean(task) && (!user || this.isSameUsername(task.username, user.username) || this.isSameUsername(task.targetUsername, user.username))
     const active = pool?.active?.find(matches) || (matches(service?.active) ? service.active : null)
     const queuedTasks = (pool?.queued || []).filter(matches)
-    if (!active && !queuedTasks.length) return null
+    if (!active && !queuedTasks.length) {
+      const pending = user && this.db.pendingCraftOperations?.().find(row => this.isSameUsername(row.actor, user.username))
+      if (!pending) return null
+      const worker = [...(service?.taskPool?.workers || [])].find(worker => worker.botId === pending.botId)
+      return { type: 'craft_recovery', username: pending.actor, targetUsername: pending.actor,
+        phase: 'waiting_recovery', operationId: pending.id, botName: worker?.bot?.username || pending.botId,
+        queuedCount: 0, message: '原合成正在等待自动恢复并核对回仓' }
+    }
     if (!active) {
       const queued = queuedTasks[0]
       return {

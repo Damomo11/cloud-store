@@ -9,6 +9,20 @@ const user = { uuid: 'player-one', username: 'Alice' }
 const other = { type: 'withdraw', username: 'Bob', targetUsername: 'Bob', botName: 'Bot1', phase: 'withdraw_from_chests' }
 const own = { type: 'withdraw', username: 'Alice', targetUsername: 'Alice', botName: 'Bot2', phase: 'withdraw_dropping' }
 
+test('own status retains a durable craft while its recovery is between scheduled retries', () => {
+  const server = fixture()
+  server.db.pendingCraftOperations = () => [
+    { id: 'craft:other', actor: 'Bob', botId: 'bot-one' },
+    { id: 'craft:own', actor: 'Alice', botId: 'bot-two' }
+  ]
+  assert.equal(server.activeSnapshot(user).operationId, 'craft:own')
+  assert.equal(server.activeSnapshot(user).phase, 'waiting_recovery')
+  assert.equal(server.activeSnapshot({ username: 'Unknown' }), null)
+  assert.equal(server.activeSnapshot(), null)
+  server.db.pendingCraftOperations = () => []
+  assert.equal(server.activeSnapshot(user), null)
+})
+
 test('own snapshot selects this player while global snapshot keeps the first task', () => {
   const server = fixture([other, own])
   assert.equal(server.activeSnapshot().botName, 'Bot1')

@@ -5,6 +5,7 @@ const { craftReconciliationKeys } = require('./snapshots')
 const CraftLedger = require('./ledger')
 const { planToCraftCommand } = require('./index')
 const { shortKey } = require('../traceLog')
+const { logLocalError } = require('../localErrorLog')
 
 function merge (items) {
   const totals = new Map()
@@ -942,6 +943,9 @@ class CraftController {
           this.debug('controller.operation_complete', { ...delivery, elapsedMs: performance.now() - requestStartedAt })
           return delivery
         } catch (error) {
+          logLocalError('craft_operation', error, { botId: this.botId, operationId: id,
+            actor: request.actor, phase: this.ledger.get(id)?.phase || '' },
+          { directory: this.config?.localLogDirectory })
           this.debug('controller.operation_failure', {
             operationId: id,
             elapsedMs: performance.now() - requestStartedAt,

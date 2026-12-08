@@ -706,7 +706,6 @@ class Warehouse {
   async verifyCraftContainer (chest, context = {}) {
     try {
       if (this.warehouseState.barrelLeases.get(chest.chestId) !== this.leaseOwner) {
-        await this.waitBarrelSlotsFree(chest.chestId)
         return await this.withBarrelLeases([chest.chestId], () => this.verifyCraftContainer(chest, context))
       }
       // 桶可能正被其它 bot 的并行存入租用（锁外放物品段）；等租约放掉
@@ -901,10 +900,20 @@ class Warehouse {
     if (this.warehouseState.barrelLeases.get(chestId) === this.leaseOwner) this.warehouseState.barrelLeases.delete(chestId)
   }
 
-  async withBarrelLeases (chestIds, fn) {
+  async withBarrelLeases (chestIds, fn, { timeoutMs = 8000 } = {}) {
+    const ids = [...new Set(chestIds)]
+    const deadline = Date.now() + Math.max(0, timeoutMs)
+    // 等待期间不持有新租约。桶全部可用后，在同一轮事件循环中同步登记。
+    while (true) {
+      this.assertConnectionHealthy()
+      const blocked = ids.find(id => this.hasForeignBarrelLease(id) || this.hasForeignSlotLeases(id))
+      if (!blocked) break
+      if (Date.now() >= deadline) throw new Error(`木桶 ${blocked} 仍被其他任务占用，请稍后重试。`)
+      await sleep(Math.min(50, deadline - Date.now()))
+    }
     const acquired = []
     try {
-      for (const chestId of chestIds) {
+      for (const chestId of ids) {
         if (this.warehouseState.barrelLeases.get(chestId) === this.leaseOwner) continue
         this.leaseBarrel(chestId)
         acquired.push(chestId)

@@ -142,6 +142,16 @@ function storingOperation (f, emitDebug) {
 }
 
 for (const method of ['verifyCraftContainer', 'refreshUnconfirmedCraftReturn']) {
+  test(`${method} waits for a peer return to release the barrel before taking authoritative evidence`, async () => {
+    const f = fixture({ withdraw: true })
+    const peer = new Warehouse({}, f.db, f.catalog, f.config, null, f.warehouse.warehouseState)
+    peer.leaseBarrel(f.chest.chestId)
+    const release = setTimeout(() => peer.releaseBarrel(f.chest.chestId), 15)
+    try {
+      await f.warehouse[method](f.chest, { cause: 'return', owner: 'alice' })
+      assert.equal(f.warehouse.warehouseState.barrelLeases.size, 0)
+    } finally { clearTimeout(release);peer.releaseBarrel(f.chest.chestId);f.close() }
+  })
   test(`${method} keeps a full-barrel lease across its independent server read`, async () => {
     const f = fixture({ withdraw: true })
     try {
@@ -160,6 +170,18 @@ for (const method of ['verifyCraftContainer', 'refreshUnconfirmedCraftReturn']) 
     } finally { f.close() }
   })
 }
+
+test('multi-barrel evidence waits without holding a partial lease and keeps the peer lease on timeout', async () => {
+  const f = fixture({ withdraw: true })
+  const peer = new Warehouse({}, f.db, f.catalog, f.config, null, f.warehouse.warehouseState)
+  peer.leaseBarrel(f.chest.chestId)
+  try {
+    await assert.rejects(f.warehouse.withBarrelLeases(['another', f.chest.chestId],
+      () => assert.fail('occupied barrel must not be read'), { timeoutMs: 5 }), /其他任务占用/)
+    assert.equal(f.warehouse.warehouseState.barrelLeases.has('another'), false)
+    assert.equal(f.warehouse.warehouseState.barrelLeases.get(f.chest.chestId), peer.leaseOwner)
+  } finally { peer.releaseBarrel(f.chest.chestId);f.close() }
+})
 
 test('craft return holds one barrel through the transfer and releases it before the final verification ends', async () => {
   const f = fixture({ modern: true })
