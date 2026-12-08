@@ -6340,7 +6340,7 @@ class CloudStoreService {
     // 服务端不会主动撤回超时的 tpa 请求：玩家屏幕上会一直挂着过期请求，手滑接受
     // 会把机器人传送到不合适的时机。超时即补发撤回；插件可能已过期/语法不通用
     // 导致撤回静默失败，故下方提示仍保留兜底告诫。
-    this.bot.chat((this.config.commands.tpacancel || '/tpa cancel').replace('{player}', username))
+    this.bot.chat((this.config.commands.tpacancel || '/tsl tpa cancel {player}').replace('{player}', username))
     this.msg(username, `${timeoutMs / 1000}秒内没有检测到你在附近，本次操作已取消，传送请求已撤回。若之后仍看到该请求，请不要再接受。`)
     return false
   }

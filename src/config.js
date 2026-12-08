@@ -42,8 +42,9 @@ const DEFAULT_CONFIG = {
     tpaccept: '/tpaccept {player}',
     // 传送请求 15 秒超时后主动撤回：不撤回的话玩家侧会一直挂着过期请求，
     // 手滑接受会把机器人传送到不合适的时机（比如正跑着别人的单）。
-    // 默认语法跟随服务端插件（/tpa cancel），插件不同可在 config 覆盖。
-    tpacancel: '/tpa cancel',
+    // 默认语法跟随服务端插件（/tsl tpa cancel <目标>，2026-12 tpa 消息改版后
+    // 服务器自己下发的「取消请求」按钮指令），插件不同可在 config 覆盖。
+    tpacancel: '/tsl tpa cancel {player}',
     msg: '/msg {player} {message}',
     publicFallback: false
   },
