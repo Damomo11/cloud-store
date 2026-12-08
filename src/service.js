@@ -1899,6 +1899,13 @@ class CloudStoreService {
 
     const requests = this.normalizeWebWithdrawRequests(user, webRequests)
 
+    const id = options.requestId
+    if (id !== undefined) {
+      const items = requests.map(row => [row.itemKey, row.amount, Boolean(row.looseOnly)])
+      const contents = JSON.stringify([target.toLowerCase(), items])
+      if (!this.db.reserveWithdrawRequest(user.uuid, ownerUuid, id, contents)) return '已找到原取货单，继续核对原单。'
+    }
+
     // Web 端取货输入记录：谁在网页上取了什么、交给谁、从哪个仓库取。
     traceStandalone('command', 'input', 'web_withdraw_request', {
       bot: this.botId,
@@ -1914,8 +1921,32 @@ class CloudStoreService {
       })),
       decision: '玩家通过 Web 面板提交取货任务'
     })
-    this.enqueueTask(user.username, 'withdraw', worker => worker.handleWithdraw(user.username, '', owner, requests, target, options))
-      .catch(error => this.handleCommandError(user.username, error))
+    const record = (status, receipt) => {
+      if (id !== undefined) this.db.updateWithdrawRequest(user.uuid, ownerUuid, id, status, receipt)
+    }
+    const run = async worker => {
+      if (id !== undefined && !this.db.beginWithdrawRequest(user.uuid, ownerUuid, id)) return
+      const result = await worker.handleWithdraw(user.username, '', owner, requests, target, options)
+      if (id !== undefined) {
+        const delivered = (result?.delivered || []).map(row => ({ itemId: row.itemId, itemKey: row.itemKey, amount: row.amount }))
+        const outcome = result?.status || 'unknown'
+        // Interrupted delivery may already have moved physical items. Preserve it for reconciliation.
+        const status = outcome === 'delivered' ? 'delivered'
+          : ['empty_plan', 'failed_no_location', 'failed_no_withdraw'].includes(outcome) ? 'no_delivery' : 'needs_review'
+        record(status, { outcome, delivered })
+      }
+      return result
+    }
+    const failed = error => {
+      record('needs_review', { message: String(error.message || error).slice(0, 1024) })
+      this.handleCommandError(user.username, error)
+    }
+    try {
+      this.enqueueTask(user.username, 'withdraw', run, { rejectOnError: id !== undefined }).catch(failed)
+    } catch (error) {
+      record('needs_review', { message: String(error.message || error).slice(0, 1024) })
+      throw error
+    }
     const thenDeposit = Boolean(options.continueWithDeposit)
     return target === user.username
       ? `取货任务已提交，将从${this.ownerScopeName(owner)}取出 ${requests.length} 种物品${thenDeposit ? '，交付后机器人会留在原地继续帮你收存' : ''}。`

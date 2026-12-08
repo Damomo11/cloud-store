@@ -25,6 +25,7 @@ class StoreDb {
   constructor (dbPath, config) {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true })
     this.db = new Database(dbPath)
+    this.withdrawDispatcher = require('node:crypto').randomUUID()
     this.config = config
     this.momoOwner = config.momoOwner || '__momo__'
     this.catalog = null
@@ -39,10 +40,45 @@ class StoreDb {
     }
   }
 
+  withdrawRequest (actor, owner, id) {
+    if (typeof id !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)) throw new Error('取货请求编号无效')
+    const row = this.db.prepare('SELECT dispatcher, status, receipt, updated_at FROM withdrawal_requests WHERE actor=? AND owner=? AND request_id=?').get(actor, owner, id)
+    if (!row) return { requestId: id, status: 'not_found' }
+    const status = row.dispatcher !== this.withdrawDispatcher && row.status === 'queued' ? 'not_started' : row.status
+    return { requestId: id, status, receipt: JSON.parse(row.receipt), updatedAt: row.updated_at }
+  }
+
+  reserveWithdrawRequest (actor, owner, id, contents) {
+    this.withdrawRequest(actor, owner, id)
+    return this.db.transaction(() => {
+      const insert = this.db.prepare("INSERT INTO withdrawal_requests(actor,owner,request_id,contents,dispatcher,status) VALUES(?,?,?,?,?,'queued') ON CONFLICT DO NOTHING")
+      if (insert.run(actor, owner, id, contents, this.withdrawDispatcher).changes) return true
+      const row = this.db.prepare('SELECT contents FROM withdrawal_requests WHERE actor=? AND owner=? AND request_id=?').get(actor, owner, id)
+      if (row.contents !== contents) throw new Error('同一取货请求编号对应的内容不一致')
+      return this.db.prepare("UPDATE withdrawal_requests SET dispatcher=? WHERE actor=? AND owner=? AND request_id=? AND dispatcher<>? AND status='queued'")
+        .run(this.withdrawDispatcher, actor, owner, id, this.withdrawDispatcher).changes === 1
+    }).immediate()
+  }
+
+  beginWithdrawRequest (actor, owner, id) {
+    return this.db.prepare("UPDATE withdrawal_requests SET status='running',updated_at=CURRENT_TIMESTAMP WHERE actor=? AND owner=? AND request_id=? AND dispatcher=? AND status='queued'")
+      .run(actor, owner, id, this.withdrawDispatcher).changes === 1
+  }
+
+  updateWithdrawRequest (actor, owner, id, status, receipt = {}) {
+    this.db.prepare('UPDATE withdrawal_requests SET status=?,receipt=?,updated_at=CURRENT_TIMESTAMP WHERE actor=? AND owner=? AND request_id=? AND dispatcher=?')
+      .run(status, JSON.stringify(receipt), actor, owner, id, this.withdrawDispatcher)
+  }
+
   init () {
     this.db.pragma('journal_mode = WAL')
     this.db.pragma('foreign_keys = ON')
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS withdrawal_requests (
+        actor TEXT NOT NULL, owner TEXT NOT NULL, request_id TEXT NOT NULL, contents TEXT NOT NULL,
+        dispatcher TEXT NOT NULL, status TEXT NOT NULL, receipt TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY(actor, owner, request_id)
+      );
       CREATE TABLE IF NOT EXISTS players (
         uuid TEXT PRIMARY KEY,
         username TEXT NOT NULL,

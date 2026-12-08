@@ -180,6 +180,13 @@ class CloudStoreWebServer {
         const body = await this.readBody(req)
         return this.sendJson(res, this.apiDeposit(session, body))
       }
+      if (req.method === 'POST' && url.pathname === '/api/action/withdraw/status') {
+        const body = await this.readBody(req)
+        const user = this.requireUser(session)
+        const owner = String(body.ownerUuid || user.uuid)
+        this.requireOwnerAccess(user, owner)
+        return this.sendJson(res, { ok: true, withdrawal: this.db.withdrawRequest(user.uuid, owner, body.requestId), ownActive: this.activeSnapshot(user) })
+      }
       if (req.method === 'POST' && url.pathname === '/api/action/withdraw') {
         const body = await this.readBody(req)
         return this.sendJson(res, this.apiWithdraw(session, body))
@@ -746,9 +753,10 @@ class CloudStoreWebServer {
     const ownerUuid = String(body.ownerUuid || user.uuid)
     this.requireOwnerAccess(user, ownerUuid)
     const service = this.requireService()
+    const options = body.requestId === undefined ? {} : { requestId: body.requestId }
     const message = Array.isArray(body.items)
-      ? service.startWebWithdrawMany(user, ownerUuid, body.items, body.targetUsername)
-      : service.startWebWithdraw(user, ownerUuid, body.item, body.amount, body.targetUsername)
+      ? service.startWebWithdrawMany(user, ownerUuid, body.items, body.targetUsername, options)
+      : service.startWebWithdraw(user, ownerUuid, body.item, body.amount, body.targetUsername, options)
     return { ok: true, message, active: this.activeSnapshot(), ownActive: this.activeSnapshot(user) }
   }
 
@@ -779,7 +787,7 @@ class CloudStoreWebServer {
     if (targetUsername && !/^[A-Za-z0-9_]{3,16}$/.test(targetUsername)) throw new Error('目标玩家 ID 格式不正确。')
     const service = this.requireService()
     const plan = service.previewWithdrawShortage(user, ownerUuid, items)
-    return { ok: true, ...plan, active: this.activeSnapshot(), ownActive: this.activeSnapshot(user) }
+    return { ok: true, ...plan, withdrawRequestVersion: 1, active: this.activeSnapshot(), ownActive: this.activeSnapshot(user) }
   }
 
   apiDefaultOwner (session, body) {

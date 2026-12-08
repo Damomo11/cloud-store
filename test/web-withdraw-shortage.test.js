@@ -37,14 +37,14 @@ function createFixture ({ canAccess = true } = {}) {
   return { server, calls }
 }
 
-async function request (server, body) {
+async function request (server, body, path = '/api/action/withdraw/plan', cookie = 'cs_sid=test-session') {
   server.start()
   await new Promise(resolve => server.server.once('listening', resolve))
   const address = server.server.address()
   return new Promise((resolve, reject) => {
     const req = http.request({
-      host: '127.0.0.1', port: address.port, path: '/api/action/withdraw/plan', method: 'POST',
-      headers: { cookie: 'cs_sid=test-session', 'content-type': 'application/json' }
+      host: '127.0.0.1', port: address.port, path, method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' }
     }, res => {
       let text = ''
       res.on('data', chunk => { text += chunk })
@@ -65,6 +65,7 @@ test('withdraw planning endpoint returns a read-only shortage plan and active sn
     })
     assert.equal(response.status, 200)
     assert.equal(response.body.ok, true)
+    assert.equal(response.body.withdrawRequestVersion, 1)
     assert.equal(response.body.shortage[0].missing, 3)
     assert.equal(response.body.craft[0].status, 'unavailable')
     assert.equal(response.body.active, null)
@@ -85,5 +86,28 @@ test('withdraw planning endpoint enforces warehouse access', async () => {
     assert.equal(calls.length, 0)
   } finally {
     await new Promise(resolve => server.server?.close(resolve))
+  }
+})
+
+test('original withdrawal status is scoped to the authenticated player and accessible warehouse', async () => {
+  const id = '841be24b-3bdd-4055-b80d-89a44626c2c8'
+  for (const [canAccess, cookie, expected] of [[true, 'cs_sid=test-session', 200], [false, 'cs_sid=test-session', 403], [true, '', 401]]) {
+    const { server } = createFixture({ canAccess })
+    const lookups = []
+    server.db.withdrawRequest = (...keys) => {
+      lookups.push(keys)
+      return { requestId: id, status: 'running' }
+    }
+    try {
+      const response = await request(server, { ownerUuid: 'shared', requestId: id, actor: 'another-player' }, '/api/action/withdraw/status', cookie)
+      assert.equal(response.status, expected)
+      assert.deepEqual(lookups, expected === 200 ? [['player-1', 'shared', id]] : [])
+      if (expected === 200) {
+        assert.equal(response.body.withdrawal.status, 'running')
+        assert.equal(response.body.ownActive, null)
+      }
+    } finally {
+      await new Promise(resolve => server.server.close(resolve))
+    }
   }
 })
