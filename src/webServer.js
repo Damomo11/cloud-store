@@ -99,6 +99,10 @@ class CloudStoreWebServer {
         return this.sendJson(res, { ok: true, ownActive: this.activeSnapshot(user) })
       }
       if (req.method === 'GET' && url.pathname === '/api/me') return this.sendJson(res, this.apiMe(session))
+      if (req.method === 'GET' && url.pathname === '/api/bots/ready') {
+        this.requireUser(session)
+        return this.sendJson(res, this.apiBotReadiness())
+      }
       if (req.method === 'GET' && url.pathname === '/api/inventory') return this.sendJson(res, this.apiInventory(session, url))
       if (req.method === 'POST' && url.pathname === '/api/inventory/query') {
         const body = await this.readBody(req)
@@ -386,6 +390,23 @@ class CloudStoreWebServer {
       wallet: subscriptionData?.wallet || null,
       subscriptions: subscriptionData,
       autoRegistrationMessage
+    }
+  }
+
+  apiBotReadiness () {
+    const service = this.serviceProvider()
+    const pool = service?.taskPool
+    const workers = pool ? [...pool.workers] : service ? [service] : []
+    const online = workers.filter(worker => worker.ready && !worker.connectionInvalidated &&
+      worker.bot?.entity?.position && worker.bot.health > 0)
+    const accepting = !pool?.fused && !pool?.reloadStopping
+    const ready = accepting ? online.filter(worker => !worker.recoveringFromDeath &&
+      !pool?.isWorkerDraining(worker) && worker.active?.type !== 'craft_recovery') : []
+    return {
+      ok: true, checkedAt: new Date().toISOString(), online: online.length > 0, ready: ready.length > 0,
+      onlineBots: online.length, readyBots: ready.length, availableBots: ready.filter(worker => !worker.active).length,
+      queued: pool?.queue.length || 0,
+      reason: ready.length ? '机器人已上线，可接收任务' : !online.length ? '等待机器人进入游戏' : '机器人正在恢复或停止接单'
     }
   }
 
