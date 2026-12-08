@@ -61,14 +61,15 @@ test('public broadcast claims survive delayed bots and private-command pruning',
   assert.equal(pool.acceptIncoming('Alice', '!合成 指南针1728', 'public'), true)
 })
 
-test('private retries keep their short window and public dedupe is configurable', t => {
+test('private commands skip dedupe entirely while public dedupe stays configurable', t => {
   let now = 100000
   t.mock.method(Date, 'now', () => now)
   const pool = new BotTaskPool({ timing: { commandDedupeMs: 1500, publicCommandDedupeMs: 20000 } })
   assert.equal(pool.acceptIncoming('Alice', '!取 石头1', 'public'), true)
+  // 私聊即使与上一条完全相同、间隔再短也必须受理：玩家的快速重发不是重复投递
   assert.equal(pool.acceptIncoming('Alice', '!取 石头1', 'private:a'), true)
-  assert.equal(pool.acceptIncoming('Alice', '!取 石头1', 'private:a'), false)
-  now += 1600
+  assert.equal(pool.acceptIncoming('Alice', '!取 石头1', 'private:a'), true)
+  now += 200
   assert.equal(pool.acceptIncoming('Alice', '!取 石头1', 'private:a'), true)
   now = 115000
   assert.equal(pool.acceptIncoming('Alice', '!取 石头1', 'public'), false)

@@ -74,6 +74,21 @@ test('a public command delivered to two bots 3.2 seconds apart creates one reque
   assert.equal(requests, 3)
 })
 
+test('a private command repeated inside the old dedupe window creates two requests', async t => {
+  let now = 100000
+  t.mock.method(Date, 'now', () => now)
+  const pool = new BotTaskPool()
+  const fixture = createService()
+  fixture.service.taskPool = pool
+  let requests = 0
+  fixture.service.handleChat = async () => { requests++ }
+  fixture.service.handleIncoming('Admin', '!存 潜影盒', 'messagestr:private', { channel: 'private' })
+  fixture.service.handleIncoming('Admin', '!存 潜影盒', 'messagestr:private', { channel: 'private' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(requests, 2, 'the genuine resend is accepted instead of being swallowed')
+  assert.equal(fixture.commandLogs.length, 2)
+})
+
 test('admin bot game command bypasses shared task dedupe', async () => {
   const fixture = createService()
   fixture.service.handleIncoming('Admin', '!指令 /say hello', 'chat', { channel: 'public' })

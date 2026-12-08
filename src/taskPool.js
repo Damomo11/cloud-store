@@ -117,6 +117,12 @@ class BotTaskPool {
 
   acceptIncoming (username, message, source = '') {
     if (!String(message || '').trim().startsWith('!')) return true
+    // 私聊指令不做时间窗去重：收信 bot 只有一个，1500ms 窗口会把玩家的快速
+    // 重发也吞掉（2026-12 实测两天 110 条私聊全部只经 messagestr:private 单路
+    // 进入，窗口没有防到任何重复投递）。去重只保留给公屏/craft-debug 这类
+    // 多 bot 共享的场景：同一句公屏指令每只 bot 都会收到，靠这张进程级表
+    // 让恰好一只受理。
+    if (String(source || '').startsWith('private:')) return true
     const now = Date.now()
     const localTtl = Math.max(500, Number(this.config.timing?.commandDedupeMs || 1500))
     // Public broadcasts can reach different bots several seconds apart. Keep
