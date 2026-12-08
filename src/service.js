@@ -1235,9 +1235,12 @@ class CloudStoreService {
 
   parsePrivateMessage (message) {
     const text = String(message || '').trim()
+    // 2026-12 起服务器私聊带 [私聊] 前缀（如 "[私聊] [A ➦ B] 正文"），
+    // 方括号格式不再从行首开始：改为在全文中查找，靠"收件人必须是本机"过滤公屏引用。
+    // "whispers/悄悄地对你说" 两种老格式只在行首匹配，避免误吞聊天里的引用文本。
     const patterns = [
-      /^\[([A-Za-z0-9_]{3,16})\s*[➥➦➤➜→>\-]+\s*([A-Za-z0-9_]{3,16})\]\s*(.+)$/,
-      /^\[([A-Za-z0-9_]{3,16})\s*->\s*([A-Za-z0-9_]{3,16})\]\s*(.+)$/,
+      /\[([A-Za-z0-9_]{3,16})\s*[➥➦➤➜→>\-]+\s*([A-Za-z0-9_]{3,16})\]\s*(.+)$/,
+      /\[([A-Za-z0-9_]{3,16})\s*->\s*([A-Za-z0-9_]{3,16})\]\s*(.+)$/,
       /^([A-Za-z0-9_]{3,16})\s+悄悄地对你说[:：]\s*(.+)$/,
       /^([A-Za-z0-9_]{3,16})\s+whispers(?: to you)?[:：]?\s*(.+)$/i
     ]
@@ -1284,7 +1287,9 @@ class CloudStoreService {
     // 服务器统一聊天前缀（「≡ TSL »」等）：取最后一个箭头之后的正文再匹配
     const arrowIndex = Math.max(text.lastIndexOf('>'), text.lastIndexOf('»'))
     const body = arrowIndex >= 0 ? text.slice(arrowIndex + 1).trim() : text
-    const match = body.match(/^([A-Za-z0-9_]{3,16})\s+请求传送到你的位置/)
+    // 2026-12 改版后收件人文案为 "A 想传送到你身边（60 秒内有效）"，同时保留
+    // 旧文案 "请求传送到你的位置"，两种都只认管理员，按钮令牌逻辑不变。
+    const match = body.match(/^([A-Za-z0-9_]{3,16})\s+(?:想传送到你身边|请求传送到你的位置)/)
     if (!match) return false
 
     const username = match[1]
