@@ -406,6 +406,8 @@ class BotTaskPool {
     try {
       const result = await this.warehouseState.taskContext.run(task, () => worker.runExclusive(task.username, task.type, () => task.run(worker), {
         taskId: task.id,
+        enqueuedAt: task.enqueuedAt,
+        startedAt: Date.now(),
         commandLogId: task.commandLogId || 0,
         exclusive: Boolean(task.exclusive),
         resumeOperationId: task.resumeOperationId

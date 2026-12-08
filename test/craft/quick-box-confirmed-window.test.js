@@ -91,6 +91,21 @@ test('quick-box exact withdrawal confirms 106 items and leaves 22 in the source'
   assert.equal(f.window.selectedItem, null)
 })
 
+test('multi-item quick-box withdrawal uses native splitting and confirms the changing source box', async t => {
+  const f = fixture(t)
+  const warehouse = new Warehouse(f.bot, {}, f.catalog, f.config)
+  const key = f.catalog.fromItemIdAmount('minecraft:spruce_planks', 1).itemKey
+  const moved = await warehouse.tryWithdrawExactFrom(f.window, key, 32, [], {
+    multiItemWithdraw: true, quickSourceSlot: 54
+  })
+  assert.equal(moved, 32)
+  assert.equal(f.clicks, 2)
+  assert.equal(warehouse.countContainerItem(f.window, key), 96)
+  assert.equal(warehouse.inventoryCountByItemKey(key), 32)
+  assert.equal(f.window.selectedItem, null)
+  assert.equal(f.window.slots[54].name, 'shulker_box')
+})
+
 for (const change of ['changedOwner', 'unrelatedDelta', 'movedBox', 'wrongCursor', 'strictOrdinary']) {
   test(`quick-box confirmation rejects ${change}`, async t => {
     const f = fixture(t, { [change]: true })

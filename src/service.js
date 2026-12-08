@@ -2409,6 +2409,10 @@ class CloudStoreService {
       source: prebuiltRequests ? 'web' : 'chat',
       commandText: prebuiltRequests ? '' : String(text || ''),
       commandLogId: this.db.currentCommandLogId?.() || 0,
+      enqueuedAt: this.active?.enqueuedAt || null,
+      executionStartedAt: this.active?.startedAt || null,
+      queueWaitMs: this.active?.enqueuedAt && this.active?.startedAt
+        ? Math.max(0, this.active.startedAt - this.active.enqueuedAt) : null,
       requests: requests.map(request => ({
         name: request.displayName || request.itemId,
         amount: request.amount,
@@ -2539,8 +2543,11 @@ class CloudStoreService {
     )
 
     const batches = this.splitAllocationsIntoInventoryBatches(plan.allocations, 36)
+    const multiItemWithdraw = deliveryMode === 'drop' && !continueWithDeposit &&
+      new Set(plan.allocations.map(item => item.itemKey)).size >= 2
     traceEvent(trace, 'plan', 'batches_split', {
       batches: batches.length,
+      multiItemWithdraw,
       batchItems: batches.map(batch => batch.map(item => `${item.displayName || item.itemId}x${item.amount}${item.withdrawMode === 'shulker_extract' ? '(拆盒)' : ''}`))
     })
 
@@ -2559,6 +2566,7 @@ class CloudStoreService {
       deliveryToOther,
       deliveryMode,
       batches,
+      multiItemWithdraw,
       continueWithDeposit,
       msgActor,
       msgTarget,
@@ -2716,7 +2724,7 @@ class CloudStoreService {
     }
   }
 
-  async runWithdrawBatches ({ username, storageOwner, deliveryTarget, deliveryToOther, deliveryMode, batches, continueWithDeposit, msgActor, msgTarget, trace }) {
+  async runWithdrawBatches ({ username, storageOwner, deliveryTarget, deliveryToOther, deliveryMode, batches, multiItemWithdraw = false, continueWithDeposit, msgActor, msgTarget, trace }) {
     const allWithdrawn = []
     const allDeducted = []
     const allMissing = []
@@ -2753,6 +2761,7 @@ class CloudStoreService {
           deliveryTarget,
           batchIndex: index + 1,
           totalBatches: batches.length,
+          multiItemWithdraw,
           trace
         })
       } catch (error) {
@@ -2951,13 +2960,17 @@ class CloudStoreService {
       let physical
       let transferError = null
       try {
-        physical = await this.warehouse.withdrawAllocations(batch)
+        physical = await this.warehouse.withdrawAllocations(batch, { multiItemWithdraw: context.multiItemWithdraw === true })
       } catch (error) {
         if (!error?.uncertainTransfer || error?.recoveryRequired) throw error
         transferError = error
       }
       const settleMs = Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250))
+      const settleStartedAt = Date.now()
       if (settleMs > 0) await sleep(settleMs)
+      traceEvent(context.trace, 'take', 'withdraw_settle', {
+        scope: 'batch_guard', waitedMs: Date.now() - settleStartedAt, skippedMs: 0
+      })
 
       const held = this.catalog.aggregatePrismarineItems(this.bot.inventory.items())
       const excess = this.itemsExceedingPlan(held, batch)

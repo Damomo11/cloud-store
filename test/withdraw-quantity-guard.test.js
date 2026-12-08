@@ -149,6 +149,27 @@ test('quantity guard return preserves the batch owner map', async () => {
   assert.equal(fixture.recoveryTasks[0].ownersByKey[0][1], 'vault-1')
 })
 
+test('only ordinary multi-item orders enable fast withdrawal across their batches', async () => {
+  for (const [distinct, options, expected] of [
+    [true, {}, true], [false, {}, false],
+    [true, { continueWithDeposit: true }, false], [true, { deliveryMode: 'repair' }, false]
+  ]) {
+    const { service, allocation } = createFixture([0])
+    const second = { ...allocation, itemKey: distinct ? 'k:dirt' : allocation.itemKey,
+      itemId: distinct ? 'minecraft:dirt' : allocation.itemId }
+    service.buildWithdrawPlanForRequest = () => ({ notices: [], allocations: [allocation, second] })
+    service.assertWithdrawSourceAvailability = () => {}
+    service.buildShortageCraftPlan = () => ({ shortages: [], craft: [] })
+    let enabled
+    service.runWithdrawBatches = async args => {
+      enabled = args.multiItemWithdraw
+      return { cancelled: true }
+    }
+    await service.handleWithdraw('Alice', '', { uuid: 'vault-1', scope: 'custom' }, [allocation, second], 'Alice', options)
+    assert.equal(enabled, expected)
+  }
+})
+
 test('over-withdrawn loose stack is returned and only the requested amount is delivered', async () => {
   const fixture = createFixture([64, 10])
   const owner = { uuid: 'vault-1', username: 'Vault', scope: 'custom', vaultName: '测试仓库' }

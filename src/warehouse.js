@@ -6,7 +6,7 @@ const { distanceBetween } = require('./path/cushion-candidate-planner')
 const { CushionLeaseRegistry } = require('./path/cushion-lease-registry')
 const { CushionTravelController } = require('./path/cushion-travel-controller')
 const Vec3 = require('vec3')
-const { sleep, sumBy, notchYawDeg, notchPitchDeg, stableStringify, canStackPhysically } = require('./utils')
+const { sleep, sumBy, notchYawDeg, notchPitchDeg, stableStringify, canStackPhysically, physicalStackKey } = require('./utils')
 const { logLocalError } = require('./localErrorLog')
 const { isFatalProtocolReadError } = require('./botConnection')
 const { traceEvent, shortKey } = require('./traceLog')
@@ -1682,8 +1682,8 @@ class Warehouse {
   // 任一 bot 的取货/合成取料不再阻塞其他 bot 的仓库操作。安全性：
   // 账本写入是 better-sqlite3 同步事务，天然原子；两 bot 并发扫同一桶时
   // 后到者等租约，等不到就按“该桶实际没有货”计缺失——物理点击拿不走不存在的物品。
-  async withdrawAllocations (allocations) {
-    return this.withdrawAllocationsLocked(allocations)
+  async withdrawAllocations (allocations, options = {}) {
+    return this.withdrawAllocationsLocked(allocations, options)
   }
 
   // 取货入口（散装 + 盒装）。格子账下：
@@ -1791,7 +1791,9 @@ class Warehouse {
       const takeBox = box && (!stop || box.rank < looseRank || (box.rank === looseRank && box.distance <= distanceTo(stop)))
       if (takeBox) {
         box.job.done = true
-        const result = await this.withdrawFromShulkerBoxes(box.job.allocation, { lease: true, firstSource: box.source })
+        const result = await this.withdrawFromShulkerBoxes(box.job.allocation, {
+          lease: true, firstSource: box.source, multiItemWithdraw: options.multiItemWithdraw === true
+        })
         withdrawn.push(...result.withdrawn)
         missing.push(...result.missing)
         continue
@@ -2198,12 +2200,20 @@ class Warehouse {
         // 先拿这位主人自己格子里的；不够且它账上有无着账时，差额从 momo 的格子里拿（最多动用无着账的数量）。
         let moved = 0
         let fromClaim = 0
+        let ownConfirmed = false
+        let claimConfirmed = false
         const ownTake = Math.min(toTake, ownAvailable)
-        if (ownTake > 0) moved = await this.withdrawTrackedSlots(chest.chestId, takeContext, allocation.ownerUuid, container, key, ownTake, [...ownAllowed], takeOptions(ownAllowed))
+        if (ownTake > 0) moved = await this.withdrawTrackedSlots(chest.chestId, takeContext, allocation.ownerUuid, container, key, ownTake, [...ownAllowed], {
+          ...takeOptions(ownAllowed),
+          onServerConfirmed: () => { ownConfirmed = true }
+        })
         const claimTake = Math.min(job.claimAmount, this.db.getUnlocatedAmount?.(allocation.ownerUuid, key) || 0, toTake - moved)
         if (claimTake > 0) {
           takeContext.claims.push({ ownerUuid: allocation.ownerUuid, itemKey: key, slots: [...claimAllowed], limit: claimTake })
-          fromClaim = await this.withdrawTrackedSlots(chest.chestId, takeContext, momo, container, key, claimTake, [...claimAllowed], takeOptions(claimAllowed))
+          fromClaim = await this.withdrawTrackedSlots(chest.chestId, takeContext, momo, container, key, claimTake, [...claimAllowed], {
+            ...takeOptions(claimAllowed),
+            onServerConfirmed: () => { claimConfirmed = true }
+          })
           job.claimAmount -= fromClaim
           moved += fromClaim
         }
@@ -2211,7 +2221,15 @@ class Warehouse {
           job.remaining -= moved
           movedTotal += moved
           withdrawn.push({ ...itemInfo, amount: moved })
-          await sleep(this.config.timing.containerSettleMs)
+          const serverConfirmed = options.multiItemWithdraw &&
+            (ownTake === 0 || ownConfirmed) && (claimTake === 0 || claimConfirmed)
+          const settleStartedAt = Date.now()
+          if (!serverConfirmed) await sleep(this.config.timing.containerSettleMs)
+          this.trace('take', 'withdraw_settle', {
+            scope: 'barrel_item', serverConfirmed: Boolean(serverConfirmed),
+            waitedMs: Date.now() - settleStartedAt,
+            skippedMs: serverConfirmed ? Number(this.config.timing.containerSettleMs) || 0 : 0
+          })
           this.debug(`withdraw moved ${moved} ${itemInfo.displayName || key} from ${this.describeChest(chest)} remaining=${job.remaining}`)
           this.trace('take', 'barrel_take_result', {
             chest: this.describeChest(chest),
@@ -2898,7 +2916,7 @@ class Warehouse {
     }
   }
 
-  async withdrawFromShulkerBoxes (allocation, { lease = false, firstSource = null } = {}) {
+  async withdrawFromShulkerBoxes (allocation, { lease = false, firstSource = null, multiItemWithdraw = false } = {}) {
     const targetItem = this.db.getItemByKey(allocation.itemKey)
     if (!targetItem) return { withdrawn: [], missing: [{ ...allocation }] }
     if (!allocation.ownerUuid) throw new Error('拆潜影盒取货缺少库存所有者。')
@@ -3152,6 +3170,7 @@ class Warehouse {
             // source box's container component to change during extraction.
             // Repack/NBT reconciliation below still checks the final contents.
             let moved = quickWindow && toTake > 0 ? await this.tryWithdrawExactFrom(quickWindow, allocation.itemKey, toTake, [], {
+              multiItemWithdraw,
               confirmServerClicks: true, requireServerEvidence: Boolean(allocation.reservationContext?.sourceBox),
               quickSourceSlot: quickWindow.inventoryStart + sourceSlot - 9,
               packStacks: Boolean(allocation.reservationContext?.sourceBox)
@@ -4314,9 +4333,16 @@ class Warehouse {
       throw new Error('当前协议无法逐次确认合成拆分点击，已停止取料。')
     }
     const confirmedClickWindow = confirmedClick
-      ? (slot, mouseButton, mode) => confirmedClick(container, slot, mouseButton, mode,
-        () => this.assertConnectionHealthy())
+      ? (slot, mouseButton, mode, accept) => confirmedClick(container, slot, mouseButton, mode,
+        () => this.assertConnectionHealthy(), accept)
       : null
+    const fastConfirmed = options.multiItemWithdraw === true && Boolean(confirmedClick) &&
+      (container.type?.match(/^minecraft:generic_9x[1-6]$/) ||
+        (options.quickSourceSlot !== undefined && container.type === 'minecraft:shulker_box')) &&
+      container.inventoryEnd - container.inventoryStart === 36 &&
+      container.slots.length === container.inventoryEnd &&
+      !options.requireServerEvidence && !options.packStacks
+    let allPassesConfirmed = fastConfirmed
     const rawClickWindow = async (slot, mouseButton, mode) => {
       // The helpers skip their own delays when given a click function. Only
       // confirmed clicks can safely do that; quick-box predictions still need
@@ -4368,7 +4394,7 @@ class Warehouse {
       // 整组补取（整组补取同样走单次 shift-click），不再关掉并发段；
       // craft 证据/装盒路径保持逐次确认不走并发。权威计数以轮末本 bot
       // 自有格子的净减量为准（不双计，他 bot 占用格不计数）。
-      if (!options.requireServerEvidence && !options.packStacks && !slotLimits) {
+      if (!fastConfirmed && !options.requireServerEvidence && !options.packStacks && !slotLimits) {
         const sortedSlots = this.containerContentItems(container)
           .filter(entry => this.catalog.fromPrismarineItem(entry).itemKey === itemKey && (!allowedSlots || allowedSlots.has(entry.slot)))
           .filter(entry => !ownBefore.excluded.has(entry.slot))
@@ -4484,10 +4510,17 @@ class Warehouse {
               if (this.withdrawDestinationSlot(container, sourceItem, Number(sourceItem.count || 0)) === null) {
                 throw new Error('机器人背包没有空槽，无法取物')
               }
-              await rawClickWindow(sourceSlot, 0, 1)
+              if (fastConfirmed && options.quickSourceSlot === undefined) {
+                await this.moveWholeContainerSlotConfirmed(container, sourceSlot, confirmedClickWindow, foreignCheck)
+              } else if (fastConfirmed) {
+                // 源盒内容组件会随提取改变，沿用已处理该组件的两次确认点击。
+                await this.moveContainerSlotToInventory(container, sourceSlot, confirmedClickWindow)
+              } else {
+                await rawClickWindow(sourceSlot, 0, 1)
+              }
             }
           } else {
-            await this.movePartialContainerSlotToInventory(container, sourceSlot, take, clickWindow)
+            await this.movePartialContainerSlotToInventory(container, sourceSlot, take, clickWindow, { multiItemWithdraw: fastConfirmed })
           }
           const confirmed = await this.waitForInventoryTransfer(
             container,
@@ -4559,7 +4592,16 @@ class Warehouse {
         planned += take
       }
 
-      await sleep(Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250)))
+      const serverConfirmed = fastConfirmed && planned === expectedTake &&
+        !container.selectedItem && !this.bot.inventory?.selectedItem
+      allPassesConfirmed &&= serverConfirmed
+      const settleMs = Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250))
+      const settleStartedAt = Date.now()
+      if (!serverConfirmed) await sleep(settleMs)
+      this.trace('take', 'withdraw_settle', {
+        scope: 'take_pass', serverConfirmed, waitedMs: Date.now() - settleStartedAt,
+        skippedMs: serverConfirmed ? settleMs : 0
+      })
       // 轮末按轮首冻结的排除集重数自有格子：他 bot 占用格的增减不计入本轮。
       const observedMoved = Math.max(0, containerBefore - snapshotOwnCount(ownBefore.excluded).total)
       if (observedMoved > expectedTake) {
@@ -4604,6 +4646,7 @@ class Warehouse {
       })
     }
 
+    if (allPassesConfirmed && movedTotal > 0) options.onServerConfirmed?.()
     return movedTotal
   }
 
@@ -4692,7 +4735,30 @@ class Warehouse {
     await this.bot.clickWindow(destSlot, 0, 0)
   }
 
-  async movePartialContainerSlotToInventory (container, sourceSlot, count, clickWindow = null) {
+  async moveWholeContainerSlotConfirmed (container, sourceSlot, clickWindow, foreignCheck) {
+    const before = container.slots.map(item => item
+      ? { key: physicalStackKey(item, this.catalog), count: item.count }
+      : { key: '', count: 0 })
+    const source = before[sourceSlot]
+    await clickWindow(sourceSlot, 0, 1, (slots, cursor) => {
+      if (cursor || slots[sourceSlot]) return false
+      let increase = 0
+      for (let slot = 0; slot < slots.length; slot++) {
+        if (slot === sourceSlot || (slot < container.inventoryStart && foreignCheck?.(slot))) continue
+        const item = slots[slot]
+        const key = item ? physicalStackKey(item, this.catalog) : ''
+        const count = Number(item?.count || 0)
+        const previous = before[slot]
+        if (key === previous.key && count === previous.count) continue
+        if (slot < container.inventoryStart || key !== source.key ||
+            (previous.count && previous.key !== key) || count < previous.count) return false
+        increase += count - previous.count
+      }
+      return increase === source.count
+    })
+  }
+
+  async movePartialContainerSlotToInventory (container, sourceSlot, count, clickWindow = null, options = {}) {
     const sourceItem = container.slots[sourceSlot]
     if (!sourceItem) throw new Error(`容器槽位 ${sourceSlot} 上没有物品，无法拆分取物`)
     // 右键逐个放入同类型半堆同样是合并语义：优先并堆，没有能整份收下的半堆再开新格
@@ -4702,6 +4768,32 @@ class Warehouse {
     const target = container.slots[destSlot]
     const fillStack = Boolean(clickWindow) && target &&
       (target.stackSize || this.catalog.getStackSize(`minecraft:${target.name}`)) - target.count === count
+
+    if (options.multiItemWithdraw && clickWindow) {
+      const sourceCount = Number(sourceItem.count)
+      const sourceKey = physicalStackKey(sourceItem, this.catalog)
+      const targetCount = Number(target?.count || 0)
+      let actions = fillStack
+        ? [[sourceSlot, 0], [destSlot, 0], [sourceSlot, 0]]
+        : [[sourceSlot, 0], ...Array.from({ length: count }, () => [destSlot, 1]), [sourceSlot, 0]]
+      for (const [button, picked] of [[0, sourceCount], [1, Math.ceil(sourceCount / 2)]]) {
+        if (picked < count || picked - count + 2 >= actions.length) continue
+        actions = [[sourceSlot, button],
+          ...Array.from({ length: picked - count }, () => [sourceSlot, 1]), [destSlot, 0]]
+      }
+      this.trace('take', 'withdraw_split_plan', {
+        sourceCount, take: count, clicks: actions.length,
+        originalClicks: fillStack ? 3 : count + 2
+      })
+      for (const [slot, button] of actions) await clickWindow(slot, button, 0)
+      if (Number(container.slots[sourceSlot]?.count || 0) !== sourceCount - count ||
+          Number(container.slots[destSlot]?.count || 0) !== targetCount + count || container.selectedItem ||
+          physicalStackKey(container.slots[destSlot], this.catalog) !== sourceKey ||
+          (container.slots[sourceSlot] && physicalStackKey(container.slots[sourceSlot], this.catalog) !== sourceKey)) {
+        throw Object.assign(new Error('拆分取货后的来源、背包或光标数量不一致。'), { uncertainTransfer: true, recoveryRequired: true })
+      }
+      return
+    }
 
     const click = clickWindow || ((slot, mouseButton, mode) => this.bot.clickWindow(slot, mouseButton, mode))
     await click(sourceSlot, 0, 0)
@@ -6553,6 +6645,7 @@ class Warehouse {
 
     const beforeByKey = new Map(requested.map(request => [request.itemKey, this.inventoryCountByItemKey(request.itemKey)]))
     const maxRounds = Math.max(1, Number(this.config.timing?.dropConfirmRounds ?? 3))
+    let firstAction = true
 
     // 整批丢出、末端一次确认：全部丢完后统一对账背包减少量，
     // 没有离开背包的部分在下一轮补丢，而不是逐组等待确认。
@@ -6583,6 +6676,10 @@ class Warehouse {
           const amount = Math.min(remaining, item.count)
           const startedAt = Date.now()
           this.debug(`drop batch ${normalized.displayName} x${amount} slot=${item.slot} round=${round + 1}/${maxRounds}`)
+          if (firstAction) {
+            this.trace('delivery', 'drop_first_action', { target: username, amount })
+            firstAction = false
+          }
           await this.dropSlotAmountFast(item, amount)
           droppedSlots.add(item.slot)
           remaining -= amount
