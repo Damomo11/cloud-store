@@ -29,8 +29,8 @@ test('传送超时：先发 tpa，超时后补发 tpacancel 撤回请求', async
   service.waitForPlayerNearby = async () => false // 15 秒内玩家没接受，走超时分支
   const ok = await service.teleportToPlayer('Away')
   assert.equal(ok, false)
-  // 先请求、后撤回，顺序不能反
-  assert.deepEqual(sent, ['/tpa Away', '/tpa cancel'])
+  // 先请求、后撤回，顺序不能反；撤回走服务端改版后的 /tsl tpa cancel 按钮语法
+  assert.deepEqual(sent, ['/tpa Away', '/tsl tpa cancel Away'])
   // 提示要告诉玩家已撤回，且保留兜底告诫（插件可能已过期导致撤回失败）
   const last = msgs.at(-1)
   assert.equal(last.username, 'Away')
@@ -59,7 +59,7 @@ test('notify:false 的静默调用方（如取货交付）超时同样撤回', a
   service.waitForPlayerNearby = async () => false
   const ok = await service.teleportToPlayer('Quiet', { notify: false })
   assert.equal(ok, false)
-  assert.deepEqual(sent, ['/tpa Quiet', '/tpa cancel'])
+  assert.deepEqual(sent, ['/tpa Quiet', '/tsl tpa cancel Quiet'])
   // notify:false 只免掉"已向你发送传送请求"的预告，撤回后的告知仍要发
   assert.equal(msgs.filter(m => m.text.includes('已向你发送传送请求')).length, 0)
   assert.match(msgs.at(-1).text, /传送请求已撤回/)
