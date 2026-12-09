@@ -38,7 +38,10 @@ const DEFAULT_CONFIG = {
   },
   commands: {
     home: '/home ck',
-    tpa: '/tpa {player}',
+    // 2026-12 服务器 tpa 插件改版：请求与取消同一套 /tsl tpa 语法族（取消
+    // 语法已实测抓包为 /tsl tpa cancel <目标>）。旧部署可在 config 覆盖回
+    // /tpa {player}。
+    tpa: '/tsl tpa {player}',
     tpaccept: '/tpaccept {player}',
     // 传送请求 15 秒超时后主动撤回：不撤回的话玩家侧会一直挂着过期请求，
     // 手滑接受会把机器人传送到不合适的时机（比如正跑着别人的单）。

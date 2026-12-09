@@ -100,8 +100,10 @@
     // Home command used to return to the warehouse.
     "home": "/home ck",
 
-    // Request teleport to a player.
-    "tpa": "/tpa {player}",
+    // Request teleport to a player. The server's 2026-12 tpa plugin uses the
+    // /tsl tpa family (cancel is /tsl tpa cancel <player> per captured packets);
+    // override back to "/tpa {player}" on other servers.
+    "tpa": "/tsl tpa {player}",
 
     // Accept an admin teleport request.
     "tpaccept": "/tpaccept {player}",
