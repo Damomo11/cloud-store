@@ -263,7 +263,9 @@ class BotTaskPool {
   availableWorker (candidate) {
     return candidate.ready && !candidate.connectionInvalidated && !candidate.active && !this.isWorkerDraining(candidate) &&
       !candidate.deathContext && !candidate.recoveringFromDeath && !candidate.emergencyRescueActive &&
-      !candidate.db?.hasPendingCraft?.(candidate.botId)
+      !candidate.db?.hasPendingCraft?.(candidate.botId) &&
+      // !停止 后本 bot 不接新任务（正在执行的照常完成）；!开始 恢复。
+      !candidate.paused
   }
 
   craftCapacity () {

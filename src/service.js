@@ -7,6 +7,10 @@ const { findWithdrawPinyinItems } = require('./withdrawPinyin')
 const { planWithdrawSources, takeSourcePlan } = require('./withdrawSourcePlan')
 const { ServuxClient, getEarlyPayloadLog, buildRegisterPacket } = require('./servux')
 const { nearestEntitySnapshot } = require('./entityDiagnostics')
+// 每日任务（/daily 菜单查询+自动领取）与基础动作命令：与 bot 托管平台
+// （momo-bot-platform smart-runtime）同源移植，平台侧更新时同步维护。
+const { queryDailyTasks, formatDailyTask, whisperDailyTasks } = require('./dailyTasks')
+const botActions = require('./botActions')
 
 const REPAIR_BOTTLE_ITEM_ID = 'minecraft:experience_bottle'
 const REPAIR_BOTTLE_AMOUNT = 64
@@ -21,6 +25,20 @@ const CUSHION_DEBUG_COMMAND = /^!调试\s+检测坐垫$/
 const DEBUG_GO_COMMAND = /^!调试\s+前往$/
 const NEAREST_ENTITY_DEBUG_COMMAND = /^!调试\s+最近实体$/
 const CUSHION_DEBUG_RADIUS = 6
+
+// 基础动作命令（上车/下车/拿出/副手/丢弃/攻击/挖掘/右键/放置/移动/注视/kiss）：
+// 平台 smart-runtime 同名命令的云仓库版。这些命令即时执行、不进任务池，
+// 但与合成/存取货任务互斥（正忙时回“忙”），避免动到任务中的背包/快捷栏。
+const BOT_ACTION_COMMANDS = new Set(['上车', '下车', '拿出', '副手', '丢弃', '攻击', '挖掘', '右键', '放置', '移动', '注视', 'kiss'])
+// 每日任务 / 停止 / 开始 也不进任务池：菜单互斥锁（每日任务）与
+// 开关位（停止/开始）都是即时操作，走任务池会排在忙碌任务后面失去意义。
+const INSTANT_BOT_COMMANDS = new Set(['每日任务', '停止', '开始'])
+// 允许执行基础动作与每日任务的角色：管理员（云仓库侧的权限模型只有管理员
+// 一档，没有平台的白名单/黑名单；这些命令会动 bot 本体，不能开放给普通玩家）。
+const DAILY_TASK_COMMAND = /^!每日任务$/
+const STOP_COMMAND = /^!停止$/
+const START_COMMAND = /^!开始$/
+const KISS_COMMAND = /^!kiss(?:\s+([A-Za-z0-9_]{3,16}))?$/
 
 // 交付流水幂等键的进程级盐：任务序号重启归零，不能与旧批次撞键漏记流水。
 // 同批次恢复使用持久化键；不同进程的新任务使用新盐。
@@ -159,6 +177,13 @@ class CloudStoreService {
     this.craftDebugWriter = line => console.log(line)
     this.cushionDebugWriter = line => console.log(line)
     this.webAuth = null
+    // 停止/开始：停止领任务（合成、存取货、修装备都由任务池派发），管理员带
+    // bot 出去做任务时用；paused 期间任务池不会把新任务派给本 bot
+    // （taskPool.availableWorker 检查）。已在执行中的任务照常完成。
+    this.paused = false
+    // 基础动作队列：与平台 createBotActionQueue 同款，把玩家连发的多个动作
+    // 命令串行化，避免两个动作同时操作 bot（如同时丢弃+切换）。
+    this.botActionTail = Promise.resolve()
     // index.js 注入：重启前的全局收尾（断开所有 bot、关订阅/DB）与进程退出。
     this.hotReloadShutdownHook = null
     this.hotReloadExitHook = null
@@ -715,6 +740,41 @@ class CloudStoreService {
       taskClearProcessState.lastAt = now
       const result = this.taskPool.hardClearAll('!任务清空')
       this.msg(username, `已清除排队任务 ${result.cancelledQueued} 个，请求停止 ${result.stopRequested} 个。仍在收尾 ${result.draining} 个，机器人将在原任务退出后接单。`)
+      return
+    }
+    // 停止/开始：控制本 bot 是否领取新任务，即时开关不占任务池。多只 bot
+    // 在线时公屏一句会让每只都听到——这是预期行为（管理员可能就是想让某只
+    // 停）；私聊单只生效。公屏广播去重与 !指令 一致。
+    if (STOP_COMMAND.test(normalizedCommand)) {
+      if (this.isDuplicateCommand(username, normalizedCommand, source)) return
+      this.handleStopTasksCommand(username)
+      return
+    }
+    if (START_COMMAND.test(normalizedCommand)) {
+      if (this.isDuplicateCommand(username, normalizedCommand, source)) return
+      this.handleStartTasksCommand(username)
+      return
+    }
+    // 每日任务：菜单操作走自己的互斥锁与动作队列（queryDailyTasks 内部），
+    // 不进任务池——进池会被忙碌 bot 挡住，而查任务恰恰常发生在 bot 闲时。
+    if (DAILY_TASK_COMMAND.test(normalizedCommand)) {
+      if (this.isDuplicateCommand(username, normalizedCommand, source)) return
+      this.handleDailyTasksCommand(username, { source }).catch(error => {
+        console.error(`[daily-tasks:${this.botId}] failed:`, error)
+        this.msg(username, `每日任务查询失败：${error?.message || error}`)
+      })
+      return
+    }
+    // 基础动作命令（上车/下车/拿出/副手/丢弃/攻击/挖掘/右键/放置/移动/注视/kiss）：
+    // 即时执行不进任务池（动作都很快且要与任务互斥检查配合），串行走
+    // runBotAction 队列。公屏广播每只 bot 都会执行一遍自己的动作——
+    // 与平台行为一致（平台公屏无前缀命令也是每只各自动作）。
+    if (this.isBotActionCommand(normalizedCommand)) {
+      if (this.isDuplicateCommand(username, normalizedCommand, source)) return
+      this.handleBotActionCommand(username, normalizedCommand, { source }).catch(error => {
+        console.error(`[bot-action:${this.botId}] failed:`, error)
+        this.msg(username, `操作失败：${error?.message || error}`)
+      })
       return
     }
     // 玩家输入记录：原样保留玩家怎么输入的（公屏/私聊渠道、原始文本），
@@ -1464,6 +1524,26 @@ class CloudStoreService {
 
     if (this.isWebLoginCodeCommand(text)) {
       await this.handleWebLoginCode(username, text, context)
+      return
+    }
+
+    // 每日任务 / 停止 / 开始 / 基础动作：handleIncoming 已在任务池拦截之前
+    // 分流过这些命令，这里是兜底（如测试直接调 handleChat），权限校验
+    // 在各 handler 内部，不重复。
+    if (DAILY_TASK_COMMAND.test(text)) {
+      await this.handleDailyTasksCommand(username, context)
+      return
+    }
+    if (STOP_COMMAND.test(text)) {
+      this.handleStopTasksCommand(username)
+      return
+    }
+    if (START_COMMAND.test(text)) {
+      this.handleStartTasksCommand(username)
+      return
+    }
+    if (this.isBotActionCommand(text)) {
+      await this.handleBotActionCommand(username, text, context)
       return
     }
 
@@ -3926,6 +4006,225 @@ class CloudStoreService {
     return `${display} x${held.count}`
   }
 
+  // ---------- 每日任务 / 停止开始 / 基础动作（平台 smart-runtime 同源移植） ----------
+
+  isInstantBotCommand (text) {
+    return DAILY_TASK_COMMAND.test(text) || STOP_COMMAND.test(text) || START_COMMAND.test(text) || this.isBotActionCommand(text)
+  }
+
+  // 基础动作命令解析：!上车 / !拿出 石头 / !挖掘 准星 / !kiss 玩家名 等，
+  // 返回 null 或 { command, args }。与平台侧同名命令的参数格式保持一致，
+  // 私聊可以省略 ! 前缀（handleIncoming 的 normalize 已统一补 !）。
+  parseBotActionCommand (text) {
+    const normalized = String(text || '').replace(/^!/, '')
+    if (!normalized) return null
+    const parts = normalized.split(/\s+/).filter(part => part.length > 0)
+    if (!parts.length) return null
+    const command = parts[0].toLowerCase() === 'kiss' ? 'kiss' : parts[0]
+    if (!BOT_ACTION_COMMANDS.has(command)) return null
+    return { command, args: parts.slice(1) }
+  }
+
+  isBotActionCommand (text) {
+    return this.parseBotActionCommand(text) !== null
+  }
+
+  // 串行队列：玩家连发多条动作命令时按顺序执行（平台 runBotAction 同款）。
+  runBotAction (task) {
+    const running = this.botActionTail.catch(() => {}).then(task)
+    this.botActionTail = running
+    return running
+  }
+
+  // bot 是否正忙：有任务在身（存/取/合成/修装备）、死亡恢复或有恢复记录
+  // 时不接基础动作——动作会动 bot 的背包/位置，跟任务流程互相打架。
+  botBusyForAction (username) {
+    if (this.active) return `机器人正在执行${this.active.type === 'deposit' ? '存货' : this.active.type === 'withdraw' ? '取货' : this.active.type.startsWith('craft') ? '合成' : ''}任务`
+    if (this.db?.hasPendingCraft?.(this.botId)) return '机器人有未完成的合成恢复记录'
+    if (this.db?.hasPendingPacking?.(this.botId)) return '机器人有未完成的装盒记录'
+    if (this.db?.getRecoveryTask?.(this.botId)) return '机器人有未完成的任务恢复记录'
+    return null
+  }
+
+  async handleBotActionCommand (username, text, context = {}) {
+    const parsed = this.parseBotActionCommand(text)
+    if (!parsed) return
+    const privateSource = this.isPrivateSource(context.source)
+    if (!this.isAdmin(username)) {
+      if (privateSource) this.msg(username, '你没有权限使用基础动作命令。')
+      return
+    }
+    const { command, args } = parsed
+    const busy = this.botBusyForAction(username)
+    if (busy) {
+      this.msg(username, `${busy}，请稍后再试${command === 'kiss' ? ' kiss' : ` ${command}`}。`)
+      return
+    }
+    try {
+      botActions.validateActionArgs(command, args)
+    } catch (error) {
+      this.msg(username, error.message)
+      return
+    }
+    const bot = this.bot
+    const name = this.bot.username || this.botId
+    if (this.config.debugChat) console.log(`[bot-action:${name}] ${username} -> ${command} ${args.join(' ')}`)
+    try {
+      if (command === '上车') {
+        const result = await this.runBotAction(() => botActions.mountNearestMinecart(bot))
+        if (result.status === 'missing') this.msg(username, '附近 6 格内没有可乘坐的矿车。')
+        else if (result.status === 'failed') this.msg(username, '上车失败，请确认矿车可乘坐且距离足够近。')
+        else this.msg(username, '机器人已上车。')
+      } else if (command === '下车') {
+        const result = await this.runBotAction(() => botActions.dismountVehicle(bot))
+        if (result.status === 'missing') this.msg(username, '机器人当前没有乘坐矿车。')
+        else if (result.status === 'failed') this.msg(username, '下车失败，请稍后重试。')
+        else this.msg(username, '机器人已下车。')
+      } else if (command === '拿出') {
+        try {
+          const result = await this.runBotAction(() => botActions.collectItemToHand(bot, args[0]))
+          const item = this.catalog?.getDisplayName?.(result.item) || botActions.displayItemId(result.item)
+          this.msg(username, `已将 ${item} 拿到主手。`)
+        } catch {
+          const item = this.catalog?.getDisplayName?.(args[0]) || botActions.displayItemId(args[0])
+          this.msg(username, `背包中没有 ${item}。`)
+        }
+      } else if (command === '副手') {
+        try {
+          const result = await this.runBotAction(() => botActions.moveHeldItemToOffhand(bot))
+          const item = this.catalog?.getDisplayName?.(result.item) || botActions.displayItemId(result.item)
+          this.msg(username, result.destination === 'hand'
+            ? `已将副手的 ${item} 放到主手。`
+            : `已将主手的 ${item} 放到副手。`)
+        } catch (error) {
+          if (error?.code === 'HAND_EMPTY') this.msg(username, '主手和副手都没有物品。')
+          else this.msg(username, '切换主手和副手失败，请稍后重试。')
+        }
+      } else if (command === '丢弃') {
+        const item = this.catalog?.getDisplayName?.(args[0]) || botActions.displayItemId(args[0])
+        try {
+          const result = await this.runBotAction(() => botActions.discardInventoryItems(bot, args[0]))
+          this.msg(username, `已丢弃背包中的全部 ${result.item}，共 ${result.stacks} 组、${result.items} 个。`)
+        } catch (error) {
+          if (error?.code === 'ITEM_MISSING') this.msg(username, `背包中没有 ${item}。`)
+          else this.msg(username, `丢弃 ${item} 中断，已丢出 ${Number(error?.droppedItems || 0)} 个。原因: ${error?.message || '未知错误'}`)
+        }
+      } else if (command === '攻击') {
+        try {
+          const result = await this.runBotAction(() => botActions.attackAtCursor(bot))
+          this.msg(username, result.status === 'attacked' ? '已攻击准星指向的目标。' : '准星方向没有可攻击目标，已挥动主手。')
+        } catch {
+          this.msg(username, '攻击失败，请确认机器人已进入服务器。')
+        }
+      } else if (command === '挖掘') {
+        try {
+          await this.runBotAction(() => botActions.digBlockTarget(bot, args))
+          this.msg(username, '挖掘成功。')
+        } catch (error) {
+          this.msg(username, `挖掘失败：${error?.message || error}`)
+        }
+      } else if (command === '右键') {
+        try {
+          await this.runBotAction(() => botActions.rightClickTarget(bot, args))
+          this.msg(username, '右键交互成功。')
+        } catch {
+          this.msg(username, '右键交互失败，请确认目标存在且在交互距离内。')
+        }
+      } else if (command === '放置') {
+        try {
+          await this.runBotAction(() => botActions.placeAtCursor(bot))
+          this.msg(username, '放置成功。')
+        } catch (error) {
+          this.msg(username, `放置失败：${error?.message || error}`)
+        }
+      } else if (command === '移动') {
+        const plan = botActions.resolveMovePlan(bot, args)
+        if (!plan) {
+          this.msg(username, '正确格式: 移动 x y z [停止距离]，或 移动 玩家名 [停止距离]，或 移动 东|西|南|北 格数 [停止距离]')
+          return
+        }
+        try {
+          await this.runBotAction(() => botActions.moveTowardsTarget(bot, plan))
+          this.msg(username, '已移动到目标附近。')
+        } catch {
+          this.msg(username, '移动失败，请确认目标可达。')
+        }
+      } else if (command === '注视') {
+        try {
+          await this.runBotAction(() => botActions.lookAtPlayer(bot, args[0]))
+          this.msg(username, '已调整视角。')
+        } catch {
+          this.msg(username, '注视失败，请确认目标存在。')
+        }
+      } else if (command === 'kiss') {
+        try {
+          const player = await this.runBotAction(() => botActions.kissPlayer(bot, args[0]))
+          this.msg(username, `已对 ${player} 潜行右键一次。`)
+        } catch {
+          this.msg(username, 'kiss 失败，请确认目标玩家在 5 格内且机器人可以交互。')
+        }
+      }
+    } catch (error) {
+      console.error(`[bot-action:${this.botId}] failed:`, error)
+      this.msg(username, `操作失败：${error?.message || error}`)
+    }
+  }
+
+  // 每日任务：bot 用 /daily 打开自己的每日任务菜单，读 12/13/14 槽位
+  // lore 报进度，明确出现「左键领取奖励」的槽位替玩家点一次再复读确认
+  // （平台 queryDailyTasks 同源；菜单互斥、错误菜单不点、伪造不点）。
+  // context.dailyTaskOptions 供测试注入节奏参数（menuTimeoutMs 等）。
+  async handleDailyTasksCommand (username, context = {}) {
+    const privateSource = this.isPrivateSource(context.source)
+    if (!this.isAdmin(username)) {
+      if (privateSource) this.msg(username, '你没有权限查询每日任务。')
+      return
+    }
+    const name = this.bot.username || this.botId
+    const busy = this.botBusyForAction(username)
+    if (busy) {
+      this.msg(username, `${busy}，请稍后再试每日任务。`)
+      return
+    }
+    if (this.config.debugChat) console.log(`[daily-tasks:${name}] ${username} -> 查询并领取`)
+    try {
+      const tasks = await this.runBotAction(() => queryDailyTasks(this.bot, {
+        ...context.dailyTaskOptions,
+        log: message => console.log(`[daily-tasks:${name}] ${message}`)
+      }))
+      whisperDailyTasks(this.bot, username, tasks.map(formatDailyTask))
+    } catch (error) {
+      whisperDailyTasks(this.bot, username, [`查询失败：${error?.message || error}`])
+    }
+  }
+
+  // 停止：本 bot 不再领取新任务（合成、存取货、修装备），正在执行的照常
+  // 完成。管理员带 bot 出去做每日任务/活动时用，做完「开始」恢复接单。
+  handleStopTasksCommand (username) {
+    if (!this.isAdmin(username)) {
+      this.msg(username, '你没有权限使用停止命令。')
+      return
+    }
+    this.paused = true
+    this.taskPool?.dispatch?.()
+    const name = this.bot.username || this.botId
+    this.msg(username, `${name} 已停止领取任务，正在执行的会做完。带它出完任务后私聊「开始」恢复。`)
+    console.log(`[pause:${this.botId}] ${username} 停止领任务`)
+  }
+
+  handleStartTasksCommand (username) {
+    if (!this.isAdmin(username)) {
+      this.msg(username, '你没有权限使用开始命令。')
+      return
+    }
+    const wasPaused = this.paused
+    this.paused = false
+    this.taskPool?.dispatch?.()
+    const name = this.bot.username || this.botId
+    this.msg(username, wasPaused ? `${name} 已恢复领取任务。` : `${name} 本来就在领取任务。`)
+    console.log(`[pause:${this.botId}] ${username} 恢复领任务`)
+  }
+
   isWebLoginTokenCommand (text) {
     return /^!设置(?:密钥|密码)(?:\s+.*)?$/.test(text)
   }
@@ -6313,7 +6612,9 @@ class CloudStoreService {
   }
 
   async teleportToPlayer (username, options = {}) {
-    const commandTemplate = this.config.commands.tpa || '/tpa {player}'
+    // 2026-12 服务端 tpa 语法族：请求 /tsl tpa <玩家>（与实测的 cancel 同族），
+    // 旧部署可在 config.commands.tpa 覆盖回 /tpa {player}。
+    const commandTemplate = this.config.commands.tpa || '/tsl tpa {player}'
     const timeoutMs = this.config.timing.teleportRequestTimeoutMs || 15000
     const radius = this.config.timing.teleportDetectRadius || 8
 
@@ -6552,7 +6853,24 @@ class CloudStoreService {
       '热重载',
       '存',
       '取物品',
-      '取'
+      '取',
+      // 基础动作 / 每日任务 / 停止开始（平台 smart-runtime 同源命令）：
+      // 私聊省略 ! 前缀也要能触发。
+      '每日任务',
+      '停止',
+      '开始',
+      '上车',
+      '下车',
+      '拿出',
+      '副手',
+      '丢弃',
+      '攻击',
+      '挖掘',
+      '右键',
+      '放置',
+      '移动',
+      '注视',
+      'kiss'
     ]
 
     for (const name of commandNames) {
