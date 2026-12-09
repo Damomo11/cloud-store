@@ -5781,6 +5781,7 @@ class Warehouse {
 
   async gotoForContainer (chest) {
     const excluded = new Set()
+    let movementError = null
     for (let attempt = 0; attempt < 3; attempt++) {
       let selected = null
       try {
@@ -5790,7 +5791,11 @@ class Warehouse {
           onSelected: approach => { selected = approach }
         })
       } catch (error) {
+        // A failed move can exclude the only valid tunnel station. Preserve its
+        // cause when the next search has no alternative instead of blaming geometry.
+        if (!selected && movementError && error?.approach?.reason === 'no_openable_stand' && !this.connectionAbortController.signal.aborted) throw movementError
         if (!selected || attempt === 2 || error?.code?.startsWith('CUSHION_') || this.connectionAbortController.signal.aborted) throw error
+        movementError = error
         excluded.add(selected.position.toString())
         this.trace('move', 'container_approach_retry', {
           chest: this.describeChest(chest),

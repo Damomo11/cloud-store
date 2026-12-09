@@ -526,6 +526,16 @@ test('failed selected path reselects a different validated stand within a bounde
   assert.ok(f.traces.some(row => row.event === 'container_approach_retry'))
 })
 
+test('exhausting cylinder stands preserves the movement error instead of reporting missing geometry', async () => {
+  const f = fixture({ cylinder: { axis: 'x', tunnelCenter: { y: 64, z: 8 }, yOffsets: [0] } })
+  const failure = new Error('craft deadline timeout')
+  let moves = 0
+  f.warehouse.gotoWithMovements = async () => { moves++; throw failure }
+  await assert.rejects(f.warehouse.openContainerAt(f.chest), error => error === failure)
+  assert.equal(moves, 1)
+  assert.equal(f.opens.length, 0)
+})
+
 test('feet on a loaded floor cell edge remains already-openable and verifies adjacent support', () => {
   const f = fixture({ origin: new Vec3(2.05, 64, 0.05) })
   const approach = f.warehouse.resolveContainerApproach(f.chest)

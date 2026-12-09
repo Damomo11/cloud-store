@@ -1219,11 +1219,15 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
     const pathfinder = bot.pathfinder
     const originalGoto = pathfinder?.goto
     const originalControl = bot.setControlState
-    const goto = function (...args) { check(); return originalGoto.apply(pathfinder, args) }
-    const control = function (name, enabled) { if (enabled) check(); return originalControl.call(bot, name, enabled) }
+    let released = false
+    const goto = function (...args) { if (!released) check(); return originalGoto.apply(pathfinder, args) }
+    const control = function (name, enabled) { if (enabled && !released) check(); return originalControl.call(bot, name, enabled) }
     if (typeof originalGoto === 'function') pathfinder.goto = goto
     if (typeof originalControl === 'function') bot.setControlState = control
     return () => {
+      // Terrain controllers can capture these wrappers during table navigation.
+      // Disarm that captured fence even when a later wrapper must stay installed.
+      released = true
       if (pathfinder?.goto === goto) pathfinder.goto = originalGoto
       if (bot.setControlState === control) bot.setControlState = originalControl
     }
