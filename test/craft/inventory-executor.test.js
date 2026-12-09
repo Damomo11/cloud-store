@@ -10,6 +10,7 @@ const Recipe = require('prismarine-recipe')(registry).Recipe
 const Item = require('prismarine-item')(registry)
 const { createInventoryExecutor } = require('../../src/craft/inventory-executor')
 const { withStandardRecipeOutputs } = require('../../src/craft/recipe-outputs')
+const { patchPulseJump } = require('../../src/path/terrain')
 
 function item (name, count, customName) {
   const value = new Item(registry.itemsByName[name].id, count, null)
@@ -1525,6 +1526,51 @@ test('abort keeps navigation busy until it drains and prevents Warehouse retry m
   assert.equal(f.bot.pathfinder.goto, originalGoto)
   assert.equal(f.executor.isBusy(), false)
 })
+
+for (const outcome of ['complete', 'cancelled', 'deadline']) {
+  test(`movement fences release through later terrain wrappers after ${outcome}`, async t => {
+    const f = fixture([item('oak_planks', 8)], [item('chest', 1)])
+    const abort = new AbortController()
+    const deadline = Date.now() + 60000
+    const controls = []
+    const goals = []
+    f.bot.setControlState = (name, enabled) => controls.push([name, enabled])
+    f.bot.pathfinder.goto = async goal => goals.push(goal)
+    let terrainControl, outerGoto
+    f.warehouse.gotoNear = async () => {
+      // The first table visit installs the real terrain controller while the
+      // executor's temporary movement fence is already on the bot.
+      patchPulseJump(f.bot, '[craft-movement-test]')
+      terrainControl = f.bot.setControlState
+      const fencedGoto = f.bot.pathfinder.goto
+      outerGoto = f.bot.pathfinder.goto = function (...args) { return fencedGoto.apply(this, args) }
+      if (outcome === 'cancelled') abort.abort(new Error('stop navigation'))
+      if (outcome === 'deadline') t.mock.method(Date, 'now', () => deadline + 1)
+      if (outcome !== 'complete') {
+        const reason = outcome === 'cancelled' ? /stop navigation/ : /craft deadline timeout/
+        assert.throws(() => f.bot.setControlState('forward', true), reason)
+        assert.throws(() => f.bot.pathfinder.goto({}), reason)
+      }
+    }
+    const request = f.executor.execute({
+      step: { requiresTable: true, result: { name: 'chest', count: 1 }, inputs: [{ names: ['oak_planks'], count: 8 }] },
+      signal: abort.signal, deadline
+    })
+    if (outcome === 'complete') {
+      await request
+      t.mock.method(Date, 'now', () => deadline + 1)
+    } else {
+      await assert.rejects(request, outcome === 'cancelled' ? /stop navigation/ : /craft deadline timeout/)
+    }
+    assert.equal(f.executor.isBusy(), false)
+    assert.equal(f.bot.setControlState, terrainControl, 'keep the later terrain controller installed')
+    assert.equal(f.bot.pathfinder.goto, outerGoto)
+    f.bot.setControlState('forward', true)
+    await f.bot.pathfinder.goto({ x: 12, y: 64, z: 10 })
+    assert.deepEqual(controls, [['forward', true]])
+    assert.deepEqual(goals, [{ x: 12, y: 64, z: 10 }])
+  })
+}
 
 test('a non-Error rejection after craft starts still carries recovery evidence', async () => {
   const f = fixture([item('oak_planks', 2)], [item('stick', 4)])

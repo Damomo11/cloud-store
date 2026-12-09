@@ -44,7 +44,7 @@ copy config.example.json config.json
 - `bots`: 首次启动时可选的机器人账号数组；账号初始化后由 Web 管理页维护。每个账号使用独立 Microsoft OAuth2 设备码和令牌缓存
 - `admins`: 管理员用户名，按你的服务器玩家名填写
 - `commands.home`: 默认 `/home ck`
-- `commands.tpa`: 默认 `/tpa {player}`，机器人主动请求传送到玩家身边
+- `commands.tpa`: 默认 `/tsl tpa {player}`（2026-12 服务端 tpa 插件改版后的语法族，与 `/tsl tpa cancel` 同族；其他服务器可在配置里覆盖回 `/tpa {player}`），机器人主动请求传送到玩家身边
 - `commands.tpaccept`: 默认 `/tpaccept {player}`，管理员请求传送到机器人位置时自动接受
 - `storage.defaultCustomWarehouseQuotaSlots`: 自定义仓库默认额度
 - `storage.maxCustomWarehousesPerPlayer`: 每个玩家最多可创建的自定义仓库数量，默认 3
