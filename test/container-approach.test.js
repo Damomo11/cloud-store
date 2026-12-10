@@ -501,24 +501,19 @@ test('cushion arrived within radius still finishes selected feet via exact resid
   assert.equal(f.opens.length, 1)
 })
 
-test('cushion seat offset settles before container stand validation', async () => {
+test('cushion arrival ignores its temporary seat height before container validation', async () => {
   const f = fixture()
   const approach = f.warehouse.resolveContainerApproach(f.chest)
   f.warehouse.cushionMovementEnabled = true
   f.warehouse.cushionTravel = {
     approach: async options => {
       f.bot.entity.position = new Vec3(options.target.x, options.target.y + 0.25, options.target.z)
-      return { outcome: 'arrived' }
+      return { outcome: 'arrived', fallbackPath: false }
     }
   }
-  let ticks = 0
-  f.bot.waitForTicks = async count => {
-    ticks += count
-    f.bot.entity.position = f.bot.entity.position.offset(0, -0.25, 0)
-  }
   await f.warehouse.openContainerAt({ ...f.chest, approach })
-  assert.equal(ticks, 1)
   assert.equal(f.pathGoals.length, 0)
+  assert.equal(f.bot.entity.position.y, approach.position.y + 0.25)
   assert.equal(f.opens.length, 1)
 })
 
