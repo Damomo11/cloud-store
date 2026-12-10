@@ -250,6 +250,7 @@ class CushionTravelController {
       target: cleanTarget,
       unsettledMount: null,
       visited: new Set(),
+      leaseWaitAbort: new AbortController(),
       wakeWaiters: new Set()
     }
     this.active = state
@@ -285,9 +286,9 @@ class CushionTravelController {
         }
         let transition
         while (true) {
-          const candidate = this.planCandidate(cleanTarget, state)
+          const candidate = await this.planCandidate(cleanTarget, state)
           if (!candidate) {
-            reason = 'NO_CANDIDATE'
+            reason = this.checkpoint() ? 'CANCELLED' : 'NO_CANDIDATE'
             break
           }
           state.visited.add(candidate.key)
@@ -421,13 +422,17 @@ class CushionTravelController {
       reason: this.active.cancelledReason,
       wakeWaiters: this.active.wakeWaiters.size
     })
+    try {
+      this.active.leaseWaitAbort?.abort(this.active.cancelledReason)
+    } catch {}
     for (const wake of [...this.active.wakeWaiters]) wake()
     return true
   }
 
-  planCandidate (target, state) {
+  async planCandidate (target, state) {
     const dimension = this.dimension()
     while (true) {
+      if (this.checkpoint()) return null
       const interaction = resolveCushionInteractionRange(this.bot, undefined, this.interactionRange)
       this.debug(state, 'candidate_scan', {
         target,
@@ -439,7 +444,7 @@ class CushionTravelController {
         localCushions: this.localCushionSnapshot(state.visited, target),
         registryLeases: this.leaseSnapshot()
       })
-      const planned = planCushionHop({
+      const planOptions = {
         entities: this.bot.entities,
         current: this.bot.entity?.position,
         target,
@@ -447,13 +452,24 @@ class CushionTravelController {
         radius: interaction.range,
         progressEpsilon: this.progressEpsilon,
         visited: state.visited,
+        distanceToEntity: entity => cushionInteractionDistance(this.bot, entity)
+      }
+      let planned = planCushionHop({
+        ...planOptions,
         isAvailable: key => {
           this.leaseRegistry.prune()
           const lease = this.leaseRegistry.leases.get(key)
           return !lease || lease.ownerId === this.botId
-        },
-        distanceToEntity: entity => cushionInteractionDistance(this.bot, entity)
+        }
       })
+      let waitForTurn = false
+      if (!planned) {
+        planned = planCushionHop({
+          ...planOptions,
+          isAvailable: () => true
+        })
+        waitForTurn = Boolean(planned)
+      }
       if (!planned) {
         this.debug(state, 'candidate_none', {
           target,
@@ -480,13 +496,64 @@ class CushionTravelController {
         })
         throw error
       }
-      const lease = this.leaseRegistry.tryAcquire({
-        ownerId: this.botId,
-        dimension: candidate.dimension,
-        x: candidate.position.x,
-        y: candidate.position.y,
-        z: candidate.position.z
-      })
+      let lease = null
+      if (waitForTurn) {
+        if (typeof this.leaseRegistry.acquire !== 'function') {
+          this.debug(state, 'candidate_wait_unavailable', {
+            candidate: this.describeCandidate(candidate),
+            reason: 'lease registry has no shared queue'
+          })
+          return null
+        }
+        this.debug(state, 'candidate_wait', {
+          candidate: this.describeCandidate(candidate),
+          waiterCount: this.leaseRegistry.waiterCount?.(candidate.key) ?? null,
+          interactionRange: interaction.range,
+          interactionRangeSource: interaction.source
+        })
+        lease = await this.leaseRegistry.acquire({
+          ownerId: this.botId,
+          dimension: candidate.dimension,
+          x: candidate.position.x,
+          y: candidate.position.y,
+          z: candidate.position.z,
+          signal: state.leaseWaitAbort.signal
+        })
+        if (!lease) {
+          this.debug(state, 'candidate_wait_cancelled', {
+            candidate: this.describeCandidate(candidate),
+            reason: state.cancelledReason || 'signalled'
+          })
+          return null
+        }
+        if (this.checkpoint()) {
+          this.leaseRegistry.release(lease)
+          this.debug(state, 'candidate_wait_cancelled', {
+            candidate: this.describeCandidate(candidate),
+            reason: state.cancelledReason || 'cancelled'
+          })
+          return null
+        }
+        try {
+          this.validateCandidate(candidate)
+        } catch (error) {
+          this.debugError(state, 'candidate_validation_after_wait_failed', error, {
+            candidate: this.describeCandidate(candidate)
+          })
+          this.leaseRegistry.release(lease)
+          state.visited.add(candidate.key)
+          continue
+        }
+      } else {
+        lease = this.leaseRegistry.tryAcquire({
+          ownerId: this.botId,
+          dimension: candidate.dimension,
+          x: candidate.position.x,
+          y: candidate.position.y,
+          z: candidate.position.z,
+          sticky: true
+        })
+      }
       if (lease) {
         candidate.lease = lease
         state.leases.set(candidate.key, lease)
@@ -503,7 +570,6 @@ class CushionTravelController {
         candidate: this.describeCandidate(candidate),
         lease: this.leaseRegistry.leases.get(candidate.key) || null
       })
-      state.visited.add(candidate.key)
     }
   }
 
@@ -544,7 +610,8 @@ class CushionTravelController {
         dimension: candidate.dimension,
         x: candidate.position.x,
         y: candidate.position.y,
-        z: candidate.position.z
+        z: candidate.position.z,
+        sticky: true
       })
       if (!lease) {
         this.leaseRegistry.release(candidate.lease)
@@ -880,7 +947,8 @@ class CushionTravelController {
       dimension: this.dimension(),
       x: vehicle.position.x,
       y: vehicle.position.y,
-      z: vehicle.position.z
+      z: vehicle.position.z,
+      sticky: true
     })
     if (!lease) {
       throw cushionError('CUSHION_LEASE_LOST', 'existing cushion vehicle is leased by another bot')
@@ -935,6 +1003,9 @@ class CushionTravelController {
 
   async cleanup (state) {
     try {
+      try {
+        state.leaseWaitAbort?.abort('route cleanup')
+      } catch {}
       await this.releaseRouteResources(state)
     } finally {
       if (this.active === state) this.active = null
