@@ -5779,6 +5779,26 @@ class Warehouse {
     return error
   }
 
+  async settleCushionContainerArrival (chest) {
+    const inspect = () => containerApproach.resolveContainerApproach(this, chest, {
+      fromPosition: this.bot.entity.position,
+      currentOnly: true
+    })
+    let current = inspect()
+    if (current.reason !== 'unsupported_feet' || typeof this.bot.waitForTicks !== 'function') return
+    // Dismount clears the cushion entity before the server's next position update.
+    // Wait a couple of physical ticks so the temporary 0.25-block seat offset does
+    // not get mistaken for an unsupported container stand.
+    for (let attempt = 0; attempt < 2 && current.reason === 'unsupported_feet'; attempt++) {
+      try {
+        await this.bot.waitForTicks(1)
+      } catch {
+        return
+      }
+      current = inspect()
+    }
+  }
+
   async gotoForContainer (chest) {
     const excluded = new Set()
     let movementError = null
@@ -5846,6 +5866,7 @@ class Warehouse {
         error.cancelReason = travel?.cancelReason || null
         throw error
       }
+      await this.settleCushionContainerArrival(chest)
     }
     // A cushion's two-block arrival radius is NOT success for a container.
     // Finish at the selected feet goal and verify the actual landing's gaze.
