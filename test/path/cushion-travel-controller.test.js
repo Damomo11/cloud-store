@@ -53,7 +53,7 @@ test('cushion lookAt uses a Mineflayer-compatible Vec3 before clicking', async (
 })
 
 test('cushion selection respects the server entity interaction range', async () => {
-  const f = createControllerFixture({ debugEnabled: true })
+  const f = createControllerFixture({ debugEnabled: true, interactionRange: null })
   f.bot.entity.attributes = {
     'player.entity_interaction_range': { value: 3 }
   }
@@ -82,6 +82,62 @@ test('cushion selection respects the server entity interaction range', async () 
   assert.equal(scan.interactionRange, 3)
   assert.equal(scan.interactionRangeSource, 'player.entity_interaction_range')
   assert.equal(scan.localCushions.interactionRange, 3)
+})
+
+test('a seated player can select the next cushion by its hitbox instead of its center', async () => {
+  const f = createControllerFixture({ debugEnabled: true, interactionRange: null })
+  f.bot.entity.attributes = {
+    'player.entity_interaction_range': { value: 1 }
+  }
+  f.bot.entities = {
+    1: { id: 1, name: 'cushion', width: 1, height: 0.25, position: { x: 1, y: 64, z: 0 } },
+    2: { id: 2, name: 'cushion', width: 1, height: 0.25, position: { x: 2, y: 64, z: 0 } }
+  }
+  const defaultUseOn = f.bot.useOn
+  f.bot.useOn = entity => {
+    defaultUseOn(entity)
+    f.bot.entity.position = { x: entity.position.x, y: entity.position.y - 0.35, z: entity.position.z }
+  }
+
+  const result = await f.controller.approach({
+    target: { x: 3, y: 64, z: 0 },
+    maxHops: 2
+  })
+
+  assert.equal(result.outcome, 'arrived')
+  assert.deepEqual(result.cushionEntityIds, [1, 2])
+  const scans = f.debugLogs
+    .map(line => JSON.parse(line.slice('[cushion-travel-debug] '.length)))
+    .filter(record => record.event === 'candidate_scan')
+  assert.equal(scans.length, 2)
+  const next = scans[1].localCushions.entities.find(entity => entity.id === 2)
+  assert.equal(next.withinInteractionRadius, true)
+  assert.ok(next.interactionDistance < 1)
+  assert.ok(next.distance > 1)
+})
+
+test('the default six-block hitbox range chains distant cushions', async () => {
+  const f = createControllerFixture({ debugEnabled: true })
+  f.bot.entities = {
+    1: { id: 1, name: 'cushion', width: 1, height: 0.25, position: { x: 6, y: 64, z: 0 } },
+    2: { id: 2, name: 'cushion', width: 1, height: 0.25, position: { x: 12, y: 64, z: 0 } }
+  }
+
+  const result = await f.controller.approach({
+    target: { x: 12, y: 64, z: 0 },
+    maxHops: 2
+  })
+
+  assert.equal(result.outcome, 'arrived')
+  assert.deepEqual(result.cushionEntityIds, [1, 2])
+  const scan = f.debugLogs
+    .map(line => JSON.parse(line.slice('[cushion-travel-debug] '.length)))
+    .find(record => record.event === 'candidate_scan')
+  assert.equal(scan.interactionRange, 5.2)
+  assert.equal(scan.interactionRangeSource, 'config')
+  const target = scan.localCushions.entities.find(entity => entity.id === 1)
+  assert.ok(Math.abs(target.distance - 6) < 1e-9)
+  assert.ok(Math.abs(target.interactionDistance - 5.2) < 1e-9)
 })
 
 test('a completed route emits one structured summary with the confirmed landing', async () => {

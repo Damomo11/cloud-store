@@ -112,7 +112,9 @@ const DEFAULT_CONFIG = {
       dismountTimeoutMs: 800,
       dismountAttempts: 2,
       maxHops: 128,
-      progressEpsilon: 0.05
+      progressEpsilon: 0.05,
+      // 按机器人与坐垫碰撞箱的最近距离判定；5.2 对应中心距离约 6 格。
+      interactionRange: 5.2
     }
   },
   debug: true,

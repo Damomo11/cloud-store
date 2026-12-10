@@ -51,8 +51,19 @@ function attributeValue (attribute) {
   return value
 }
 
-function resolveCushionInteractionRange (bot, maxRange = MAX_CUSHION_INTERACTION_RANGE) {
+function resolveCushionInteractionRange (
+  bot,
+  maxRange = MAX_CUSHION_INTERACTION_RANGE,
+  override = null
+) {
   const ceiling = finiteRange(maxRange, MAX_CUSHION_INTERACTION_RANGE, 0, MAX_CUSHION_INTERACTION_RANGE)
+  const configured = Number(override)
+  if (Number.isFinite(configured) && configured > 0) {
+    return {
+      range: Math.min(ceiling, configured),
+      source: 'config'
+    }
+  }
   const attributes = bot?.entity?.attributes || {}
   for (const [key, attribute] of Object.entries(attributes)) {
     if (!ENTITY_INTERACTION_ATTRIBUTE_NAMES.has(normalizeAttributeName(key))) continue
@@ -69,8 +80,44 @@ function resolveCushionInteractionRange (bot, maxRange = MAX_CUSHION_INTERACTION
   }
 }
 
+function finiteDimension (value, fallback = 0) {
+  const number = Number(value)
+  return Number.isFinite(number) && number >= 0 ? number : fallback
+}
+
+function cushionInteractionDistance (bot, entity) {
+  const player = bot?.entity
+  const playerPosition = player?.position
+  const entityPosition = entity?.position
+  if (!playerPosition || !entityPosition) return Number.POSITIVE_INFINITY
+
+  const coordinates = [
+    playerPosition.x, playerPosition.y, playerPosition.z,
+    entityPosition.x, entityPosition.y, entityPosition.z
+  ].map(Number)
+  if (!coordinates.every(Number.isFinite)) return Number.POSITIVE_INFINITY
+
+  const [px, py, pz, ex, ey, ez] = coordinates
+  const isCushion = String(entity?.name || '').trim().replace(/^minecraft:/i, '').toLowerCase() === 'cushion'
+  const playerHalfWidth = finiteDimension(player.width, 0.6) / 2
+  const entityHalfWidth = finiteDimension(entity.width, isCushion ? 1 : 0) / 2
+  const horizontalX = Math.max(0, Math.abs(px - ex) - playerHalfWidth - entityHalfWidth)
+  const horizontalZ = Math.max(0, Math.abs(pz - ez) - playerHalfWidth - entityHalfWidth)
+
+  const playerMinY = py
+  const playerMaxY = py + finiteDimension(player.height, 1.8)
+  const entityMinY = ey
+  const entityMaxY = ey + finiteDimension(entity.height, isCushion ? 0.25 : 0)
+  const vertical = entityMaxY < playerMinY
+    ? playerMinY - entityMaxY
+    : (playerMaxY < entityMinY ? entityMinY - playerMaxY : 0)
+
+  return Math.hypot(horizontalX, vertical, horizontalZ)
+}
+
 module.exports = {
   DEFAULT_ENTITY_INTERACTION_RANGE,
   MAX_CUSHION_INTERACTION_RANGE,
+  cushionInteractionDistance,
   resolveCushionInteractionRange
 }

@@ -4,7 +4,10 @@ const {
   distanceBetween,
   normalizeCushionName
 } = require('./cushion-candidate-planner')
-const { resolveCushionInteractionRange } = require('./cushion-interaction-range')
+const {
+  cushionInteractionDistance,
+  resolveCushionInteractionRange
+} = require('./cushion-interaction-range')
 const { cushionLeaseKey } = require('./cushion-lease-registry')
 
 function copyPosition (position) {
@@ -26,6 +29,7 @@ class CushionTravelDiagnostics {
     leaseRegistry,
     isEnabled = () => false,
     getActive = () => null,
+    interactionRange = null,
     writer = () => {},
     now = Date.now
   } = {}) {
@@ -34,6 +38,10 @@ class CushionTravelDiagnostics {
     this.leaseRegistry = leaseRegistry
     this.isEnabled = typeof isEnabled === 'function' ? isEnabled : () => false
     this.getActive = typeof getActive === 'function' ? getActive : () => null
+    const configuredRange = Number(interactionRange)
+    this.interactionRange = Number.isFinite(configuredRange) && configuredRange > 0
+      ? configuredRange
+      : null
     this.writer = typeof writer === 'function' ? writer : () => {}
     this.now = typeof now === 'function' ? now : Date.now
   }
@@ -71,7 +79,7 @@ class CushionTravelDiagnostics {
     const currentTargetDistance = finitePosition(current) && finitePosition(target)
       ? distanceBetween(current, target)
       : null
-    const interaction = resolveCushionInteractionRange(this.bot)
+    const interaction = resolveCushionInteractionRange(this.bot, undefined, this.interactionRange)
     let currentTime = null
     try { currentTime = this.now() } catch {}
     const result = []
@@ -82,6 +90,9 @@ class CushionTravelDiagnostics {
         const entityId = Number(entity.id)
         const position = finitePosition(entity.position) ? copyPosition(entity.position) : null
         const distance = position && finitePosition(current) ? distanceBetween(current, position) : null
+        const interactionDistance = position
+          ? cushionInteractionDistance(this.bot, entity)
+          : null
         const distanceToTarget = position && finitePosition(target) ? distanceBetween(position, target) : null
         let key = null
         try {
@@ -90,7 +101,9 @@ class CushionTravelDiagnostics {
         const lease = key ? this.leaseRegistry?.leases?.get(key) : null
         const isVisited = Boolean(key && visited?.has?.(key))
         const sameDimension = !entityDimension || entityDimension === dimension
-        const withinInteractionRadius = distance !== null && distance <= interaction.range
+        const withinInteractionRadius = interactionDistance !== null &&
+          Number.isFinite(interactionDistance) &&
+          interactionDistance <= interaction.range
         const improvesTarget = currentTargetDistance !== null &&
           distanceToTarget !== null &&
           distanceToTarget <= currentTargetDistance - progressEpsilon
@@ -114,6 +127,9 @@ class CushionTravelDiagnostics {
           position,
           key,
           distance: distance === null ? null : Number(distance.toFixed(4)),
+          interactionDistance: interactionDistance === null || !Number.isFinite(interactionDistance)
+            ? null
+            : Number(interactionDistance.toFixed(4)),
           distanceToTarget: distanceToTarget === null ? null : Number(distanceToTarget.toFixed(4)),
           currentTargetDistance: currentTargetDistance === null ? null : Number(currentTargetDistance.toFixed(4)),
           sameDimension,
@@ -168,6 +184,9 @@ class CushionTravelDiagnostics {
         dimension: candidate?.dimension || null,
         position: candidate?.position ? copyPosition(candidate.position) : null,
         distance: Number.isFinite(Number(candidate?.distance)) ? Number(candidate.distance) : null,
+        interactionDistance: Number.isFinite(Number(candidate?.interactionDistance))
+          ? Number(candidate.interactionDistance)
+          : null,
         targetDistance: Number.isFinite(Number(candidate?.targetDistance)) ? Number(candidate.targetDistance) : null
       }
     } catch (error) {

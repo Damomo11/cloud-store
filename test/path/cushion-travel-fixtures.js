@@ -33,6 +33,8 @@ function createControllerFixture (options = {}) {
   bot.game = { dimension: 'overworld' }
   bot.entity = {
     id: 100,
+    width: 0.6,
+    height: 1.8,
     position: { x: 0, y: 64, z: 0 },
     attributes: {
       'player.entity_interaction_range': { value: 6 }
