@@ -874,7 +874,7 @@ test('a cushion mutated during the pacer wait is rejected before clicking and re
     now: () => clock.value,
     sleep: async ms => {
       clock.value += ms
-      if (ms >= 200 && !mutated) {
+      if (ms > 0 && !mutated) {
         mutated = true
         f.bot.entities[2].position.x = 7
       }
