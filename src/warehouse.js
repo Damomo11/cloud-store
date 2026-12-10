@@ -5779,6 +5779,12 @@ class Warehouse {
     return error
   }
 
+  containerApproachCheckPosition (position, approach, ignoreFeetHeight) {
+    return ignoreFeetHeight
+      ? new Vec3(position.x, approach.position.y, position.z)
+      : position
+  }
+
   async gotoForContainer (chest) {
     const excluded = new Set()
     let movementError = null
@@ -5810,6 +5816,7 @@ class Warehouse {
 
   async gotoContainerApproach (chest, { excluded, usePlanned, onSelected }) {
     const origin = this.bot.entity.position
+    let cushionArrival = false
     const planned = usePlanned ? chest.approach : null
     const alreadyAtPlannedFeet = planned?.status === 'ready' && planned.position && !this.bot.vehicle &&
       !containerApproach.navigationActive(this) &&
@@ -5846,20 +5853,26 @@ class Warehouse {
         error.cancelReason = travel?.cancelReason || null
         throw error
       }
+      cushionArrival = travel?.outcome === 'arrived' && travel?.fallbackPath !== true
     }
+    const current = this.bot.entity.position
+    const validationPosition = this.containerApproachCheckPosition(current, approach, cushionArrival)
     // A cushion's two-block arrival radius is NOT success for a container.
-    // Finish at the selected feet goal and verify the actual landing's gaze.
-    approach = containerApproach.validateContainerApproach(this, chest, approach)
+    // Cushion dismounts can briefly retain their 0.25-block seat height. Ignore
+    // only that Y offset here; horizontal residual movement remains required.
+    approach = containerApproach.validateContainerApproach(this, chest, approach, { fromPosition: validationPosition })
     if (approach.status !== 'ready') throw this.containerApproachError(approach)
     if (approach.distance > 0.15) {
       if (!this.bot.pathfinder) throw this.containerApproachError({ status: 'unknown', reason: 'pathfinder_unavailable' })
       await this.gotoWithMovements(approach.goal, `container stand ${this.describePosition(approach.position)}`)
     }
-    const current = this.bot.entity.position
-    if (current.distanceTo(approach.position) > 0.75) throw this.containerApproachError({ status: 'unreachable', reason: 'planned_stand_not_reached' })
-    const arrived = containerApproach.resolveContainerApproach(this, chest, { fromPosition: current, currentOnly: true })
-    this.traceContainerApproach(chest, arrived, current)
+    const landed = this.bot.entity.position
+    const arrivalPosition = this.containerApproachCheckPosition(landed, approach, cushionArrival)
+    if (arrivalPosition.distanceTo(approach.position) > 0.75) throw this.containerApproachError({ status: 'unreachable', reason: 'planned_stand_not_reached' })
+    const arrived = containerApproach.resolveContainerApproach(this, chest, { fromPosition: arrivalPosition, currentOnly: true })
+    this.traceContainerApproach(chest, arrived, landed)
     if (arrived.status !== 'ready') throw this.containerApproachError(arrived)
+    if (cushionArrival) arrived.cushionArrival = true
     return arrived
   }
 
@@ -6102,9 +6115,11 @@ class Warehouse {
   async openContainerBlock (block, timeoutMs = this.timeoutForOpenAttempt(0), approach = null) {
     const chest = { x: block.position.x, y: block.position.y, z: block.position.z, blockName: block.name }
     const current = this.bot.entity.position
+    const ignoreFeetHeight = approach?.cushionArrival === true
+    const validationPosition = this.containerApproachCheckPosition(current, approach, ignoreFeetHeight)
     const checked = approach
-      ? containerApproach.validateContainerApproach(this, chest, approach, { fromPosition: current })
-      : containerApproach.resolveContainerApproach(this, chest, { fromPosition: current, currentOnly: true })
+      ? containerApproach.validateContainerApproach(this, chest, approach, { fromPosition: validationPosition })
+      : containerApproach.resolveContainerApproach(this, chest, { fromPosition: validationPosition, currentOnly: true })
     if (checked.status !== 'ready') throw this.containerApproachError(checked)
     const clickPosition = checked.click.blockPosition
     const candidates = this.getContainerOpenCandidates(block).filter(candidate => candidate.position.equals(clickPosition))
@@ -6119,7 +6134,8 @@ class Warehouse {
         await this.lookAtBlock(candidate)
         this.ensureSafeHandForContainerOpen()
         const ready = containerApproach.validateContainerApproach(this, chest, checked)
-        const actual = containerApproach.resolveContainerApproach(this, chest, { fromPosition: this.bot.entity.position, currentOnly: true })
+        const actualPosition = this.containerApproachCheckPosition(this.bot.entity.position, approach, ignoreFeetHeight)
+        const actual = containerApproach.resolveContainerApproach(this, chest, { fromPosition: actualPosition, currentOnly: true })
         if (ready.status !== 'ready') throw this.containerApproachError(ready)
         if (actual.status !== 'ready' || !actual.click.blockPosition.equals(clickPosition) || !actual.click.face.equals(direction) || actual.click.point.distanceTo(checked.click.point) > 0.02) {
           throw this.containerApproachError({ status: 'unreachable', reason: 'click_position_changed' })
