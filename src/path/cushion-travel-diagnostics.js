@@ -109,6 +109,7 @@ class CushionTravelDiagnostics {
           distanceToTarget <= currentTargetDistance - progressEpsilon
         const leaseExpired = Boolean(
           lease &&
+          !lease.sticky &&
           Number.isFinite(Number(lease.expiresAt)) &&
           currentTime !== null &&
           Number(lease.expiresAt) <= currentTime
@@ -138,6 +139,7 @@ class CushionTravelDiagnostics {
           visited: isVisited,
           leaseOwner: lease?.ownerId || null,
           leaseExpiresAt: lease?.expiresAt ?? null,
+          leaseSticky: Boolean(lease?.sticky),
           leaseExpired,
           reason
         })
@@ -168,7 +170,10 @@ class CushionTravelDiagnostics {
         },
         expiresAt: Number.isFinite(Number(lease.expiresAt)) ? Number(lease.expiresAt) : null,
         remainingMs: Number.isFinite(Number(lease.expiresAt)) ? Math.max(0, Number(lease.expiresAt) - now) : null,
-        expired: Number.isFinite(Number(lease.expiresAt)) ? Number(lease.expiresAt) <= now : null
+        sticky: Boolean(lease.sticky),
+        expired: !lease.sticky && Number.isFinite(Number(lease.expiresAt))
+          ? Number(lease.expiresAt) <= now
+          : null
       }))
     } catch (error) {
       return { error: error?.message || String(error), leases: [] }
