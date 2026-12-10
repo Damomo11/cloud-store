@@ -47,6 +47,28 @@ test('the exact six-block boundary is accepted while invalid dimensions and coor
   assert.equal(chosen.distance, 6)
 })
 
+test('candidate selection can use hitbox distance instead of center distance', () => {
+  let receivedCurrent = null
+  const chosen = planCushionHop({
+    entities: {
+      1: { id: 1, name: 'cushion', position: { x: 6, y: 64, z: 0 } }
+    },
+    current: { x: 0, y: 64, z: 0 },
+    target: { x: 20, y: 64, z: 0 },
+    dimension: 'overworld',
+    radius: 5.2,
+    distanceToEntity: (entity, current) => {
+      receivedCurrent = current
+      return entity.position.x - current.x - 0.8
+    }
+  })
+
+  assert.equal(chosen.entity.id, 1)
+  assert.equal(chosen.distance, 6)
+  assert.ok(Math.abs(chosen.interactionDistance - 5.2) < 1e-9)
+  assert.deepEqual(receivedCurrent, { x: 0, y: 64, z: 0 })
+})
+
 test('visited coordinates and unavailable leases are excluded before scoring', () => {
   const visited = new Set(['overworld|5.00|64.00|0.00'])
   const chosen = planCushionHop({
