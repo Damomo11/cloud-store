@@ -85,6 +85,9 @@ class CushionTravelController {
     this.lateMountGraceMs = finiteRange(settings.lateMountGraceMs, 1000, 1, 60000)
     this.dismountTimeoutMs = finiteRange(settings.dismountTimeoutMs, 800, 1, 60000)
     this.dismountAttempts = Math.floor(finiteRange(settings.dismountAttempts, 2, 1, 2))
+    this.dismountFallbacks = Array.isArray(settings.dismountFallbacks)
+      ? settings.dismountFallbacks.filter(method => method === 'jump' || method === 'interact')
+      : []
     this.maxHops = Math.floor(finiteRange(settings.maxHops, 128, 1, 128))
     this.progressEpsilon = finiteRange(settings.progressEpsilon, 0.05, 0, 6)
     this.pacer = new CushionClickPacer({
@@ -1009,6 +1012,25 @@ class CushionTravelController {
     if (cleanupError) throw cleanupError
   }
 
+  sendPlayerInput (inputs) {
+    try {
+      this.bot._client?.write?.('player_input', { inputs })
+    } catch {}
+  }
+
+  async waitForDismountAction (state, action, label, timeoutMs) {
+    const wait = this.createDismountWait(state)
+    let result = 'timeout'
+    try {
+      action()
+      result = await wait.promise
+      this.debug(state, `${label}_wait_result`, { result, timeoutMs })
+    } finally {
+      wait.cancel()
+    }
+    return result
+  }
+
   async dismountWithShift (state) {
     for (let attempt = 0; attempt < this.dismountAttempts; attempt++) {
       if (!this.bot.vehicle) {
@@ -1024,18 +1046,23 @@ class CushionTravelController {
       const wait = this.createDismountWait(state)
       let result
       let controlError = null
+      let inputTicker = null
       try {
         this.bot.setControlState?.('sneak', true)
         this.debug(state, 'sneak_enabled', { attempt: attempt + 1, control: 'sneak', enabled: true })
+        this.sendPlayerInput({ shift: true })
+        inputTicker = setInterval(() => this.sendPlayerInput({ shift: true }), 50)
         result = await wait.promise
         this.debug(state, 'dismount_wait_result', { attempt: attempt + 1, result })
       } catch (error) {
         controlError = cushionError('CUSHION_DISMOUNT_FAILED', `cushion Shift dismount failed: ${error?.message || error}`, error)
         this.debugError(state, 'sneak_enable_error', error, { attempt: attempt + 1 })
       } finally {
+        if (inputTicker) clearInterval(inputTicker)
         wait.cancel()
         try {
           this.bot.setControlState?.('sneak', false)
+          this.sendPlayerInput({ shift: false })
           this.debug(state, 'sneak_disabled', { attempt: attempt + 1, control: 'sneak', enabled: false })
         } catch (error) {
           this.debugError(state, 'sneak_disable_error', error, { attempt: attempt + 1 })
@@ -1051,6 +1078,52 @@ class CushionTravelController {
         return true
       }
     }
+
+    for (const method of this.dismountFallbacks) {
+      if (!this.bot.vehicle) {
+        this.debug(state, 'dismount_confirmed', { attempt: `fallback:${method}`, alreadyDismounted: true })
+        return true
+      }
+      this.debug(state, 'dismount_fallback_attempt', {
+        method,
+        timeoutMs: Math.max(1000, this.dismountTimeoutMs),
+        vehicle: this.vehicleSnapshot()
+      })
+      if (method === 'jump') {
+        let actionError = null
+        const result = await this.waitForDismountAction(state, () => {
+          try {
+            this.bot.dismount?.()
+            this.sendPlayerInput({ jump: true })
+          } catch (error) {
+            actionError = error
+          }
+        }, 'dismount_jump', Math.max(1000, this.dismountTimeoutMs))
+        if (actionError) this.debugError(state, 'dismount_jump_error', actionError)
+        if (result === 'dismounted') {
+          this.debug(state, 'dismount_confirmed', { attempt: 'fallback:jump', vehicle: this.vehicleSnapshot() })
+          return true
+        }
+      } else if (method === 'interact') {
+        const vehicle = this.bot.vehicle
+        if (!vehicle) return true
+        let actionError = null
+        const result = await this.waitForDismountAction(state, () => {
+          try {
+            if (typeof this.bot.activateEntity === 'function') this.bot.activateEntity(vehicle)
+            else if (typeof this.bot.useOn === 'function') this.bot.useOn(vehicle)
+          } catch (error) {
+            actionError = error
+          }
+        }, 'dismount_interact', Math.max(1000, this.dismountTimeoutMs))
+        if (actionError) this.debugError(state, 'dismount_interact_error', actionError)
+        if (result === 'dismounted') {
+          this.debug(state, 'dismount_confirmed', { attempt: 'fallback:interact', vehicle: this.vehicleSnapshot() })
+          return true
+        }
+      }
+    }
+
     const error = cushionError('CUSHION_DISMOUNT_FAILED', 'cushion Shift dismount was not confirmed')
     this.debugError(state, 'dismount_failed', error, { vehicle: this.vehicleSnapshot() })
     throw error

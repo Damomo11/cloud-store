@@ -111,6 +111,8 @@ const DEFAULT_CONFIG = {
       lateMountGraceMs: 1000,
       dismountTimeoutMs: 800,
       dismountAttempts: 2,
+      // Shift 未获服务器确认时，依次尝试的下车方式：jump / interact。
+      dismountFallbacks: [],
       maxHops: 128,
       progressEpsilon: 0.05
     }

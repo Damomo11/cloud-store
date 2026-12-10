@@ -29,6 +29,33 @@ test('a confirmed cushion hop cancels old path control, clicks once, and Shift-d
   assert.ok(f.controls.some(([state, enabled]) => state === 'sneak' && enabled === false))
 })
 
+test('a jump fallback dismounts when Shift is not confirmed by the server', async () => {
+  const f = createControllerFixture({
+    dismountTimeoutMs: 5,
+    dismountAttempts: 1,
+    dismountFallbacks: ['jump']
+  })
+  f.bot.setControlState = (state, enabled) => {
+    f.controls.push([state, enabled])
+    f.bot.controlState[state] = enabled
+  }
+  let jumpDismounts = 0
+  f.bot.dismount = () => {
+    jumpDismounts++
+    f.bot.vehicle = null
+    f.bot.emit('dismount')
+  }
+
+  const result = await f.controller.approach({
+    target: { x: 4, y: 64, z: 0 },
+    maxHops: 1
+  })
+
+  assert.equal(result.dismounted, true)
+  assert.equal(f.bot.vehicle, null)
+  assert.equal(jumpDismounts, 1)
+})
+
 test('cushion lookAt uses a Mineflayer-compatible Vec3 before clicking', async () => {
   const f = createControllerFixture()
   let lookedAt = null
