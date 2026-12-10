@@ -17,10 +17,10 @@ function fakeClock (start = 1000) {
   return clock
 }
 
-test('cushion clicks are spaced by at least 50ms', async () => {
+test('cushion clicks are spaced by at least 67ms (15 TPS)', async () => {
   const clock = fakeClock()
   const pacer = new CushionClickPacer({
-    intervalMs: 50,
+    intervalMs: 67,
     now: clock.now,
     sleep: clock.sleep
   })
@@ -30,9 +30,14 @@ test('cushion clicks are spaced by at least 50ms', async () => {
   await pacer.run(() => sentAt.push(clock.value))
   await pacer.run(() => sentAt.push(clock.value))
 
-  assert.equal(pacer.intervalMs, 50)
-  assert.deepEqual(clock.sleeps, [50, 50])
-  assert.deepEqual(sentAt, [1000, 1050, 1100])
+  assert.equal(pacer.intervalMs, 67)
+  assert.deepEqual(clock.sleeps, [67, 67])
+  assert.deepEqual(sentAt, [1000, 1067, 1134])
+})
+
+test('legacy 20 TPS configuration is clamped to 15 TPS', () => {
+  const pacer = new CushionClickPacer({ intervalMs: 50 })
+  assert.equal(pacer.intervalMs, 67)
 })
 
 test('a rejected click still consumes the rate-limit slot', async () => {
@@ -94,9 +99,9 @@ test('concurrent callers are serialized without sharing another bot state', asyn
 })
 
 test('invalid intervals fall back to the enforced minimum', () => {
-  assert.equal(new CushionClickPacer({ intervalMs: Number.NaN }).intervalMs, 50)
-  assert.equal(new CushionClickPacer({ intervalMs: -1 }).intervalMs, 50)
-  assert.equal(new CushionClickPacer({ intervalMs: Number.POSITIVE_INFINITY }).intervalMs, 50)
+  assert.equal(new CushionClickPacer({ intervalMs: Number.NaN }).intervalMs, 67)
+  assert.equal(new CushionClickPacer({ intervalMs: -1 }).intervalMs, 67)
+  assert.equal(new CushionClickPacer({ intervalMs: Number.POSITIVE_INFINITY }).intervalMs, 67)
   assert.equal(new CushionClickPacer({ intervalMs: 1500 }).intervalMs, 1500)
 })
 
