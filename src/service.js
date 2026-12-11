@@ -5209,10 +5209,28 @@ class CloudStoreService {
     const allocations = []
     let wholeCoverage = 0
     const byJob = new Map()
+    const resourceSelectors = new Map()
+    const resourceJobs = new Map()
+    const selectorKeyOf = job => `${job.ownerIndex}|${job.request.itemKey ? `key:${job.request.itemKey}` : `id:${job.request.itemId}`}`
     for (const action of selected) {
       const group = byJob.get(action.jobId) || []
       group.push(action)
       byJob.set(action.jobId, group)
+      const selectors = resourceSelectors.get(action.resource) || new Set()
+      selectors.add(selectorKeyOf(action.job))
+      resourceSelectors.set(action.resource, selectors)
+      const jobs = resourceJobs.get(action.resource) || new Set()
+      jobs.add(action.job)
+      resourceJobs.set(action.resource, jobs)
+    }
+    const isContestedByUnfilledOther = (resource, currentJob) => {
+      const currentKey = selectorKeyOf(currentJob)
+      const jobs = resourceJobs.get(resource)
+      if (!jobs || jobs.size <= 1) return false
+      for (const other of jobs) {
+        if (selectorKeyOf(other) !== currentKey && remaining[other.requestIndex] > 0) return true
+      }
+      return false
     }
     const available = action => Math.min(budgets.get(action.resource) || 0,
       action.source.slots.reduce((sum, slot) => sum + Math.min(slot.count, physical.get(slot.resource) || 0), 0))
@@ -5247,7 +5265,38 @@ class CloudStoreService {
         ...(action.kind === 'extract' ? { boxCount: units } : { amount: units }) }] }
       allocations.push(...this.withWithdrawOwner([allocation], job.owner))
     }
-    for (const job of context.jobs) {
+    // 按 (ownerIndex, selector) 分组，同物品保留原始 requestIndex 顺序；
+    // 同仓内优先处理依赖跨物品共享盒且单盒补缺增益更高的稀缺物品，避免前序有替代源的物品抢走混装盒。
+    const jobGroups = new Map()
+    context.jobs.forEach((job, index) => {
+      const pool = byJob.get(job.id) || []
+      const uncontested = new Map()
+      const contested = []
+      for (const action of pool) {
+        if ((resourceSelectors.get(action.resource)?.size || 0) <= 1) {
+          const entry = uncontested.get(action.resource) || { units: 0, perBox: action.perBox }
+          entry.units += action.source.slots.reduce((sum, slot) => sum + Math.min(slot.count, physical.get(slot.resource) || 0), 0)
+          uncontested.set(action.resource, entry)
+        } else {
+          contested.push(action)
+        }
+      }
+      const uncontestedCapacity = [...uncontested].reduce((sum, [resource, entry]) =>
+        sum + Math.min(entry.units, budgets.get(resource) || 0) * entry.perBox, 0)
+      const shortfall = Math.max(0, Number(job.request.amount || 0) - uncontestedCapacity)
+      const contestedGain = shortfall > 0
+        ? Math.max(0, ...contested.map(action => Math.min(shortfall, action.perBox)))
+        : 0
+      const key = selectorKeyOf(job)
+      const group = jobGroups.get(key) || { ownerIndex: job.ownerIndex, maxGain: 0, firstIndex: index, jobs: [] }
+      group.maxGain = Math.max(group.maxGain, contestedGain)
+      group.jobs.push(job)
+      jobGroups.set(key, group)
+    })
+    const orderedJobs = [...jobGroups.values()]
+      .sort((a, b) => a.ownerIndex - b.ownerIndex || b.maxGain - a.maxGain || a.firstIndex - b.firstIndex)
+      .flatMap(group => group.jobs)
+    for (const job of orderedJobs) {
       const pool = byJob.get(job.id) || []
       const byDistance = (a, b) => Number(a.source.approach.distance || 0) - Number(b.source.approach.distance || 0) || a.id.localeCompare(b.id)
       const stages = job.request.looseOnly ? ['loose', 'extract'] : !job.quick || job.request.amount >= WHOLE_SHULKER_WITHDRAW_THRESHOLD
@@ -5286,6 +5335,8 @@ class CloudStoreService {
         const candidates = pool.filter(action => action.kind === kind &&
           (stage !== 'preferred' || (job.quick ? this.isFullSingleItemShulkerRow(action.row) : this.isSingleItemShulkerRow(action.row))))
         candidates.sort((a, b) => {
+          const contention = Number(isContestedByUnfilledOther(a.resource, job)) - Number(isContestedByUnfilledOther(b.resource, job))
+          if (contention) return contention
           if (kind === 'whole') return byDistance(a, b)
           const wanted = remaining[job.requestIndex]
           const enoughA = available(a) * a.perBox >= wanted
@@ -5390,10 +5441,28 @@ class CloudStoreService {
       })))
       const stockCoverage = this.sumWithdrawCoverageByKey(stockTarget.allocations)
       const plannedCoverage = this.sumWithdrawCoverageByKey(plan.allocations)
-      if ([...stockCoverage].some(([key, amount]) => amount > Number(plannedCoverage.get(key) || 0))) {
-        const reason = context.actions.some(action => action.source.approach?.status === 'unknown') || awaited
-          ? '开桶落脚点或路径尚未确认' : '没有可达的固定货源'
-        throw new Error(`${reason}，已停止取货；账面库存未扣减，请稍后重试。`)
+      const totalStock = [...stockCoverage.values()].reduce((sum, amount) => sum + amount, 0)
+      const totalPlanned = [...plannedCoverage.values()].reduce((sum, amount) => sum + amount, 0)
+      const gappedKeys = new Set([...stockCoverage].filter(([key, amount]) => amount > Number(plannedCoverage.get(key) || 0)).map(([key]) => key))
+      if (gappedKeys.size > 0) {
+        const gappedActions = context.actions.filter(action => gappedKeys.has(this.withdrawCoverageKey(action.job.request)))
+        const gappedChestIds = new Set(gappedActions.map(action => action.source.chestId))
+        const gappedOverrides = [...overrides.entries()]
+          .filter(([key]) => gappedChestIds.has(key.split('|')[0]))
+          .map(([, approach]) => approach)
+        const hasUnknown = gappedActions.some(action => action.source.approach?.status === 'unknown') ||
+          gappedOverrides.some(approach => approach?.status === 'unknown')
+        const hasNonReady = hasUnknown ||
+          gappedActions.some(action => action.source.approach?.status !== 'ready') ||
+          gappedOverrides.some(approach => approach?.status !== 'ready')
+        if (totalPlanned < totalStock || hasNonReady) {
+          const reason = hasUnknown
+            ? '开桶落脚点或路径尚未确认'
+            : hasNonReady
+              ? '没有可达的固定货源'
+              : '混装潜影盒或固定货源规划冲突'
+          throw new Error(`${reason}，已停止取货；账面库存未扣减，请稍后重试。`)
+        }
       }
       plan.sourceSnapshot = context.signature
       return plan
