@@ -104,15 +104,20 @@ const DEFAULT_CONFIG = {
   },
   travel: {
     cushion: {
+      enabled: true,
       leaseTtlMs: 5000,
-      clickIntervalMs: 200,
+      clickIntervalMs: 50,
       mountTimeoutMs: 1500,
       landingTimeoutMs: 500,
       lateMountGraceMs: 1000,
       dismountTimeoutMs: 800,
       dismountAttempts: 2,
+      // Shift 未获服务器确认时，依次尝试的下车方式：jump / interact。
+      dismountFallbacks: [],
       maxHops: 128,
-      progressEpsilon: 0.05
+      progressEpsilon: 0.05,
+      // 按机器人与坐垫碰撞箱的最近距离判定；5.2 对应中心距离约 6 格。
+      interactionRange: 5.2
     }
   },
   debug: true,

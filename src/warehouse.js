@@ -33,7 +33,7 @@ class Warehouse {
     this.cushionLeaseRegistry = cushionLeaseRegistry || new CushionLeaseRegistry({
       ttlMs: config.travel?.cushion?.leaseTtlMs
     })
-    this.cushionMovementEnabled = false
+    this.cushionMovementEnabled = config.travel?.cushion?.enabled !== false
     this.cushionTravelDebugEnabled = false
     this.cushionTravel = null
     this.cushionLogWriter = typeof cushionLogWriter === 'function' ? cushionLogWriter : line => console.log(line)
@@ -3350,7 +3350,7 @@ class Warehouse {
               }
             }
             if (!returned) {
-              const recoverableBox = liveSourceBox()
+              const recoverableBox = repackState ? liveSourceBox() : this.findInventoryItemByKey(sourceKey)
               try {
                 await this.returnShulkerToChest(chest, recoverableBox, { lease, ownerUuid: allocation.ownerUuid })
               } catch (returnError) {
@@ -3818,9 +3818,9 @@ class Warehouse {
       ? (expectedItemKey && this.findInventoryItemByKey(expectedItemKey)) || this.findAnyInventoryShulker()
       : this.bot.inventory.items().find(item => item.slot === sourceSlot && item.count === 1 &&
         this.catalog.fromPrismarineItem(item).itemKey === expectedItemKey)
+    await this.clearCursorBeforeClick(sourceSlot, expectedItemKey)
     const box = findBox()
     if (!box) throw new Error('背包中找不到可快捷打开的潜影盒。')
-    await this.clearCursorBeforeClick()
     const normalized = this.catalog.fromPrismarineItem(box)
     this.debug(`quick shulker click ${normalized.displayName || normalized.itemId} key=${normalized.itemKey.slice(-6)} slot=${box.slot}`)
 
@@ -3839,32 +3839,47 @@ class Warehouse {
         return window
       }
       // 手势没被服务器识别时，右键会把盒子拿到光标上；点回原格放回后重试
-      if (this.bot.inventory?.selectedItem) {
+      if (attempt < 2) {
         this.trace('decision', 'shulker_click_no_window_return_box', {
           sourceBox: { key: normalized.itemKey, keyTail: shortKey(normalized.itemKey), slot: box.slot },
           attempt,
-          decision: '右键后没有收到潜影盒窗口，盒子可能停在光标上，先放回原格再重试'
+          decision: '未收到开盒窗口，先核对服务端光标与源盒，再有限重试'
         })
-        await this.bot.clickWindow(box.slot, 0, 0)
-        await sleep(Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250)))
+        await this.clearCursorBeforeClick(box.slot, normalized.itemKey)
       }
       if (attempt < 2) await sleep(250)
     }
     throw new Error('在背包内右键潜影盒后，没有收到潜影盒窗口。')
   }
 
-  async clearCursorBeforeClick () {
+  async clearCursorBeforeClick (sourceSlot = null, expectedItemKey = '') {
+    const confirmed = createConfirmedWindowClicker(this.bot, this.catalog, this.config,
+      (event, details) => this.trace('open', event, details))
+    if (confirmed) {
+      const answer = await confirmed.reread(this.bot.inventory)
+      if (!answer.responded) {
+        const error = new Error('快捷开盒前未收到服务端背包与光标快照，已停止操作。')
+        error.uncertainTransfer = true
+        throw error
+      }
+    }
     const cursor = this.bot.inventory?.selectedItem
     if (!cursor) return
     const slots = this.bot.inventory.slots || []
-    const emptySlot = slots.findIndex((item, slot) => slot >= 9 && slot < 45 && !item)
+    const restoreSource = Number.isInteger(sourceSlot) && sourceSlot >= 9 && sourceSlot < 45 &&
+      !slots[sourceSlot] && cursor.count === 1 && this.catalog.fromPrismarineItem(cursor).itemKey === expectedItemKey
+    const emptySlot = restoreSource ? sourceSlot : slots.findIndex((item, slot) => slot >= 9 && slot < 45 && !item)
     if (emptySlot < 0) throw new Error('光标上残留物品且背包没有空位，无法快捷打开潜影盒。')
     this.trace('decision', 'shulker_click_cursor_clear', {
       cursorItem: { name: cursor.name || cursor.itemId || 'unknown', slot: emptySlot },
       decision: '点击盒子前光标不为空，先把光标物品放回背包空格'
     })
-    await this.bot.clickWindow(emptySlot, 0, 0)
-    await sleep(Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250)))
+    if (confirmed) {
+      await confirmed(this.bot.inventory, emptySlot, 0, 0, () => this.assertConnectionHealthy())
+    } else {
+      await this.bot.clickWindow(emptySlot, 0, 0)
+      await sleep(Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250)))
+    }
   }
 
   // 快捷开盒取物后的 NBT 校验失败，先别急着报错：关闭所有容器，重新打开该盒，
@@ -5779,6 +5794,12 @@ class Warehouse {
     return error
   }
 
+  containerApproachCheckPosition (position, approach, ignoreFeetHeight) {
+    return ignoreFeetHeight
+      ? new Vec3(position.x, approach.position.y, position.z)
+      : position
+  }
+
   async gotoForContainer (chest) {
     const excluded = new Set()
     let movementError = null
@@ -5810,6 +5831,7 @@ class Warehouse {
 
   async gotoContainerApproach (chest, { excluded, usePlanned, onSelected }) {
     const origin = this.bot.entity.position
+    let cushionArrival = false
     const planned = usePlanned ? chest.approach : null
     const alreadyAtPlannedFeet = planned?.status === 'ready' && planned.position && !this.bot.vehicle &&
       !containerApproach.navigationActive(this) &&
@@ -5846,20 +5868,26 @@ class Warehouse {
         error.cancelReason = travel?.cancelReason || null
         throw error
       }
+      cushionArrival = travel?.outcome === 'arrived' && travel?.fallbackPath !== true
     }
+    const current = this.bot.entity.position
+    const validationPosition = this.containerApproachCheckPosition(current, approach, cushionArrival)
     // A cushion's two-block arrival radius is NOT success for a container.
-    // Finish at the selected feet goal and verify the actual landing's gaze.
-    approach = containerApproach.validateContainerApproach(this, chest, approach)
+    // Cushion dismounts can briefly retain their 0.25-block seat height. Ignore
+    // only that Y offset here; horizontal residual movement remains required.
+    approach = containerApproach.validateContainerApproach(this, chest, approach, { fromPosition: validationPosition })
     if (approach.status !== 'ready') throw this.containerApproachError(approach)
     if (approach.distance > 0.15) {
       if (!this.bot.pathfinder) throw this.containerApproachError({ status: 'unknown', reason: 'pathfinder_unavailable' })
       await this.gotoWithMovements(approach.goal, `container stand ${this.describePosition(approach.position)}`)
     }
-    const current = this.bot.entity.position
-    if (current.distanceTo(approach.position) > 0.75) throw this.containerApproachError({ status: 'unreachable', reason: 'planned_stand_not_reached' })
-    const arrived = containerApproach.resolveContainerApproach(this, chest, { fromPosition: current, currentOnly: true })
-    this.traceContainerApproach(chest, arrived, current)
+    const landed = this.bot.entity.position
+    const arrivalPosition = this.containerApproachCheckPosition(landed, approach, cushionArrival)
+    if (arrivalPosition.distanceTo(approach.position) > 0.75) throw this.containerApproachError({ status: 'unreachable', reason: 'planned_stand_not_reached' })
+    const arrived = containerApproach.resolveContainerApproach(this, chest, { fromPosition: arrivalPosition, currentOnly: true })
+    this.traceContainerApproach(chest, arrived, landed)
     if (arrived.status !== 'ready') throw this.containerApproachError(arrived)
+    if (cushionArrival) arrived.cushionArrival = true
     return arrived
   }
 
@@ -6102,9 +6130,11 @@ class Warehouse {
   async openContainerBlock (block, timeoutMs = this.timeoutForOpenAttempt(0), approach = null) {
     const chest = { x: block.position.x, y: block.position.y, z: block.position.z, blockName: block.name }
     const current = this.bot.entity.position
+    const ignoreFeetHeight = approach?.cushionArrival === true
+    const validationPosition = this.containerApproachCheckPosition(current, approach, ignoreFeetHeight)
     const checked = approach
-      ? containerApproach.validateContainerApproach(this, chest, approach, { fromPosition: current })
-      : containerApproach.resolveContainerApproach(this, chest, { fromPosition: current, currentOnly: true })
+      ? containerApproach.validateContainerApproach(this, chest, approach, { fromPosition: validationPosition })
+      : containerApproach.resolveContainerApproach(this, chest, { fromPosition: validationPosition, currentOnly: true })
     if (checked.status !== 'ready') throw this.containerApproachError(checked)
     const clickPosition = checked.click.blockPosition
     const candidates = this.getContainerOpenCandidates(block).filter(candidate => candidate.position.equals(clickPosition))
@@ -6119,7 +6149,8 @@ class Warehouse {
         await this.lookAtBlock(candidate)
         this.ensureSafeHandForContainerOpen()
         const ready = containerApproach.validateContainerApproach(this, chest, checked)
-        const actual = containerApproach.resolveContainerApproach(this, chest, { fromPosition: this.bot.entity.position, currentOnly: true })
+        const actualPosition = this.containerApproachCheckPosition(this.bot.entity.position, approach, ignoreFeetHeight)
+        const actual = containerApproach.resolveContainerApproach(this, chest, { fromPosition: actualPosition, currentOnly: true })
         if (ready.status !== 'ready') throw this.containerApproachError(ready)
         if (actual.status !== 'ready' || !actual.click.blockPosition.equals(clickPosition) || !actual.click.face.equals(direction) || actual.click.point.distanceTo(checked.click.point) > 0.02) {
           throw this.containerApproachError({ status: 'unreachable', reason: 'click_position_changed' })

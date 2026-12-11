@@ -34,7 +34,8 @@ function planCushionHop ({
   radius = 6,
   progressEpsilon = 0.05,
   visited = new Set(),
-  isAvailable = () => true
+  isAvailable = () => true,
+  distanceToEntity = null
 } = {}) {
   if (!isFinitePosition(current) || !isFinitePosition(target)) return null
 
@@ -60,11 +61,14 @@ function planCushionHop ({
     if (visited?.has?.(key) || !isAvailable(key)) continue
 
     const distance = distanceBetween(current, position)
+    const interactionDistance = typeof distanceToEntity === 'function'
+      ? Number(distanceToEntity(entity, current))
+      : distance
     const targetDistance = distanceBetween(position, target)
-    if (distance > maxRadius) continue
+    if (!Number.isFinite(interactionDistance) || interactionDistance > maxRadius) continue
     if (targetDistance > currentTargetDistance - minProgress) continue
 
-    candidates.push({ entity, key, position, distance, targetDistance })
+    candidates.push({ entity, key, position, distance, interactionDistance, targetDistance })
   }
 
   candidates.sort((a, b) =>

@@ -2,12 +2,14 @@
 
 const { sleep: defaultSleep } = require('../utils')
 
+const MIN_CLICK_INTERVAL_MS = 50
+
 class CushionClickPacer {
-  constructor ({ intervalMs = 200, now = Date.now, sleep = defaultSleep } = {}) {
+  constructor ({ intervalMs = MIN_CLICK_INTERVAL_MS, now = Date.now, sleep = defaultSleep } = {}) {
     const configured = Number(intervalMs)
     this.intervalMs = Number.isFinite(configured)
-      ? Math.max(200, configured)
-      : 200
+      ? Math.max(MIN_CLICK_INTERVAL_MS, configured)
+      : MIN_CLICK_INTERVAL_MS
     this.now = now
     this.sleep = sleep
     this.lastClickAt = null

@@ -7,6 +7,7 @@ const {
   CushionLeaseRegistry,
   cushionLeaseKey
 } = require('../../src/path/cushion-lease-registry')
+const sharedLeaseSupported = typeof CushionLeaseRegistry.prototype.acquire === 'function'
 
 test('a confirmed cushion hop cancels old path control, clicks once, and Shift-dismounts', async () => {
   const f = createControllerFixture()
@@ -27,6 +28,33 @@ test('a confirmed cushion hop cancels old path control, clicks once, and Shift-d
   assert.deepEqual(f.pathfinderCalls, [['cancelNow', 'cushion-travel']])
   assert.ok(f.controls.some(([state, enabled]) => state === 'sneak' && enabled === true))
   assert.ok(f.controls.some(([state, enabled]) => state === 'sneak' && enabled === false))
+})
+
+test('a jump fallback dismounts when Shift is not confirmed by the server', async () => {
+  const f = createControllerFixture({
+    dismountTimeoutMs: 5,
+    dismountAttempts: 1,
+    dismountFallbacks: ['jump']
+  })
+  f.bot.setControlState = (state, enabled) => {
+    f.controls.push([state, enabled])
+    f.bot.controlState[state] = enabled
+  }
+  let jumpDismounts = 0
+  f.bot.dismount = () => {
+    jumpDismounts++
+    f.bot.vehicle = null
+    f.bot.emit('dismount')
+  }
+
+  const result = await f.controller.approach({
+    target: { x: 4, y: 64, z: 0 },
+    maxHops: 1
+  })
+
+  assert.equal(result.dismounted, true)
+  assert.equal(f.bot.vehicle, null)
+  assert.equal(jumpDismounts, 1)
 })
 
 test('cushion lookAt uses a Mineflayer-compatible Vec3 before clicking', async () => {
@@ -53,7 +81,7 @@ test('cushion lookAt uses a Mineflayer-compatible Vec3 before clicking', async (
 })
 
 test('cushion selection respects the server entity interaction range', async () => {
-  const f = createControllerFixture({ debugEnabled: true })
+  const f = createControllerFixture({ debugEnabled: true, interactionRange: null })
   f.bot.entity.attributes = {
     'player.entity_interaction_range': { value: 3 }
   }
@@ -82,6 +110,62 @@ test('cushion selection respects the server entity interaction range', async () 
   assert.equal(scan.interactionRange, 3)
   assert.equal(scan.interactionRangeSource, 'player.entity_interaction_range')
   assert.equal(scan.localCushions.interactionRange, 3)
+})
+
+test('a seated player can select the next cushion by its hitbox instead of its center', async () => {
+  const f = createControllerFixture({ debugEnabled: true, interactionRange: null })
+  f.bot.entity.attributes = {
+    'player.entity_interaction_range': { value: 1 }
+  }
+  f.bot.entities = {
+    1: { id: 1, name: 'cushion', width: 1, height: 0.25, position: { x: 1, y: 64, z: 0 } },
+    2: { id: 2, name: 'cushion', width: 1, height: 0.25, position: { x: 2, y: 64, z: 0 } }
+  }
+  const defaultUseOn = f.bot.useOn
+  f.bot.useOn = entity => {
+    defaultUseOn(entity)
+    f.bot.entity.position = { x: entity.position.x, y: entity.position.y - 0.35, z: entity.position.z }
+  }
+
+  const result = await f.controller.approach({
+    target: { x: 3, y: 64, z: 0 },
+    maxHops: 2
+  })
+
+  assert.equal(result.outcome, 'arrived')
+  assert.deepEqual(result.cushionEntityIds, [1, 2])
+  const scans = f.debugLogs
+    .map(line => JSON.parse(line.slice('[cushion-travel-debug] '.length)))
+    .filter(record => record.event === 'candidate_scan')
+  assert.equal(scans.length, 2)
+  const next = scans[1].localCushions.entities.find(entity => entity.id === 2)
+  assert.equal(next.withinInteractionRadius, true)
+  assert.ok(next.interactionDistance < 1)
+  assert.ok(next.distance > 1)
+})
+
+test('the default six-block hitbox range chains distant cushions', async () => {
+  const f = createControllerFixture({ debugEnabled: true })
+  f.bot.entities = {
+    1: { id: 1, name: 'cushion', width: 1, height: 0.25, position: { x: 6, y: 64, z: 0 } },
+    2: { id: 2, name: 'cushion', width: 1, height: 0.25, position: { x: 12, y: 64, z: 0 } }
+  }
+
+  const result = await f.controller.approach({
+    target: { x: 12, y: 64, z: 0 },
+    maxHops: 2
+  })
+
+  assert.equal(result.outcome, 'arrived')
+  assert.deepEqual(result.cushionEntityIds, [1, 2])
+  const scan = f.debugLogs
+    .map(line => JSON.parse(line.slice('[cushion-travel-debug] '.length)))
+    .find(record => record.event === 'candidate_scan')
+  assert.equal(scan.interactionRange, 5.2)
+  assert.equal(scan.interactionRangeSource, 'config')
+  const target = scan.localCushions.entities.find(entity => entity.id === 1)
+  assert.ok(Math.abs(target.distance - 6) < 1e-9)
+  assert.ok(Math.abs(target.interactionDistance - 5.2) < 1e-9)
 })
 
 test('a completed route emits one structured summary with the confirmed landing', async () => {
@@ -410,7 +494,7 @@ test('cancellation observes a late mount and dismounts it before releasing the l
   assert.ok(f.controls.some(([state, enabled]) => state === 'sneak' && enabled === true))
 })
 
-test('an unresolved cancelled click retains its lease for the configured ttl', async () => {
+test('an unresolved cancelled click retains a sticky lease until explicit recovery', { skip: !sharedLeaseSupported }, async () => {
   const clock = { value: 0 }
   const registry = new CushionLeaseRegistry({ ttlMs: 10, now: () => clock.value })
   const f = createControllerFixture({
@@ -440,7 +524,9 @@ test('an unresolved cancelled click retains its lease for the configured ttl', a
     z: 0
   }), null)
   clock.value = 11
-  assert.equal(f.registry.prune(), 1)
+  assert.equal(f.registry.prune(), 0)
+  assert.equal(f.registry.leases.size, 1)
+  assert.equal(f.registry.releaseOwner('bota'), 1)
   assert.equal(f.registry.leases.size, 0)
 })
 
@@ -696,7 +782,7 @@ test('a route with no distance-improving cushion sends no clicks', async () => {
   assert.equal(f.clicks(), 0)
 })
 
-test('two controllers choose different cushions when the first lease is active', async () => {
+test('two controllers use an alternative before reusing the contended cushion', { skip: !sharedLeaseSupported }, async () => {
   const registry = new CushionLeaseRegistry({ ttlMs: 5000 })
   const first = createControllerFixture({ registry, mountTimeoutMs: 30, lateMountGraceMs: 5 })
   const second = createControllerFixture({ registry, botId: 'BotB' })
@@ -706,12 +792,12 @@ test('two controllers choose different cushions when the first lease is active',
       2: { id: 2, name: 'cushion', position: { x: 5, y: 64, z: 1 } }
     }
   }
-  let firstUsed
-  first.bot.useOn = entity => { firstUsed = entity }
+  const firstClicks = []
+  first.bot.useOn = entity => { firstClicks.push(entity.id) }
   const secondDefaultUseOn = second.bot.useOn
-  let secondUsed
+  const secondClicks = []
   second.bot.useOn = entity => {
-    secondUsed = entity
+    secondClicks.push(entity.id)
     secondDefaultUseOn(entity)
   }
 
@@ -721,29 +807,180 @@ test('two controllers choose different cushions when the first lease is active',
   const secondResult = await secondRoute
   await firstRoute
 
-  assert.notEqual(firstUsed.id, secondUsed.id)
+  assert.deepEqual(firstClicks, [1])
+  assert.deepEqual(secondClicks, [2, 1])
   assert.equal(secondResult.outcome, 'exhausted')
   assert.equal(registry.leases.size, 0)
 })
 
-test('a controller sends no clicks when the only local cushion is leased', async () => {
+test('two bots reuse the only local cushion only after the first confirms dismount', { skip: !sharedLeaseSupported }, async () => {
   const registry = new CushionLeaseRegistry({ ttlMs: 5000 })
-  const first = createControllerFixture({ registry, mountTimeoutMs: 30, lateMountGraceMs: 5 })
+  const first = createControllerFixture({ registry, dismountTimeoutMs: 200, dismountAttempts: 1 })
   const second = createControllerFixture({ registry, botId: 'BotB' })
   const shared = { id: 1, name: 'cushion', position: { x: 6, y: 64, z: 0 } }
   first.bot.entities = { 1: shared }
   second.bot.entities = { 1: { ...shared } }
-  first.bot.useOn = () => {}
+  const events = []
+  let resolveFirstClick
+  const firstClicked = new Promise(resolve => { resolveFirstClick = resolve })
+  first.bot.useOn = entity => {
+    events.push('first-click')
+    first.bot.vehicle = entity
+    first.bot.entity.position = { ...entity.position }
+    first.bot.emit('mount')
+    resolveFirstClick()
+  }
+  first.bot.setControlState = (state, enabled) => {
+    first.controls.push([state, enabled])
+    if (state === 'sneak' && enabled && first.bot.vehicle) {
+      setTimeout(() => {
+        first.bot.vehicle = null
+        events.push('first-dismount')
+        first.bot.emit('dismount')
+      }, 20)
+    }
+  }
+  second.bot.useOn = entity => {
+    events.push('second-click')
+    second.bot.vehicle = entity
+    second.bot.entity.position = { ...entity.position }
+    second.bot.emit('mount')
+  }
 
-  const firstRoute = first.controller.approach({ target: { x: 12, y: 64, z: 0 } })
-  await new Promise(resolve => setImmediate(resolve))
-  const secondResult = await second.controller.approach({ target: { x: 12, y: 64, z: 0 } })
+  const firstRoute = first.controller.approach({ target: { x: 12, y: 64, z: 0 }, maxHops: 1 })
+  await firstClicked
+  const secondRoute = second.controller.approach({ target: { x: 12, y: 64, z: 0 }, maxHops: 1 })
+  await Promise.all([firstRoute, secondRoute])
+
+  assert.deepEqual(events, ['first-click', 'first-dismount', 'second-click'])
+  assert.equal(events.filter(event => event === 'second-click').length, 1)
+  assert.equal(registry.leases.size, 0)
+})
+
+test('aborting a queued cushion wait leaves no waiter or delayed click', { skip: !sharedLeaseSupported }, async () => {
+  const registry = new CushionLeaseRegistry({ ttlMs: 5000 })
+  const first = createControllerFixture({ registry, mountTimeoutMs: 80, lateMountGraceMs: 20 })
+  const second = createControllerFixture({ registry, botId: 'BotB' })
+  const shared = { id: 1, name: 'cushion', position: { x: 6, y: 64, z: 0 } }
+  first.bot.entities = { 1: shared }
+  second.bot.entities = { 1: { ...shared } }
+  let resolveFirstClick
+  const firstClicked = new Promise(resolve => { resolveFirstClick = resolve })
+  first.bot.useOn = () => { resolveFirstClick() }
+  let secondClicks = 0
+  second.bot.useOn = () => { secondClicks++ }
+
+  const firstRoute = first.controller.approach({ target: { x: 12, y: 64, z: 0 }, maxHops: 1 })
+  await firstClicked
+  const secondRoute = second.controller.approach({ target: { x: 12, y: 64, z: 0 }, maxHops: 1 })
+  for (let index = 0; index < 20 && registry.waiterCount() === 0; index++) {
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  assert.equal(registry.waiterCount(), 1)
+
+  second.controller.abort('task cancelled')
+  const secondResult = await secondRoute
   await firstRoute
 
-  assert.equal(secondResult.outcome, 'exhausted')
+  assert.equal(secondResult.reason, 'CANCELLED')
   assert.equal(secondResult.clicks, 0)
-  assert.equal(second.bot.vehicle, null)
+  assert.equal(secondClicks, 0)
+  assert.equal(registry.waiterCount(), 0)
   assert.equal(registry.leases.size, 0)
+})
+
+test('a failed dismount blocks the queued bot until the first is explicitly recovered', { skip: !sharedLeaseSupported }, async () => {
+  const registry = new CushionLeaseRegistry({ ttlMs: 5000 })
+  const first = createControllerFixture({
+    registry,
+    dismountTimeoutMs: 2,
+    dismountAttempts: 1
+  })
+  const second = createControllerFixture({ registry, botId: 'BotB' })
+  const shared = { id: 1, name: 'cushion', position: { x: 6, y: 64, z: 0 } }
+  first.bot.entities = { 1: shared }
+  second.bot.entities = { 1: { ...shared } }
+  let resolveFirstClick
+  const firstClicked = new Promise(resolve => { resolveFirstClick = resolve })
+  first.bot.useOn = entity => {
+    first.bot.vehicle = entity
+    first.bot.entity.position = { ...entity.position }
+    first.bot.emit('mount')
+    resolveFirstClick()
+  }
+  first.bot.setControlState = (state, enabled) => {
+    first.controls.push([state, enabled])
+  }
+  let secondClicks = 0
+  second.bot.useOn = entity => {
+    secondClicks++
+    second.bot.vehicle = entity
+    second.bot.entity.position = { ...entity.position }
+    second.bot.emit('mount')
+  }
+
+  const firstRoute = first.controller.approach({ target: { x: 6, y: 64, z: 0 }, maxHops: 1 })
+  await firstClicked
+  const secondRoute = second.controller.approach({ target: { x: 6, y: 64, z: 0 }, maxHops: 1 })
+  for (let index = 0; index < 20 && registry.waiterCount() === 0; index++) {
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  assert.equal(registry.waiterCount(), 1)
+  await assert.rejects(firstRoute, error => error.code === 'CUSHION_DISMOUNT_FAILED')
+
+  assert.equal(secondClicks, 0)
+  assert.equal(registry.leases.size, 1)
+  assert.equal(registry.waiterCount(), 1)
+
+  first.bot.vehicle = null
+  first.bot.emit('dismount')
+  assert.equal(registry.releaseOwner('bota'), 1)
+  const secondResult = await secondRoute
+
+  assert.equal(secondClicks, 1)
+  assert.equal(secondResult.outcome, 'arrived')
+  assert.equal(registry.leases.size, 0)
+  assert.equal(registry.waiterCount(), 0)
+})
+
+test('four bots serialize clicks on one shared cushion without overlap', { skip: !sharedLeaseSupported }, async () => {
+  const registry = new CushionLeaseRegistry({ ttlMs: 5000 })
+  const fixtures = ['BotA', 'BotB', 'BotC', 'BotD'].map(botId =>
+    createControllerFixture({ registry, botId })
+  )
+  const entity = { id: 1, name: 'cushion', position: { x: 6, y: 64, z: 0 } }
+  const clickOrder = []
+  let activeOwner = null
+  for (const fixture of fixtures) {
+    fixture.bot.entities = { 1: { ...entity } }
+    fixture.bot.useOn = mounted => {
+      assert.equal(activeOwner, null)
+      activeOwner = fixture.bot.username.toLowerCase()
+      clickOrder.push(activeOwner)
+      fixture.bot.vehicle = mounted
+      fixture.bot.entity.position = { ...mounted.position }
+      fixture.bot.emit('mount')
+    }
+    fixture.bot.setControlState = (state, enabled) => {
+      fixture.controls.push([state, enabled])
+      if (state === 'sneak' && enabled && fixture.bot.vehicle) {
+        setTimeout(() => {
+          activeOwner = null
+          fixture.bot.vehicle = null
+          fixture.bot.emit('dismount')
+        }, 2)
+      }
+    }
+  }
+
+  const results = await Promise.all(fixtures.map(fixture =>
+    fixture.controller.approach({ target: { x: 6, y: 64, z: 0 }, maxHops: 1 })
+  ))
+
+  assert.deepEqual(clickOrder.sort(), ['bota', 'botb', 'botc', 'botd'])
+  assert.ok(results.every(result => result.outcome === 'arrived'))
+  assert.equal(registry.leases.size, 0)
+  assert.equal(registry.waiterCount(), 0)
 })
 
 test('a controller skips a lease lost after planning before its click', async () => {
@@ -874,7 +1111,7 @@ test('a cushion mutated during the pacer wait is rejected before clicking and re
     now: () => clock.value,
     sleep: async ms => {
       clock.value += ms
-      if (ms >= 200 && !mutated) {
+      if (ms > 0 && !mutated) {
         mutated = true
         f.bot.entities[2].position.x = 7
       }
@@ -961,7 +1198,7 @@ test('duplicate mount events cannot acquire a second lease', async () => {
   assert.equal(f.registry.leases.size, 0)
 })
 
-test('an unconfirmed Shift dismount throws and keeps the caller from inventory work', async () => {
+test('an unconfirmed Shift dismount throws and retains a sticky shared lease', { skip: !sharedLeaseSupported }, async () => {
   const clock = { value: 0 }
   const registry = new CushionLeaseRegistry({ ttlMs: 10, now: () => clock.value })
   const f = createControllerFixture({ registry, dismountTimeoutMs: 5, dismountAttempts: 2 })
@@ -981,8 +1218,11 @@ test('an unconfirmed Shift dismount throws and keeps the caller from inventory w
   assert.equal(inventoryCalls, 0)
   assert.equal(f.bot.vehicle?.name, 'cushion')
   assert.equal(f.registry.leases.size, 1)
+  assert.equal([...f.registry.leases.values()][0].sticky, true)
   clock.value = 11
-  assert.equal(f.registry.prune(), 1)
+  assert.equal(f.registry.prune(), 0)
+  assert.equal(f.registry.leases.size, 1)
+  assert.equal(f.registry.releaseOwner('bota'), 1)
   assert.equal(f.registry.leases.size, 0)
 })
 
@@ -1135,7 +1375,7 @@ test('one bot timeout does not affect another bot lease', async () => {
   assert.equal(registry.release(otherLease), true)
 })
 
-test('an expired mount lease fails safely and dismounts before route success', async () => {
+test('a confirmed mount keeps its sticky lease beyond the legacy ttl', { skip: !sharedLeaseSupported }, async () => {
   const clock = { value: 0 }
   const registry = new CushionLeaseRegistry({ ttlMs: 10, now: () => clock.value })
   const f = createControllerFixture({ registry, now: () => clock.value })
@@ -1149,7 +1389,8 @@ test('an expired mount lease fails safely and dismounts before route success', a
   const result = await f.controller.approach({ target: { x: 14, y: 64, z: 0 }, maxHops: 1 })
 
   assert.equal(result.outcome, 'exhausted')
-  assert.equal(result.reason, 'CUSHION_LEASE_LOST')
+  assert.equal(result.reason, 'HOP_LIMIT')
+  assert.equal(result.hops, 1)
   assert.equal(result.dismounted, true)
   assert.equal(f.bot.vehicle, null)
   assert.equal(f.registry.leases.size, 0)

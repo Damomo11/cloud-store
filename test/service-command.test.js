@@ -4,7 +4,7 @@ const CloudStoreService = require('../src/service')
 const { DEFAULT_CONFIG } = require('../src/config')
 const { BotTaskPool } = require('../src/taskPool')
 
-function createService ({ admin = true } = {}) {
+function createService ({ admin = true, cushionEnabled = true } = {}) {
   const sent = []
   const commandLogs = []
   const replies = []
@@ -44,6 +44,7 @@ function createService ({ admin = true } = {}) {
     chat: message => sent.push(message)
   }
   const config = structuredClone(DEFAULT_CONFIG)
+  config.travel.cushion.enabled = cushionEnabled
   config.server.botName = 'BotA'
   config.commands.msg = '/msg {player} {message}'
   config.debugChat = false
@@ -180,7 +181,7 @@ test('cushion travel logs default off and private toggles affect only the receiv
   assert.equal(fixture.service.cushionTravelDebugEnabled, false)
   fixture.service.handleIncoming('Admin', '调试 坐垫日志 开', 'whisper', { channel: 'private' })
   assert.equal(fixture.service.cushionTravelDebugEnabled, true)
-  assert.equal(fixture.service.cushionMovementEnabled, false)
+  assert.equal(fixture.service.cushionMovementEnabled, true)
   assert.deepEqual(warehouseCalls, [true])
 
   fixture.service.handleIncoming('Admin', '!调试 坐垫日志 关', 'messagestr:private', { channel: 'private' })
@@ -213,23 +214,29 @@ test('invalid cushion log syntax is rejected without changing debug state', () =
   assert.match(fixture.sent.join(' '), /坐垫日志 开\/关/)
 })
 
-test('cushion movement mode defaults to path and private toggles update one bot immediately', () => {
+test('cushion movement mode defaults on and a single-bot fixture toggles immediately', () => {
   const fixture = createService()
   const warehouseCalls = []
   fixture.service.warehouse = {
     setCushionMovementEnabled: enabled => warehouseCalls.push(enabled)
   }
 
-  assert.equal(fixture.service.cushionMovementEnabled, false)
-  fixture.service.handleIncoming('Admin', '调试 坐垫移动 开', 'whisper', { channel: 'private' })
   assert.equal(fixture.service.cushionMovementEnabled, true)
-  assert.deepEqual(warehouseCalls, [true])
-
   fixture.service.handleIncoming('Admin', '!调试 坐垫移动 关', 'messagestr:private', { channel: 'private' })
   assert.equal(fixture.service.cushionMovementEnabled, false)
-  assert.deepEqual(warehouseCalls, [true, false])
-  assert.ok(fixture.sent.some(message => /BotA.*坐垫移动模式已开启/.test(message)))
+  assert.deepEqual(warehouseCalls, [false])
+
+  fixture.service.handleIncoming('Admin', '调试 坐垫移动 开', 'whisper', { channel: 'private' })
+  assert.equal(fixture.service.cushionMovementEnabled, true)
+  assert.deepEqual(warehouseCalls, [false, true])
   assert.ok(fixture.sent.some(message => /BotA.*坐垫移动模式已关闭/.test(message)))
+  assert.ok(fixture.sent.some(message => /BotA.*坐垫移动模式已开启/.test(message)))
+})
+
+test('cushion movement can be disabled by config at startup', () => {
+  const fixture = createService({ cushionEnabled: false })
+
+  assert.equal(fixture.service.cushionMovementEnabled, false)
 })
 
 test('non-admin cushion mode commands have no state or warehouse side effect', () => {
@@ -241,7 +248,7 @@ test('non-admin cushion mode commands have no state or warehouse side effect', (
 
   fixture.service.handleIncoming('Admin', '!调试 坐垫移动 开', 'whisper', { channel: 'private' })
 
-  assert.equal(fixture.service.cushionMovementEnabled, false)
+  assert.equal(fixture.service.cushionMovementEnabled, true)
   assert.equal(warehouseCalls, 0)
   assert.deepEqual(fixture.sent, [])
 })
@@ -251,7 +258,7 @@ test('invalid cushion mode syntax is rejected without changing mode', () => {
 
   fixture.service.handleIncoming('Admin', '!调试 坐垫移动', 'whisper', { channel: 'private' })
 
-  assert.equal(fixture.service.cushionMovementEnabled, false)
+  assert.equal(fixture.service.cushionMovementEnabled, true)
   assert.match(fixture.sent.join(' '), /坐垫移动 开\/关/)
 })
 
@@ -716,6 +723,7 @@ test('public cushion mode toggles every ready bot once without clearing active t
   const group = createBotGroup()
   const active = { type: 'craft', username: 'Admin' }
   for (const fixture of group.fixtures) {
+    fixture.service.cushionMovementEnabled = false
     fixture.service.active = active
     fixture.service.warehouse = {
       setCushionMovementEnabled: enabled => {
@@ -736,6 +744,28 @@ test('public cushion mode toggles every ready bot once without clearing active t
   assert.ok(group.fixtures.slice(0, 2).every(fixture => fixture.service.active === active))
   assert.equal(group.replies().length, 1)
   assert.match(group.replies()[0], /2 个机器人.*坐垫移动模式已开启/)
+})
+
+test('private cushion mode command toggles every ready bot globally', () => {
+  const group = createBotGroup()
+  const calls = []
+  for (const fixture of group.fixtures) {
+    fixture.service.cushionMovementEnabled = false
+    const name = fixture.service.bot.username
+    fixture.service.warehouse = {
+      setCushionMovementEnabled: enabled => calls.push([name, enabled])
+    }
+  }
+
+  group.fixtures[1].service.handleIncoming('Admin', '!调试 坐垫移动 开', 'whisper', { channel: 'private' })
+
+  assert.deepEqual(
+    group.fixtures.map(fixture => fixture.service.cushionMovementEnabled),
+    [true, true, true]
+  )
+  assert.deepEqual(calls.map(call => call[1]), [true, true, true])
+  assert.equal(group.replies().length, 1)
+  assert.match(group.replies()[0], /3 个机器人.*坐垫移动模式已开启/)
 })
 
 test('public debug go navigates only the accepting bot', async () => {
@@ -766,6 +796,7 @@ test('public debug go navigates only the accepting bot', async () => {
 
 test('one cushion mode failure does not stop the remaining bots', () => {
   const group = createBotGroup()
+  for (const fixture of group.fixtures) fixture.service.cushionMovementEnabled = false
   group.fixtures[1].service.warehouse = {
     setCushionMovementEnabled: () => { throw new Error('mode unavailable') }
   }

@@ -172,7 +172,7 @@ class CloudStoreService {
     this.emergencyRescueActive = false
     this.seenMessages = new Map()
     this.craftDebugEnabled = false
-    this.cushionMovementEnabled = false
+    this.cushionMovementEnabled = config.travel?.cushion?.enabled !== false
     this.cushionTravelDebugEnabled = false
     this.craftDebugWriter = line => console.log(line)
     this.cushionDebugWriter = line => console.log(line)
@@ -863,27 +863,9 @@ class CloudStoreService {
       return
     }
     if (CUSHION_TRAVEL_COMMAND.test(text)) {
-      const enabled = text.endsWith('开')
-      const state = enabled ? '开启' : '关闭'
-      const workers = [...new Set([this, ...this.taskPool.workers])]
-        .filter(worker => !worker.connectionInvalidated && (worker === this || worker.ready))
-      const completed = []
-      const failed = []
-      for (const worker of workers) {
-        const name = worker.bot.username || worker.botId
-        try {
-          worker.setCushionMovementEnabled(enabled)
-          completed.push(name)
-        } catch (error) {
-          failed.push(`${name}：${error.message || error}`)
-        }
-      }
-      const responder = workers.find(worker => !worker.connectionInvalidated)
-      if (!responder) return
-      const summary = completed.length
-        ? `${completed.length} 个机器人（${completed.join('、')}）的坐垫移动模式已${state}，重启后恢复默认寻路。`
-        : '坐垫移动模式开关未完成。'
-      responder.msg(username, summary + (failed.length ? ` 未完成：${failed.join('；')}。` : ''))
+      const result = this.toggleFleetCushionMovement(text.endsWith('开'))
+      if (!result.responder) return
+      result.responder.msg(username, this.formatFleetCushionMovementReply(result))
       return
     }
     if (CUSHION_LOG_COMMAND.test(text)) {
@@ -1032,8 +1014,8 @@ class CloudStoreService {
     if (CUSHION_DEBUG_COMMAND.test(command)) return this.handleCushionDebugCommand(username, { reply })
     const cushionTravelMatch = command.match(CUSHION_TRAVEL_COMMAND)
     if (cushionTravelMatch) {
-      const enabled = this.setCushionMovementEnabled(cushionTravelMatch[1] === '开')
-      if (reply) this.msg(username, this.formatCushionMovementReply(enabled))
+      const result = this.toggleFleetCushionMovement(cushionTravelMatch[1] === '开')
+      if (reply && result.responder) result.responder.msg(username, this.formatFleetCushionMovementReply(result))
       return true
     }
     const cushionLogMatch = command.match(CUSHION_LOG_COMMAND)
@@ -1112,8 +1094,35 @@ class CloudStoreService {
     return next
   }
 
-  formatCushionMovementReply (enabled) {
-    return `机器人 ${this.bot.username || this.botId} 的坐垫移动模式已${enabled ? '开启' : '关闭'}，重启后恢复默认寻路。`
+  toggleFleetCushionMovement (enabled) {
+    const next = Boolean(enabled)
+    const workers = [...new Set([this, ...(this.taskPool?.workers || [])])]
+      .filter(worker => !worker.connectionInvalidated && (worker === this || worker.ready))
+    const completed = []
+    const failed = []
+    for (const worker of workers) {
+      const name = worker.bot.username || worker.botId
+      try {
+        worker.setCushionMovementEnabled(next)
+        completed.push(name)
+      } catch (error) {
+        failed.push(`${name}：${error.message || error}`)
+      }
+    }
+    return {
+      enabled: next,
+      completed,
+      failed,
+      responder: workers.find(worker => !worker.connectionInvalidated)
+    }
+  }
+
+  formatFleetCushionMovementReply ({ enabled, completed, failed }) {
+    const state = enabled ? '开启' : '关闭'
+    const summary = completed.length
+      ? `${completed.length} 个机器人（${completed.join('、')}）的坐垫移动模式已${state}，重启后恢复默认模式。`
+      : '坐垫移动模式开关未完成。'
+    return summary + (failed.length ? ` 未完成：${failed.join('；')}。` : '')
   }
 
   setCushionTravelDebugEnabled (enabled) {

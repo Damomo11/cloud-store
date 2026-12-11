@@ -56,6 +56,7 @@ function fixture ({ origin = new Vec3(12.5, 64, 0.5), cylinder = null, floor = t
     }
   }
   const warehouse = new Warehouse(bot, {}, {}, config)
+  warehouse.setCushionMovementEnabled(false)
   const traces = []
   warehouse.trace = (phase, event, fields) => traces.push({ phase, event, ...fields })
   const pathGoals = []
@@ -498,6 +499,22 @@ test('cushion arrived within radius still finishes selected feet via exact resid
   assert.deepEqual(cushionTarget, approach.position)
   assert.equal(f.pathGoals.length, 1)
   assert.deepEqual(f.bot.entity.position, approach.position)
+  assert.equal(f.opens.length, 1)
+})
+
+test('cushion arrival ignores its temporary seat height before container validation', async () => {
+  const f = fixture()
+  const approach = f.warehouse.resolveContainerApproach(f.chest)
+  f.warehouse.cushionMovementEnabled = true
+  f.warehouse.cushionTravel = {
+    approach: async options => {
+      f.bot.entity.position = new Vec3(options.target.x, options.target.y + 0.25, options.target.z)
+      return { outcome: 'arrived', fallbackPath: false }
+    }
+  }
+  await f.warehouse.openContainerAt({ ...f.chest, approach })
+  assert.equal(f.pathGoals.length, 0)
+  assert.equal(f.bot.entity.position.y, approach.position.y + 0.25)
   assert.equal(f.opens.length, 1)
 })
 
