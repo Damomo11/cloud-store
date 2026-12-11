@@ -4424,6 +4424,20 @@ class StoreDb {
       if (context.owner && result.owner && String(context.owner) !== result.owner) throw new Error('同一木桶的待确认主人冲突，请先回读核对。')
       if (context.owner) result.owner = String(context.owner)
       if (context.cause) result.cause = String(context.cause)
+      if (context.sourceBoxTake) {
+        const { slot, itemKey, ownerUuid, boxSignature, playerSlots } = context.sourceBoxTake
+        const signature = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
+        if (!Number.isSafeInteger(slot) || slot < 0 || !itemKey || !ownerUuid || !signature(boxSignature) ||
+            !Array.isArray(playerSlots) || playerSlots.length !== 36 ||
+            playerSlots.some(value => value !== null && !signature(value))) {
+          throw new Error('源潜影盒取货恢复记录无效。')
+        }
+        const take = { slot, itemKey, ownerUuid, boxSignature, playerSlots }
+        if (result.sourceBoxTake && JSON.stringify(result.sourceBoxTake) !== JSON.stringify(take)) {
+          throw new Error('同一木桶存在不同的源潜影盒待核对记录。')
+        }
+        result.sourceBoxTake = take
+      }
       for (const key of context.takeKeys || []) takeKeys.add(String(key))
       for (const take of context.takes || []) {
         const { slot, ownerUuid, itemKey, amount } = take

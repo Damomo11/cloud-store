@@ -549,8 +549,10 @@ test('taking a shulker waits for the delayed inventory update after the barrel c
   const existing = { ...box, slot: 9 }
   let inventory = [existing]
   const container = {
-    slots: Array.from({ length: 63 }, (_, n) => n === 4 ? { ...box, slot: 4 } : null),
+    slots: Array.from({ length: 63 }, (_, n) => n === 4 ? { ...box, slot: 4 }
+      : n === 27 ? { ...existing, slot: 27 } : null),
     inventoryStart: 27,
+    inventoryEnd: 63,
     close: () => setTimeout(() => { inventory = [existing, box] }, 25)
   }
   const bot = { inventory: { items: () => inventory } }
@@ -562,7 +564,11 @@ test('taking a shulker waits for the delayed inventory update after the barrel c
   const warehouse = new Warehouse(bot, {}, catalog, config)
   warehouse.openContainerAt = async () => container
   warehouse.countContainerItem = () => 1
-  warehouse.tryWithdrawExactFrom = async () => { container.slots[4] = null; return 1 }
+  warehouse.tryWithdrawExactFrom = async () => {
+    container.slots[4] = null
+    container.slots[54] = { ...box, slot: 54 }
+    return 1
+  }
   warehouse.refreshChestSnapshot = () => {}
 
   const taken = await warehouse.takeOneShulkerFromChest(

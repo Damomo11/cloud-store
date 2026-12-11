@@ -1,3 +1,4 @@
+const { createHash } = require('node:crypto')
 const { resolvePlayerEntity: resolveCurrentPlayerEntity } = require('./playerEntityResolver')
 const { GoalBlock, GoalNear } = require('mineflayer-pathfinder').goals
 const warehouseMovements = require('./warehouseMovements')
@@ -301,6 +302,7 @@ class Warehouse {
   }
 
   async depositInventoryWithoutBalanceLocked (type = 'recovery', message = '', options = {}) {
+    await this.ensureWithdrawPlayerMenuFresh()
     const before = this.catalog.aggregatePrismarineItems(this.bot.inventory.items())
     if (!before.length) return { deposited: [], leftover: [] }
 
@@ -942,6 +944,9 @@ class Warehouse {
     }
     if (!slots.length) return
     const owners = this.warehouseState.barrelSlotLeases.get(chestId) || new Map()
+    const unverified = (this.db.listSlotLedgerPending?.() || []).some(row =>
+      row.chestId === chestId && row.botId !== this.botId && ![...owners.keys()].some(owner => owner.botId === row.botId))
+    if (unverified) throw new Error(`木桶 ${chestId} 还有其他机器人的搬运记录待复核，请等待原机器人恢复。`)
     const held = owners.get(this.leaseOwner) || new Set()
     for (const slot of slots) {
       if (Number.isInteger(slot) && slot >= 0) held.add(slot)
@@ -1701,6 +1706,7 @@ class Warehouse {
   //  - 多种物品按「少开桶 + 走得近」排路线：一个桶只开一次，开的时候把这个桶里能拿的都拿走。
   // 账本不用这里改：东西取出后刷新桶记录，格子账自动跟着实物走（见 db.replaceChestSlots）。
   async withdrawAllocationsLocked (allocations, options = {}) {
+    await this.ensureWithdrawPlayerMenuFresh()
     await this.reconcilePendingSlotLedger()
     if (options.craftBatch) return this.withdrawCraftBatchAllocationsLocked(allocations, options)
     let packingSources = null
@@ -2005,6 +2011,7 @@ class Warehouse {
     const takeContext = { cause: options.requireServerEvidence ? 'packing' : 'withdraw', takeKeys, claims: [] }
     let container = null
     let transferAttempted = false
+    let leaveWindowForRecovery = false
     this.trace('locate', 'barrel_locate', {
       chest: this.describeChest(chest),
       chestId: chest.chestId,
@@ -2281,6 +2288,7 @@ class Warehouse {
         throw error
       }
       if (error?.uncertainTransfer) {
+        leaveWindowForRecovery = Boolean(error.withdrawalUnresolved)
         // Some items may already have arrived. Do not repeat the unchanged
         // request at another barrel; the batch guard returns and retries it.
         this.trace('decision', 'barrel_uncertain_stop', {
@@ -2297,7 +2305,9 @@ class Warehouse {
       })
       throw error
     } finally {
-      this.closeContainerQuietly(container)
+      if (!leaveWindowForRecovery && (this.bot.currentWindow === container || this.bot.currentWindow === undefined)) {
+        this.closeContainerQuietly(container)
+      }
       // 任务占用：按桶内槽位放租（未登记即空操作）。
       this.releaseBarrelSlots(chest.chestId)
     }
@@ -3459,152 +3469,288 @@ class Warehouse {
   }
 
   async takeOneShulkerFromChest (chest, itemKey, preferredSlots = [], { lease = false, ownerUuid = '', allowedSlots = null } = {}) {
-    if (lease && this.warehouseState.barrelLeases.get(chest.chestId) !== this.leaseOwner) {
-      await this.waitBarrelSlotsFree(chest.chestId)
+    let container
+    const foreignSlotCheck = slot => slot < container?.inventoryStart && this.isSlotLeasedByOther(chest.chestId, slot)
+    const confirmed = this.withdrawWindowClicker('shulker_take', foreignSlotCheck)
+    // Keep the source slot and its ownership stable through take, close and rollback.
+    if ((lease || confirmed) && this.warehouseState.barrelLeases.get(chest.chestId) !== this.leaseOwner) {
       return this.withBarrelLeases([chest.chestId], () => this.takeOneShulkerFromChest(chest, itemKey, preferredSlots,
         { lease: true, ownerUuid, allowedSlots }))
     }
-    // 取盒即出账：刷新桶记录时格子账会自动从盒子主人名下扣掉这一个
     const takeContext = { cause: 'withdraw', takeKeys: [itemKey] }
-    // The leased call retains its barrel through the complete take receipt;
-    // per-slot checks still enforce the source owner's exact allocation.
-    if (lease) await this.waitBarrelLeaseRelease(chest.chestId)
-    const occupied = new Set()
-    let container = null
+    let sourceBoxTake
+    let pendingMarked = false
+    let sourceSlot
+    let destinationSlot
+    let chestRefreshed = false
+    let legacyClosed = false
     let moved = 0
-    const openSource = async () => {
-      container = await this.openContainerAt(chest)
-      if (this.containerContentItems(container).length) return
-      // 空的本地镜像可能早于服务端整窗回包。只接受独立重开且两端一致的快照。
-      this.closeContainerQuietly(container)
-      container = null
-      const snapshot = await openServerContainer(this, chest, this.catalog, this.bot, { validateOffhand: true })
-      container = snapshot.container
-      if (!this.sameCraftChestSlots(snapshot.chestSlots, this.containerContentItems(container).map(item => ({
-        ...this.catalog.fromPrismarineItem(item), slot: item.slot, amount: item.count
-      })))) throw new Error('取盒重读与服务端木桶快照不一致，已保留原记录。')
-    }
+    let baseline
+    let attempt
+    let confirmation
+    const beforePlayer = () => this.bot.inventory?.slots?.slice(9, 45) || []
+    const matches = item => item?.count === 1 && this.catalog.fromPrismarineItem(item).itemKey === itemKey
+    const startingAt = Date.now()
     try {
-      await openSource()
-      // 格子账下只取这位主人的盒子（同一个桶里可能有别人的同款盒子）；账上没登记的格子不归本单动，
-      // 刷新桶记录时账本会自己给它定归属。
-      const ledgerOwners = ownerUuid && typeof this.db.listSlotOwners === 'function' ? this.db.listSlotOwners(chest.chestId) : null
-      const collectAllowed = () => {
-        const slotOwners = ledgerOwners && this.db.listSlotOwners(chest.chestId)
-        const slots = []
-        for (const entry of this.containerContentItems(container)) {
-          if (this.catalog.fromPrismarineItem(entry).itemKey !== itemKey || (allowedSlots && !allowedSlots.has(entry.slot))) continue
-          const owner = slotOwners ? slotOwners.get(entry.slot) : undefined
-          if (!slotOwners || owner === ownerUuid) slots.push(entry.slot)
-        }
-        return slots
+      if (confirmed) {
+        const opened = await this.openVerifiedShulkerBarrel(chest)
+        container = opened.container
+        baseline = opened.playerSlots
+      } else {
+        container = await this.openContainerAt(chest)
       }
-      const available = this.countContainerItem(container, itemKey)
-      let allowed = new Set(collectAllowed())
+      if (!this.containerContentItems(container).length) {
+        // An empty-looking window still gets the existing independent reread.
+        this.closeContainerQuietly(container)
+        container = null
+        if (!confirmed) await sleep(Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250)))
+        const opened = await this.openVerifiedShulkerBarrel(chest)
+        container = opened.container
+        if (confirmed) baseline = opened.playerSlots
+      }
+
+      const owners = this.db.listSlotOwners?.(chest.chestId)
+      const allowed = new Set(this.containerContentItems(container)
+        .filter(item => matches(item) && (!allowedSlots || allowedSlots.has(item.slot)) &&
+          (!ownerUuid || !owners || owners.get(item.slot) === ownerUuid))
+        .map(item => item.slot))
       this.trace('open', 'shulker_source_barrel_open', {
         chest: this.describeChest(chest),
         sourceBox: { key: itemKey, keyTail: shortKey(itemKey) },
-        availableBoxes: available,
+        availableBoxes: this.countContainerItem(container, itemKey),
         contents: this.snapshotContainerContents(container),
-        decision: available > 0
-          ? `打开木桶：里面有 ${available} 个该源盒，其中 ${allowed.size} 个可以取`
-          : '打开木桶：里面没有该源盒'
+        decision: allowed.size ? `木桶内有 ${allowed.size} 个本单可取的源盒` : '木桶内没有本单可取的源盒'
       })
       if (!allowed.size) {
-        // 刷新前先等其他任务交还槽位，仍占用的格子保留原账。
-        if (lease) await this.waitBarrelSlotsFree(chest.chestId, [], 2000)
         this.refreshChestSnapshot(chest, container, takeContext)
         return null
       }
-      // 任务占用：定位窗口里所有装着该源盒的格子（通常 1 个），等他 bot 的独占
-      // 租约与这些格子的任务占用都解除后登记给本 bot；观察到过阻塞就关窗重开
-      // 一次重找（与散装分支同一模式）。重开后桶里已没有该源盒（被他 bot 取走
-      // 或人工移动）：按"木桶里实际没有该源盒"处理，刷新桶记录后交回调用方换桶。
-      if (lease) {
-        const slotsLeaseWaitStart = Date.now()
-        let slotsToLease = collectAllowed()
-        if (await this.waitBarrelSlotsFree(chest.chestId, slotsToLease)) {
-          this.closeContainerQuietly(container)
-          await sleep(Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250)))
-          await openSource()
-          if (!collectAllowed().length) {
-            await this.waitBarrelSlotsFree(chest.chestId, [], 2000)
-            this.refreshChestSnapshot(chest, container, takeContext)
-            this.trace('decision', 'shulker_source_box_gone_after_wait', {
-              chest: this.describeChest(chest),
-              sourceBox: { key: itemKey, keyTail: shortKey(itemKey) },
-              waitMs: Date.now() - slotsLeaseWaitStart,
-              decision: '等租重开后木桶里已没有该源盒（被他 bot 取走或人工移动），刷新桶记录后换下一桶'
-            })
-            return null
-          }
-          slotsToLease = collectAllowed()
-          allowed = new Set(slotsToLease)
-          await this.waitBarrelSlotsFree(chest.chestId, slotsToLease)
+      sourceSlot = preferredSlots.find(slot => allowed.has(slot)) ?? Math.min(...allowed)
+      if (lease || confirmed) {
+        this.leaseBarrelSlots(chest.chestId, [sourceSlot])
+        this.trace('take', 'shulker_barrel_slots_leased', {
+          chest: this.describeChest(chest), sourceBox: { keyTail: shortKey(itemKey) }, slots: [sourceSlot]
+        })
+      }
+      const occupied = new Set()
+      const staleBotOnlySlots = []
+      const containerOnlySlots = []
+      const botPlayer = beforePlayer()
+      if (!baseline) baseline = Array.from({ length: 36 }, (_, index) =>
+        container.slots?.[container.inventoryStart + index] || null)
+      for (let index = 0; index < baseline.length; index++) {
+        const item = baseline[index]
+        const old = botPlayer[index]
+        const slot = index + 9
+        if (item) occupied.add(slot)
+        if (old && !item) staleBotOnlySlots.push(this.shulkerSlotDiagnostic(old, slot, occupied))
+        if (item && !old) containerOnlySlots.push(this.shulkerSlotDiagnostic(item, slot, occupied))
+      }
+      const clickMode = confirmed ? 'confirmed' : 'raw'
+      attempt = {
+        chest: this.describeChest(chest), sourceSlot, sourceKeyTail: shortKey(itemKey), clickMode,
+        occupiedSlots: [...occupied], staleBotOnlySlots, containerOnlySlots
+      }
+      this.trace('take', 'shulker_take_box_baseline', attempt)
+
+      if (confirmed) {
+        if (occupied.size === 36) throw new Error(`机器人背包已满，没有空槽从 ${this.describeChest(chest)} 取潜影盒。`)
+        this.assertConnectionHealthy()
+        const sourceItem = container.slots[sourceSlot]
+        if (!matches(sourceItem) || this.isSlotLeasedByOther(chest.chestId, sourceSlot)) {
+          throw new Error('源潜影盒的原槽位已改变，请重新核对木桶。')
         }
-        if (slotsToLease.length) {
-          this.leaseBarrelSlots(chest.chestId, slotsToLease)
-          this.trace('take', 'shulker_barrel_slots_leased', {
-            chest: this.describeChest(chest),
-            sourceBox: { key: itemKey, keyTail: shortKey(itemKey) },
-            slots: slotsToLease,
-            waitMs: Date.now() - slotsLeaseWaitStart,
-            decision: `盒装任务占用已登记：源盒槽位 [${slotsToLease.join(', ')}]，等待他 bot 解除耗时 ${Date.now() - slotsLeaseWaitStart}ms`
+        sourceBoxTake = {
+          slot: sourceSlot, itemKey, ownerUuid: ownerUuid || owners?.get(sourceSlot) || this.db.momoOwner || this.config.momoOwner,
+          boxSignature: this.withdrawStackSignature(sourceItem),
+          playerSlots: baseline.map(item => this.withdrawStackSignature(item))
+        }
+        this.markSlotLedgerPending(chest.chestId, { ...takeContext, sourceBoxTake })
+        pendingMarked = true
+        confirmation = await this.moveWholeContainerSlotConfirmed(container, sourceSlot,
+          (slot, button, mode, accept) => confirmed(container, slot, button, mode, () => this.assertConnectionHealthy(), accept),
+          foreignSlotCheck)
+        const windowSlot = confirmation.destinationSlot
+        if (!Number.isInteger(windowSlot)) throw new Error('服务端未确认唯一的源盒背包落点。')
+        destinationSlot = windowSlot - container.inventoryStart + 9
+        moved = 1
+        await this.readWithdrawPlayerMenu(confirmed, container)
+        const item = this.bot.inventory.slots[destinationSlot]
+        const after = this.withdrawPlayerSignatures()
+        const expected = [...sourceBoxTake.playerSlots]
+        expected[destinationSlot - 9] = sourceBoxTake.boxSignature
+        if (!matches(item) || !after.every((signature, index) => signature === expected[index])) {
+          throw new Error('关窗后服务端背包与取盒落点不一致。')
+        }
+        const takes = [{ slot: sourceSlot, ownerUuid: sourceBoxTake.ownerUuid, itemKey, amount: 1 }]
+        this.refreshChestSnapshot(chest, container, { ...takeContext, takes }, confirmation.slots)
+        chestRefreshed = true
+        this.trace('take', 'shulker_take_box_confirmed', {
+          ...attempt, destinationSlot, windowSlot, stateId: confirmation.stateId, elapsedMs: Date.now() - startingAt
+        })
+        return item
+      }
+
+      moved = await this.withdrawTrackedSlots(chest.chestId, takeContext, ownerUuid, container, itemKey, 1, [sourceSlot], {
+        allowedSlots: new Set([sourceSlot]),
+        ...(lease ? { foreignSlotCheck } : {})
+      })
+      await sleep(Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250)))
+      const arrivals = this.windowItemsInRange(container, container.inventoryStart, container.inventoryStart + 36)
+        .filter(item => matches(item) && !occupied.has(item.slot - container.inventoryStart + 9))
+      if (arrivals.length === 1) destinationSlot = arrivals[0].slot - container.inventoryStart + 9
+      this.closeContainerQuietly(container)
+      legacyClosed = true
+      const item = moved === 1 && Number.isInteger(destinationSlot)
+        ? await this.waitForInventoryItemByKey(itemKey, destinationSlot) : null
+      if (!item) {
+        if (moved !== 1 && this.inventoryFreeCapacityForItem(itemKey) < 1) {
+          throw new Error(`机器人背包已满，没有空槽从 ${this.describeChest(chest)} 取潜影盒。`)
+        }
+        throw Object.assign(new Error('取源潜影盒后未找到唯一的背包落点，已保留木桶待核对。'),
+          { uncertainTransfer: true, withdrawalUnresolved: true })
+      }
+      this.refreshChestSnapshot(chest, container, takeContext)
+      chestRefreshed = true
+      return item
+    } catch (error) {
+      const occupied = new Set(baseline?.flatMap((item, index) => item ? [index + 9] : []) || [])
+      const diagnostic = {
+        chest: this.describeChest(chest), sourceSlot, sourceKeyTail: shortKey(itemKey), destinationSlot,
+        clickMode: confirmed ? 'confirmed' : 'raw', moved, chestRefreshed,
+        timeoutMs: confirmed ? Number(this.config.craft?.confirmTimeoutMs) || 5000 : Number(this.config.timing?.inventoryUpdateTimeoutMs) || 2000,
+        confirmation: error.windowConfirmation || (confirmation && { stateId: confirmation.stateId, sourceEmpty: !confirmation.slots[sourceSlot] }),
+        staleBotOnlySlots: attempt?.staleBotOnlySlots || [], containerOnlySlots: attempt?.containerOnlySlots || [],
+        occupiedSlots: [...occupied], message: error.message, elapsedMs: Date.now() - startingAt
+      }
+      const recordInventory = serverInventoryConfirmed => {
+        const boxes = (this.bot.inventory?.items?.() || []).filter(item => item.name?.endsWith('shulker_box') || matches(item))
+        diagnostic.serverInventoryConfirmed = serverInventoryConfirmed
+        diagnostic.exactKeyMatches = boxes.filter(matches).map(item => this.shulkerSlotDiagnostic(item, item.slot, occupied))
+        diagnostic.allShulkersInInventory = boxes.map(item => this.shulkerSlotDiagnostic(item, item.slot, occupied))
+      }
+      recordInventory(false)
+      if (pendingMarked && !chestRefreshed) {
+        error.uncertainTransfer = true
+        try {
+          await this.recoverPendingShulkerTake(chest, sourceBoxTake, confirmed, container, recordInventory)
+        } catch (cause) {
+          error.withdrawalUnresolved = true
+          error.message += ` 源盒待核对，已保留原桶和背包记录。${cause.message}`
+          this.trace('error', 'shulker_take_box_recovery_failed', {
+            chest: this.describeChest(chest), sourceSlot, sourceKeyTail: shortKey(itemKey), message: cause.message
           })
         }
       }
-      for (const item of this.bot.inventory.items()) occupied.add(item.slot)
-      for (let slot = 9; slot < 45; slot++) {
-        const windowSlot = this.windowSlotFromBotInventorySlot(container, slot)
-        if (windowSlot !== null && container.slots?.[windowSlot]) occupied.add(slot)
-      }
-      // 确认点击放行他 bot 任务占用内的容器格：本桶窗口开着时其他 bot 可能正在
-      // 自己的占用格上搬运（窗口会收到中间状态更新），不参与本 bot 比对；背包
-      // 区格子永远严格比对。
-      moved = await this.withdrawTrackedSlots(chest.chestId, takeContext, ownerUuid, container, itemKey, 1, preferredSlots, {
-        allowedSlots: allowed,
-        ...(lease ? {
-          foreignSlotCheck: slotIndex =>
-            slotIndex < (container.inventoryStart ?? 27) && this.isSlotLeasedByOther(chest.chestId, slotIndex)
-        } : {})
-      })
-      await sleep(Math.max(0, Number(this.config.timing.containerSettleMs ?? 250)))
-      // 刷新前先等其他任务交还槽位，仍占用的格子保留原账。
-      if (lease) await this.waitBarrelSlotsFree(chest.chestId, [], 2000)
-      this.refreshChestSnapshot(chest, container, takeContext)
+      this.trace('error', 'shulker_take_box_failed', diagnostic)
+      throw error
     } finally {
-      this.closeContainerQuietly(container)
-      // 任务占用：只放租本 bot 登记的桶内槽位（未登记即空操作），不再整桶独占。
-      if (lease) this.releaseBarrelSlots(chest.chestId)
-      await sleep(Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250)))
+      if (!legacyClosed && (this.bot.currentWindow === container || (!confirmed && this.bot.currentWindow === undefined))) {
+        this.closeContainerQuietly(container)
+      }
+      if (lease || confirmed) this.releaseBarrelSlots(chest.chestId)
     }
+  }
 
-    if (moved !== 1) {
-      // 背包满时给直白的原因，而不是"实际取出 0 个"这种费解的报错
-      const inventoryFull = this.inventoryFreeCapacityForItem(itemKey) < 1
-      this.trace('error', 'shulker_take_box_failed', {
-        chest: this.describeChest(chest),
-        sourceBox: { key: itemKey, keyTail: shortKey(itemKey) },
-        moved,
-        inventoryFull,
-        decision: inventoryFull
-          ? '背包已满且无同 key 可并堆位，放不下潜影盒'
-          : '取盒点击未确认成功'
+  withdrawWindowClicker (contextLabel, toleratedSlot) {
+    return createConfirmedWindowClicker(this.bot, this.catalog, this.config,
+      (event, details) => this.trace('take', event, details), {
+        allowContainer: true, resyncInvalidatedConfirmation: true, contextLabel, markRecoveryRequired: false, toleratedSlot
       })
-      throw new Error(inventoryFull
-        ? `机器人背包已满，没有空槽从 ${this.describeChest(chest)} 取潜影盒。`
-        : `从 ${this.describeChest(chest)} 取潜影盒失败，实际取出 ${moved} 个。`)
+  }
+
+  async readWithdrawPlayerMenu (click, container = null) {
+    const open = this.bot.currentWindow
+    if (open && open !== container) throw new Error('另一个容器仍打开，无法安全核对背包。')
+    const clean = open ? await click.close(open) : (await click.reread(this.bot.inventory)).clean
+    if (!clean || this.bot.currentWindow) {
+      this.bot.playerMenuNeedsReread = true
+      throw new Error('服务端未确认关窗后的背包和空光标。')
     }
-    const item = await this.waitForInventoryItemByKey(itemKey, occupied)
-    if (!item) {
-      this.trace('error', 'shulker_take_box_failed', {
-        chest: this.describeChest(chest),
-        sourceBox: { key: itemKey, keyTail: shortKey(itemKey) },
-        decision: '点击已确认，但客户端背包没有收到该盒子'
+  }
+
+  async ensureWithdrawPlayerMenuFresh () {
+    if (!this.bot.playerMenuNeedsReread) return
+    const click = this.withdrawWindowClicker('barrel_withdraw')
+    if (!click) throw new Error('协议无法复核被动关窗后的背包，请重新连接。')
+    await this.readWithdrawPlayerMenu(click)
+  }
+
+  withdrawStackSignature (item) {
+    return item ? createHash('sha256').update(`${item.count}:${physicalStackKey(item, this.catalog)}`).digest('hex') : null
+  }
+
+  withdrawPlayerSignatures (slots = this.bot.inventory.slots.slice(9, 45)) {
+    return slots.map(item => this.withdrawStackSignature(item))
+  }
+
+  shulkerSlotDiagnostic (item, slot, occupied) {
+    const normalized = this.catalog.fromPrismarineItem(item)
+    return { slot, itemId: normalized.itemId, keyTail: shortKey(normalized.itemKey), count: item.count, inOccupied: occupied.has(slot) }
+  }
+
+  async openVerifiedShulkerBarrel (chest) {
+    const opened = await openServerContainer(this, chest, this.catalog, this.bot, { validateOffhand: true })
+    const { container, chestSlots, playerSlots } = opened
+    if (!this.sameCraftChestSlots(chestSlots, this.containerContentItems(container).map(item => ({
+      ...this.catalog.fromPrismarineItem(item), slot: item.slot, amount: item.count
+    }))) || !this.withdrawPlayerSignatures(playerSlots).every((signature, index) =>
+      signature === this.withdrawStackSignature(container.slots[container.inventoryStart + index]))) {
+      this.closeContainerQuietly(container)
+      throw new Error('取盒重读与服务端木桶或背包快照不一致，已保留原记录。')
+    }
+    // The opening packet proves an empty cursor even when Mineflayer retained a local one.
+    container.selectedItem = null
+    return opened
+  }
+
+  async recoverPendingShulkerTake (chest, take, click, previousWindow = null, onPlayerRead = null) {
+    this.assertConnectionHealthy()
+    await this.readWithdrawPlayerMenu(click, previousWindow)
+    onPlayerRead?.(true)
+    const player = this.withdrawPlayerSignatures()
+    const changed = player.flatMap((signature, index) => signature === take.playerSlots[index] ? [] : [index])
+    let window
+    try {
+      const opened = await this.openVerifiedShulkerBarrel(chest)
+      window = opened.container
+      if (take.slot >= window.inventoryStart) throw new Error('待核对的源盒槽位超出木桶范围。')
+      if (!this.withdrawPlayerSignatures(opened.playerSlots).every((signature, index) => signature === player[index])) {
+        throw new Error('重开木桶时服务端背包再次发生变化。')
+      }
+      const source = this.withdrawStackSignature(window.slots[take.slot])
+      const context = { cause: 'withdraw', takeKeys: [take.itemKey] }
+      let result
+      if (source === take.boxSignature && changed.length === 0) {
+        const barrelSlots = window.slots.slice()
+        await this.readWithdrawPlayerMenu(click, window)
+        if (!this.withdrawPlayerSignatures().every((signature, index) => signature === take.playerSlots[index])) {
+          throw new Error('重读源桶后服务端背包发生变化。')
+        }
+        this.refreshChestSnapshot(chest, window, context, barrelSlots)
+        result = 'source_unchanged'
+      } else if (!source && changed.length === 1 && take.playerSlots[changed[0]] === null &&
+          player[changed[0]] === take.boxSignature &&
+          (!this.db.listSlotOwners || this.db.listSlotOwners(chest.chestId).get(take.slot) === take.ownerUuid)) {
+        const dest = window.inventoryStart + changed[0]
+        const check = () => this.assertConnectionHealthy()
+        await click(window, dest, 0, 0, check)
+        const returned = await click(window, take.slot, 0, 0, check)
+        await this.readWithdrawPlayerMenu(click, window)
+        if (!this.withdrawPlayerSignatures().every((signature, index) => signature === take.playerSlots[index])) {
+          throw new Error('放回源桶后，服务端背包与取盒前不一致。')
+        }
+        this.refreshChestSnapshot(chest, window, context, returned.slots)
+        result = 'source_returned'
+      } else {
+        throw new Error('源槽位与背包的变化无法唯一对应原源盒。')
+      }
+      this.trace('take', 'shulker_take_box_recovered', {
+        chest: this.describeChest(chest), sourceSlot: take.slot, sourceKeyTail: shortKey(take.itemKey), result
       })
-      throw new Error(`已从 ${this.describeChest(chest)} 取出潜影盒，但客户端背包没有收到该物品。`)
+    } finally {
+      if (window && this.bot.currentWindow === window) this.closeContainerQuietly(window)
     }
-    return item
   }
 
   async returnShulkerToChest (chest, item, { lease = false, ownerUuid = '' } = {}) {
@@ -3706,14 +3852,11 @@ class Warehouse {
     return this.bot.inventory.items().find(item => this.catalog.fromPrismarineItem(item).itemKey === itemKey) || null
   }
 
-  async waitForInventoryItemByKey (itemKey, occupied) {
+  async waitForInventoryItemByKey (itemKey, slot) {
     const timeout = Math.max(500, Number(this.config.timing?.inventoryUpdateTimeoutMs ?? 2000))
     const deadline = Date.now() + timeout
-    const findNew = () => {
-      const matches = this.bot.inventory.items().filter(item => !occupied.has(item.slot) &&
-        item.count === 1 && this.catalog.fromPrismarineItem(item).itemKey === itemKey)
-      return matches.length === 1 ? matches[0] : null
-    }
+    const findNew = () => this.bot.inventory.items().find(item => item.slot === slot &&
+      item.count === 1 && this.catalog.fromPrismarineItem(item).itemKey === itemKey) || null
     while (Date.now() < deadline) {
       const item = findNew()
       if (item) return item
@@ -3853,8 +3996,7 @@ class Warehouse {
   }
 
   async clearCursorBeforeClick (sourceSlot = null, expectedItemKey = '') {
-    const confirmed = createConfirmedWindowClicker(this.bot, this.catalog, this.config,
-      (event, details) => this.trace('open', event, details))
+    const confirmed = this.withdrawWindowClicker('quick_shulker')
     if (confirmed) {
       const answer = await confirmed.reread(this.bot.inventory)
       if (!answer.responded) {
@@ -4345,12 +4487,14 @@ class Warehouse {
     let movedTotal = 0
     let remaining = amount
     let uncertainStreak = 0
+    const ordinary = !options.requireServerEvidence && !options.packStacks && options.quickSourceSlot === undefined
     const confirmedClick = options.requireServerEvidence || options.confirmServerClicks !== false
       ? createConfirmedWindowClicker(this.bot, this.catalog, this.config,
         (event, details) => this.trace('take', event, details), {
           allowContainer: true,
           resyncInvalidatedConfirmation: true,
-          ...(options.quickSourceSlot === undefined ? {} : { quickSourceSlot: options.quickSourceSlot }),
+          ...(ordinary ? { contextLabel: 'barrel_withdraw', markRecoveryRequired: false } : {}),
+          ...(options.quickSourceSlot === undefined ? {} : { quickSourceSlot: options.quickSourceSlot, contextLabel: 'quick_shulker' }),
           ...(typeof options.foreignSlotCheck === 'function' ? { toleratedSlot: options.foreignSlotCheck } : {})
         })
       : null
@@ -4517,6 +4661,7 @@ class Warehouse {
           decision: `从槽位 ${sourceSlot} 取 ${take} 个（${take >= item.count ? '整组' : '拆分组'}）`
         })
         const clickWindow = confirmedClickWindow || rawClickWindow
+        const sourceSignature = ordinary && confirmedClick ? physicalStackKey(item, this.catalog) : null
         try {
           const inventoryBefore = this.hasInventoryItems() ? this.inventoryCountByItemKey(itemKey) : 0
           const windowInventoryBefore = this.hasWindowItems(container)
@@ -4545,7 +4690,7 @@ class Warehouse {
               }
             }
           } else {
-            await this.movePartialContainerSlotToInventory(container, sourceSlot, take, clickWindow, { multiItemWithdraw: fastConfirmed })
+            await this.movePartialContainerSlotToInventory(container, sourceSlot, take, clickWindow, { multiItemWithdraw: fastConfirmed, quickSourceSlot: options.quickSourceSlot })
           }
           const confirmed = await this.waitForInventoryTransfer(
             container,
@@ -4605,6 +4750,19 @@ class Warehouse {
               ? `连续 ${uncertainStreak} 次点击都无法确认实物状态，交由上层跳过该木桶`
               : '该槽位取物失败，尝试下一槽位'
           })
+          if (ordinary && error.windowConfirmation) {
+            try {
+              // A timed-out left/right split can leave part of the original
+              // stack on the real cursor. Return it to that exact source before
+              // closing so a full backpack cannot spill it onto the ground.
+              await this.closeUnconfirmedBarrelWithdrawal(container, confirmedClick, sourceSlot, sourceSignature, sourceCount)
+            } catch (cause) {
+              error.withdrawalUnresolved = true
+              this.bot.playerMenuNeedsReread = true
+              error.message += ` 已保留原取货记录，等待核对背包。${cause.message}`
+            }
+            throw error
+          }
           if (error?.recoveryRequired) {
             error.uncertainTransfer = true
             throw error
@@ -4705,6 +4863,25 @@ class Warehouse {
     return Math.max(inventoryIncrease, windowIncrease)
   }
 
+  async closeUnconfirmedBarrelWithdrawal (container, click, sourceSlot, sourceSignature, sourceCount) {
+    if (this.bot.currentWindow === container) {
+      const check = () => this.assertConnectionHealthy()
+      await click.inspect(container, check)
+      const cursor = container.selectedItem
+      const source = container.slots[sourceSlot]
+      if (cursor) {
+        if (physicalStackKey(cursor, this.catalog) !== sourceSignature ||
+            (source && physicalStackKey(source, this.catalog) !== sourceSignature) ||
+            (source?.count || 0) + cursor.count > sourceCount) {
+          throw new Error('光标物品无法安全放回取货前的槽位。')
+        }
+        await click(container, sourceSlot, 0, 0, check)
+        if (container.selectedItem) throw new Error('服务端尚未确认原取货光标已清空。')
+      }
+    }
+    await this.readWithdrawPlayerMenu(click, container)
+  }
+
   async ensureWindowCursorCleared (container, clickWindow = null) {
     if (!container.selectedItem) return true
     // 光标物品优先并回同类型未满堆（整份收得下才点），其次找空格
@@ -4765,7 +4942,7 @@ class Warehouse {
       ? { key: physicalStackKey(item, this.catalog), count: item.count }
       : { key: '', count: 0 })
     const source = before[sourceSlot]
-    await clickWindow(sourceSlot, 0, 1, (slots, cursor) => {
+    const confirmation = await clickWindow(sourceSlot, 0, 1, (slots, cursor) => {
       if (cursor || slots[sourceSlot]) return false
       let increase = 0
       for (let slot = 0; slot < slots.length; slot++) {
@@ -4781,6 +4958,10 @@ class Warehouse {
       }
       return increase === source.count
     })
+    if (!confirmation) return null
+    const destinations = confirmation.slots.flatMap((item, slot) =>
+      slot >= container.inventoryStart && item && item.count > before[slot].count ? [slot] : [])
+    return { ...confirmation, destinationSlot: destinations.length === 1 ? destinations[0] : null }
   }
 
   async movePartialContainerSlotToInventory (container, sourceSlot, count, clickWindow = null, options = {}) {
@@ -4819,7 +5000,10 @@ class Warehouse {
           Number(container.slots[destSlot]?.count || 0) !== targetCount + count || container.selectedItem ||
           physicalStackKey(container.slots[destSlot], this.catalog) !== sourceKey ||
           (container.slots[sourceSlot] && physicalStackKey(container.slots[sourceSlot], this.catalog) !== sourceKey)) {
-        throw Object.assign(new Error('拆分取货后的来源、背包或光标数量不一致。'), { uncertainTransfer: true, recoveryRequired: true })
+        throw Object.assign(new Error('拆分取货后的来源、背包或光标数量不一致。'),
+          options.quickSourceSlot === undefined
+            ? { uncertainTransfer: true, windowConfirmation: { contextLabel: 'barrel_withdraw' } }
+            : { uncertainTransfer: true, recoveryRequired: true })
       }
       return
     }
@@ -4865,6 +5049,7 @@ class Warehouse {
   replaceSyncedChestSlots (chestId, slots) {
     const pending = (this.db.listSlotLedgerPending?.() || []).filter(row => row.chestId === chestId)
     if (!pending.length) return this.db.replaceChestSlots(chestId, slots, { cause: 'sync' })
+    if (pending.some(row => row.context.sourceBoxTake)) throw new Error('木桶仍有源潜影盒待核对，需要原机器人同时核对背包。')
     if (this.hasForeignSlotLeases(chestId)) throw new Error('木桶仍被其他机器人使用，暂不覆盖上次搬运记录。')
     const context = this.db.mergeSlotLedgerContexts([...pending.map(row => row.context), { cause: 'sync' }])
     return this.db.transaction(() => {
@@ -4888,23 +5073,50 @@ class Warehouse {
       if (!chest) throw new Error(`上次搬运的木桶 ${chestId} 未登记，需先核对后再回存。`)
       await this.waitBarrelSlotsFree(chest.chestId)
       // This is the original bot's recovery, not a new transfer by a peer.
+      const alreadyLeased = this.warehouseState.barrelLeases.get(chestId) === this.leaseOwner
       this.leaseBarrel(chestId, { reconcilePending: true })
       try {
+        const source = pending.find(row => row.chestId === chestId)?.context?.sourceBoxTake
+        if (source) {
+          const click = this.withdrawWindowClicker('shulker_take')
+          if (!click) throw new Error('当前协议无法确认上次取出的源潜影盒。')
+          await this.recoverPendingShulkerTake(chest, source, click)
+          continue
+        }
         const snapshot = await readServerContainer(this, chest, this.catalog, this.bot, { validateOffhand: true })
         this.replaceSyncedChestSlots(chestId, snapshot.chestSlots)
         this.noteChestMutation(chestId)
       } finally {
-        this.releaseBarrel(chestId)
+        if (!alreadyLeased) this.releaseBarrel(chestId)
       }
+    }
+  }
+
+  hasPendingOwnSlotLedger () {
+    return (this.db.listSlotLedgerPending?.() || []).some(row => !row.botId || row.botId === this.botId)
+  }
+
+  async recoverWithdrawBeforeInventory () {
+    if (this.hasPendingOwnSlotLedger()) {
+      const click = this.withdrawWindowClicker('barrel_withdraw')
+      if (!click) throw new Error('当前协议无法确认上次取货的实物。')
+      await this.readWithdrawPlayerMenu(click)
+      await this.reconcilePendingSlotLedger()
+    } else {
+      await this.ensureWithdrawPlayerMenuFresh()
     }
   }
 
   // 把一个木桶的实物记录整桶刷新成窗口里的内容。格子账下这也是账本更新的时刻：
   // context 保留入库主人和本次取货的逐格回执，供格子账核对实际差额。
-  refreshChestSnapshot (chest, container, context = {}) {
+  refreshChestSnapshot (chest, container, context = {}, confirmedSlots = null) {
     if (this.hasForeignBarrelLease(chest.chestId)) throw new Error(`木桶 ${chest.chestId} 正被其他任务占用，暂不刷新库存。`)
     const leases = this.warehouseState.barrelSlotLeases.get(chest.chestId)
-    const foreignPending = (this.db.listSlotLedgerPending?.() || []).filter(row => row.chestId === chest.chestId && row.botId !== this.botId)
+    const pending = (this.db.listSlotLedgerPending?.() || []).filter(row => row.chestId === chest.chestId)
+    if (!confirmedSlots && pending.some(row => row.botId === this.botId && row.context?.sourceBoxTake)) {
+      throw new Error('源潜影盒仍待复核，需凭原桶和服务端背包的确认结果更新账本。')
+    }
+    const foreignPending = pending.filter(row => row.botId !== this.botId)
     if (foreignPending.some(row => !leases || ![...leases.keys()].some(owner => owner.botId === row.botId))) {
       throw Object.assign(new Error('这个木桶还有其他机器人的搬运记录待复核，暂不覆盖，请先恢复任务或同步木桶。'), { uncertainTransfer: true })
     }
@@ -4916,11 +5128,10 @@ class Warehouse {
       throw Object.assign(new Error('开窗后其他机器人已刷新这个木桶，请重新开桶核对。'), { uncertainTransfer: true })
     }
     this.db.upsertChest(chest)
-    const slots = this.containerContentItems(container).map(item => ({
-      ...this.catalog.fromPrismarineItem(item),
-      slot: item.slot,
-      amount: item.count
-    }))
+    const toSlot = (item, slot) => ({ ...this.catalog.fromPrismarineItem(item), slot, amount: item.count })
+    const slots = confirmedSlots
+      ? confirmedSlots.slice(0, container.inventoryStart).flatMap((item, slot) => item ? [toSlot(item, slot)] : [])
+      : this.containerContentItems(container).map(item => toSlot(item, item.slot))
     // 其他任务即使刚刚释放了槽位，本窗口仍可能停在它取货前。此时只提交自己占用的格子。
     const foreignSlots = new Set()
     for (let slot = 0; slot < this.expectedContainerSlots(); slot++) {

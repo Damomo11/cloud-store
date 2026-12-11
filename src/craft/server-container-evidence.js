@@ -135,10 +135,11 @@ async function openServerContainer (warehouse, chest, catalog, bot, options = {}
       const item = Item.fromNotch(value)
       return item ? { ...catalog.fromPrismarineItem(item), slot, amount: item.count } : null
     }).filter(Boolean)
-    const player = packet.items.slice(inventoryStart, inventoryEnd).map(value => Item.fromNotch(value)).filter(Boolean)
+    const playerSlots = packet.items.slice(inventoryStart, inventoryEnd).map(value => Item.fromNotch(value))
     return {
       chestSlots,
-      playerItems: catalog.aggregatePrismarineItems(player),
+      playerSlots,
+      playerItems: catalog.aggregatePrismarineItems(playerSlots.filter(Boolean)),
       cursorEmpty: !carried,
       stateId: packet.stateId
     }
@@ -281,6 +282,7 @@ async function openServerContainer (warehouse, chest, catalog, bot, options = {}
     if (!Object.hasOwn(packet, 'carriedItem')) throw new Error('服务端容器快照缺少光标状态。')
     failureReason = 'invalid_snapshot'
     let chestSlots
+    let playerSlots
     let playerItems
     try {
       const decoded = decodePacket(packet)
@@ -288,6 +290,7 @@ async function openServerContainer (warehouse, chest, catalog, bot, options = {}
       if (!decoded.cursorEmpty) throw new Error('服务端光标仍持有物品。')
       latest = decoded
       chestSlots = decoded.chestSlots
+      playerSlots = decoded.playerSlots
       playerItems = decoded.playerItems
     } catch (error) {
       throw new Error(`无法解码服务端容器快照：${error.message}`)
@@ -324,12 +327,12 @@ async function openServerContainer (warehouse, chest, catalog, bot, options = {}
     }
     if (!keepEvidence) {
       evidence.dispose()
-      return { container, chestSlots, playerItems, evidence: null }
+      return { container, chestSlots, playerSlots, playerItems, evidence: null }
     }
     handedOff = true
     openingPackets = null
     lastInvalidation = null
-    return { container, chestSlots, playerItems, evidence }
+    return { container, chestSlots, playerSlots, playerItems, evidence }
   } catch (error) {
     if (openingPackets && Object.isExtensible(error)) {
       const diagnostics = {

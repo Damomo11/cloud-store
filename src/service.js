@@ -437,7 +437,11 @@ class CloudStoreService {
       owners.set(itemKey, ownerUuid)
     }
     for (const [itemKey, ownerUuid] of ownersByKey || []) add(itemKey, ownerUuid)
-    for (const item of items || []) add(item.itemKey, item.ownerUuid || owners.get(item.itemKey) || fallbackOwner?.uuid)
+    for (const item of items || []) {
+      const ownerUuid = item.ownerUuid || owners.get(item.itemKey) || fallbackOwner?.uuid
+      add(item.itemKey, ownerUuid)
+      if (item.withdrawMode === 'shulker_extract') add(item.sourceShulkerItemKey, ownerUuid)
+    }
     if (repack) {
       add(repack.oldBoxItemKey, repack.ownerUuid)
       add(repack.newBoxItem?.itemKey, repack.ownerUuid)
@@ -473,7 +477,8 @@ class CloudStoreService {
 
   clearRecoveryTaskIfInventoryEmpty () {
     const task = this.db.getRecoveryTask(this.botId)
-    if (task?.type === 'withdraw' && this.isWithdrawDeliveryPhase(task.phase)) return
+    if (task?.type === 'withdraw' && (this.isWithdrawDeliveryPhase(task.phase) ||
+        this.bot.playerMenuNeedsReread || this.warehouse?.hasPendingOwnSlotLedger?.())) return
     const held = this.catalog.aggregatePrismarineItems(this.bot.inventory.items())
     if (!held.length) this.db.clearRecoveryTask(this.botId)
   }
@@ -542,6 +547,7 @@ class CloudStoreService {
       await recoverAndResumeCraft(this, this.getCraftController())
       return
     }
+    await this.warehouse?.recoverWithdrawBeforeInventory?.()
     const held = this.catalog.aggregatePrismarineItems(this.bot.inventory.items())
     const pendingRecord = this.db.getShulkerRepackRecovery?.(this.botId) || null
     const pendingRepack = this.resolvePreparedShulkerRepackRecovery()
@@ -3081,7 +3087,8 @@ class CloudStoreService {
       try {
         physical = await this.warehouse.withdrawAllocations(batch, { multiItemWithdraw: context.multiItemWithdraw === true })
       } catch (error) {
-        if (!error?.uncertainTransfer || error?.recoveryRequired) throw error
+        if (!error?.uncertainTransfer || error?.recoveryRequired || error?.withdrawalUnresolved) throw error
+        if (error.windowConfirmation) await this.warehouse.reconcilePendingSlotLedger()
         transferError = error
       }
       const settleMs = Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250))
@@ -6549,6 +6556,7 @@ class CloudStoreService {
   async flushResidual () {
     if (!this.active?.packingInventoryClean && (this.db.hasPendingPacking?.(this.botId) || this.taskPool?.hasInFlightPacking?.(this.botId))) await this.recoverOwnPacking()
     if (this.db.hasPendingCraft?.(this.botId)) throw new Error('存在合成恢复记录，禁止将其残留物记入 momo；请执行 !合成恢复。')
+    await this.warehouse?.recoverWithdrawBeforeInventory?.()
     const held = this.catalog.aggregatePrismarineItems(this.bot.inventory.items())
     const task = this.db.getRecoveryTask(this.botId)
     if (!held.length) {
