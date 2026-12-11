@@ -13,7 +13,12 @@ const DEFAULT_CONFIG = {
     password: '',
     profilesFolder: 'auth-cache',
     version: '1.21.11',
-    locale: 'zh_CN'
+    locale: 'zh_CN',
+    // 客户端视距（区块半径）。mineflayer 默认 'far'（12 区块 = 192 格），2026-12 起
+    // 收敛到 6（96 格）：4 只 bot 同进程共占 ~1.3GB，世界数据是大头；仓库常驻范围
+    // ±15 格、盘点/合成扫描半径 ≤64 格，96 格加载半径已含余量，面积只剩 25%。
+    // 若同步/合成出现边缘区块未加载类症状，在 config 里调回 8 即可，无需改码。
+    viewDistance: 6
   },
   admins: [],
   momoOwner: '__momo__',
@@ -79,6 +84,9 @@ const DEFAULT_CONFIG = {
     pathNoProgressMs: 4000,
     commandDedupeMs: 1500,
     publicCommandDedupeMs: 10000,
+    // [mem] 内存水位日志间隔（进程级）：每 10 分钟一条 rss/heapUsed/external +
+    // 每只 bot 已加载区块列数，排查 oomd 击杀与内存回归用（见 src/memStats.js）。置 0 关闭。
+    memStatsLogMs: 600000,
     teleportRequestTimeoutMs: 15000,
     teleportDetectRadius: 8,
     reconnectDelayMs: 10000,

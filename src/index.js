@@ -44,6 +44,7 @@ const { logLocalError } = require('./localErrorLog')
 const { configureTraceLog } = require('./traceLog')
 const { installConsoleLogBuffer } = require('./consoleLogBuffer')
 const { watchPackLanguage } = require('./packLang')
+const { startMemStatsLog } = require('./memStats')
 
 function createBot (config, onMsaCode) {
   const runtime = viaRuntime
@@ -62,6 +63,12 @@ function createBot (config, onMsaCode) {
 
   if (config.server.profilesFolder) {
     options.profilesFolder = path.resolve(process.cwd(), config.server.profilesFolder)
+  }
+
+  // 2026-12 内存优化：显式收敛视距（mineflayer 默认 'far'=12 区块，4 只 bot 的
+  // 世界数据是进程内存大头）。96 格加载半径覆盖盘点/合成扫描半径 64，详见 config 注释。
+  if (Number(config.server.viewDistance) > 0) {
+    options.viewDistance = Number(config.server.viewDistance)
   }
 
   const bot = mineflayer.createBot(options)
@@ -178,6 +185,17 @@ const botManager = {
 const webConfig = applyRuntimeCatalogVersion(config, viaRuntime)
 const webServer = new CloudStoreWebServer(db, webConfig, currentService, () => botManager, subscriptions)
 webServer.start()
+
+// [mem] 内存水位日志（见 src/memStats.js）：进程级，默认 10 分钟一条；启动这条
+// 就是基线，之后每次热重载/重启都能从日志直接对出内存变化。
+startMemStatsLog({
+  intervalMs: Number(config.timing?.memStatsLogMs ?? 600000),
+  getBotEntries: () => [...states.values()].filter(state => state.bot).map(state => {
+    let columns = null
+    try { columns = state.bot.world?.getColumns?.()?.length ?? null } catch { columns = null }
+    return { name: state.bot.username || state.account?.username || 'bot', columns }
+  })
+})
 
 for (const state of states.values()) {
   if (state.account.enabled) launchBot(state)
