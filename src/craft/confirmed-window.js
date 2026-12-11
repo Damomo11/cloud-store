@@ -8,7 +8,7 @@ const { isEmptySlot } = require('../packing/protocol')
 const { canStackPhysically } = require('../utils')
 const { repeatsPlayerState } = require('./server-container-evidence')
 
-// Scoped to crafting. Modern menu clicks do not acknowledge correctly predicted
+// Modern menu clicks do not acknowledge correctly predicted
 // input/cursor changes. A mismatched stateId still applies the click, then makes
 // Vanilla/Paper send the complete authoritative menu, including carriedItem.
 // Send no speculative changedSlots (1.21.11 uses hashed slots on this packet).
@@ -42,7 +42,12 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
     return { type: shell.type, metadata: shell.metadata, nbt: shell.nbt,
       components: shell.components, removedComponents: shell.removedComponents }
   }
-  const failure = message => Object.assign(new Error(message), { recoveryRequired: true })
+  const contextLabel = options.contextLabel || 'craft'
+  const contextName = {
+    barrel_withdraw: '木桶取货', shulker_take: '取源潜影盒', quick_shulker: '潜影盒取货'
+  }[contextLabel]
+  const failure = (message, detail) => Object.assign(new Error(contextName ? `${contextName}：${detail}` : message),
+    options.markRecoveryRequired === false ? { uncertainTransfer: true } : { recoveryRequired: true })
   const debug = (event, details) => {
     try { emitDebug(event, typeof details === 'function' ? details() : details) } catch { /* Logging cannot affect window confirmation. */ }
   }
@@ -57,10 +62,10 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
     if (options.allowPacking && (!raw || typeof raw !== 'object' ||
       (registry.supportFeature('itemsWithComponents')
         ? !Number.isSafeInteger(raw.itemCount) || raw.itemCount < 0 || (raw.itemCount === 0 && !isEmptySlot(raw))
-        : typeof raw.present !== 'boolean'))) throw failure('invalid packing protocol slot')
+        : typeof raw.present !== 'boolean'))) throw failure('invalid packing protocol slot', '服务端槽位数据无效。')
     const value = Item.fromNotch(raw)
     if (options.allowPacking && value && (!registry.items[value.type] || !Number.isSafeInteger(value.count) || value.count <= 0)) {
-      throw failure('invalid packing item')
+      throw failure('invalid packing item', '服务端物品数据无效。')
     }
     return value
   }
@@ -169,6 +174,7 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
   let quickSourceShell = null
   const click = async function (window, slot, mouseButton, mode, check, accept) {
     check()
+    const reading = slot === -1 && mode === 0 && typeof accept === 'function'
     const quickSourceSlot = options.quickSourceSlot
     // 他 bot 任务占用放行：返回 true 的窗口槽位（window.slots 下标）跳过严格比对，
     // 视为他 bot 正在搬运的临时变化。光标与副手校验不经过这里，始终严格。
@@ -176,11 +182,11 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
     const quickBox = quickSourceSlot !== undefined
     if (quickBox && (!Number.isInteger(quickSourceSlot) || quickSourceSlot < window.inventoryStart ||
       quickSourceSlot >= window.inventoryEnd || !boxShell(window.slots[quickSourceSlot]) || slot === quickSourceSlot)) {
-      throw failure('quick-box source slot changed or was selected for transfer')
+      throw failure('quick-box source slot changed or was selected for transfer', '源盒槽位已改变。')
     }
     if (quickBox) {
       const shell = boxShell(window.slots[quickSourceSlot])
-      if (quickSourceShell && !isDeepStrictEqual(quickSourceShell, shell)) throw failure('quick-box source identity changed between clicks')
+      if (quickSourceShell && !isDeepStrictEqual(quickSourceShell, shell)) throw failure('quick-box source identity changed between clicks', '连续点击之间的源盒身份已改变。')
       quickSourceShell ||= deserialize(serialize(shell))
     }
     const allowedContainer = options.allowContainer &&
@@ -193,7 +199,7 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
       (options.allowPacking && window.type === 'minecraft:shulker_box' && mode === 1 &&
         window.inventoryStart === 27 && window.inventoryEnd === 63 && window.slots.length === 63)
     if (![bot.inventory, bot.currentWindow].includes(window) || !allowed) {
-      throw failure('confirmed craft click lost its inventory window')
+      throw failure('confirmed craft click lost its inventory window', '操作前窗口已改变。')
     }
     const expected = window.slots.map(value => copy(value))
     // The plugin rewrites only this source box's container component while
@@ -204,7 +210,7 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
       : equal(before, after)
     let cursor = copy(window.selectedItem)
     const value = expected[slot]
-    if (mode === 0) {
+    if (mode === 0 && !reading) {
       if (mouseButton === 0) {
         if (sameItem(cursor, value)) {
           const moved = Math.min(value.stackSize - value.count, cursor.count)
@@ -225,19 +231,22 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
         expected[slot] = cursor
         cursor = value
       }
-    } else if (mode !== 1 || !accept) {
-      throw failure('confirmed craft shift-click requires an expected server state')
+    } else if (!reading && (mode !== 1 || !accept)) {
+      throw failure('confirmed craft shift-click requires an expected server state', '整组转移缺少服务端结果校验。')
     }
     const timeoutMs = Math.max(1, Number(config?.craft?.confirmTimeoutMs) || 5000)
     const ignoredRecipePreview = mode === 0 && slot !== 0 &&
       window.type?.match(/^minecraft:(inventory|crafting)$/)
     const previewSlot = ignoredRecipePreview ? 0 : stone && mode === 0 ? 1 : -2
-    debug('executor.window_confirmation_start', { windowId: window.id, slot, mouseButton, mode, timeoutMs })
+    debug('executor.window_confirmation_start', { contextLabel, windowId: window.id, slot, mouseButton, mode, timeoutMs, sentAt: Date.now() })
     const startedAt = performance.now()
     let responseCount = 0
     let incompleteResponseCount = 0
     let rejectedResponseCount = 0
     let firstResponseMs = null
+    let lastResponseMs = null
+    let lastResponseStateId = null
+    let closedByServer = false
     let confirmationMs = null
     let lastRejected = null
     let invalidationCount = 0
@@ -249,7 +258,17 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
     const diagnostics = () => {
       let lastMismatch = null
       if (lastRejected) {
-        if (mode === 1) lastMismatch = { reason: 'shift_state', stateId: lastRejected.stateId }
+        if (mode === 1) lastMismatch = {
+          reason: 'shift_state', stateId: lastRejected.stateId, sourceEmpty: !lastRejected.slots[slot],
+          carried: summarize(lastRejected.carried),
+          playerChanges: lastRejected.slots.slice(window.inventoryStart, window.inventoryEnd)
+            .flatMap((item, index) => {
+              const windowSlot = window.inventoryStart + index
+              return equal(item, expected[windowSlot]) ? [] : [{
+                slot: windowSlot, expected: summarize(expected[windowSlot]), observed: summarize(item)
+              }]
+            })
+        }
         else if (!equal(cursor, lastRejected.carried)) {
           lastMismatch = { reason: 'cursor', expected: summarize(cursor), observed: summarize(lastRejected.carried) }
         } else {
@@ -258,8 +277,9 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
           if (index >= 0) lastMismatch = { reason: 'slot', slot: index, expected: summarize(expected[index]), observed: summarize(lastRejected.slots[index]) }
         }
       }
-      return { windowId: window.id, slot, mouseButton, mode, timeoutMs,
-        elapsedMs: performance.now() - startedAt, firstResponseMs, confirmationMs,
+      return { contextLabel, windowId: window.id, slot, mouseButton, mode, timeoutMs,
+        elapsedMs: performance.now() - startedAt, firstResponseMs, lastResponseMs,
+        lastResponseStateId, closedByServer, confirmationMs,
         responseCount, incompleteResponseCount, rejectedResponseCount, lastMismatch,
         invalidationCount, lastInvalidation, resyncRequestCount, resyncRequestedMs,
         offhandBaselineAvailable: !!offhand?.known, offhandMismatch: !!offhand?.mismatch }
@@ -309,7 +329,9 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
       invalidate('full_content_superseded', { windowId: window.id, stateId: packet.stateId })
       decodeError = null
       responseCount++
-      firstResponseMs ??= performance.now() - startedAt
+      lastResponseMs = performance.now() - startedAt
+      firstResponseMs ??= lastResponseMs
+      lastResponseStateId = packet.stateId
       const raw = packet.items ?? packet.slots
       if (!Array.isArray(raw) || raw.length !== window.slots.length || !Object.hasOwn(packet, 'carriedItem')) {
         incompleteResponseCount++
@@ -318,7 +340,7 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
       try {
         const slots = raw.map(decode)
         const carried = decode(packet.carriedItem)
-        const matches = mode === 1
+        const matches = reading || mode === 1
           ? accept(slots, carried)
           : equal(cursor, carried) && expected.every((value, index) =>
             index === previewSlot || (toleratedSlot && toleratedSlot(index)) ||
@@ -338,6 +360,11 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
     }
     const listeners = [
       ['window_items', onContent], ['container_set_content', onContent],
+      ['close_window', packet => {
+        if (windowId(packet) !== window.id) return
+        closedByServer = true
+        wake()
+      }],
       // Placement clicks can change only the server-derived recipe preview in
       // slot 0. The result slot remains strict for every other click and is
       // validated separately after the whole wave is staged.
@@ -355,11 +382,12 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
         // Packing cancellation stops the next transfer, but first drains this
         // sent click through its response/timeout before a recovery close.
         if (!options.allowPacking) check()
-        if (resyncError) throw failure(`cannot request a fresh craft window snapshot: ${resyncError.message}`)
-        if (decodeError) throw failure(`cannot decode confirmed craft window: ${decodeError.message}`)
+        if (resyncError) throw failure(`cannot request a fresh craft window snapshot: ${resyncError.message}`, '无法请求新的服务端窗口快照。')
+        if (decodeError) throw failure(`cannot decode confirmed craft window: ${decodeError.message}`, '无法读取服务端窗口快照。')
+        if (contextName && closedByServer && !confirmed) throw failure('craft window closed before server confirmation', '服务端在确认转移前关闭了窗口。')
         if (Date.now() >= expires) {
           debug('executor.window_confirmation_timeout', diagnostics)
-          throw failure('server did not confirm the craft window click and cursor')
+          throw failure('server did not confirm the craft window click and cursor', '服务端未确认槽位变化和光标状态。')
         }
         await new Promise(resolve => {
           const timer = setTimeout(() => {
@@ -377,7 +405,7 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
       check()
       if ((bot.currentWindow || bot.inventory) !== window &&
         !(options.allowContainer && !bot.currentWindow && confirmed)) {
-        throw failure('craft window closed before server confirmation')
+        throw failure('craft window closed before server confirmation', '确认结束前窗口已改变。')
       }
       // Mineflayer's content listener updates slots, but not carriedItem. Also
       // mirror the table's 36 player slots so final verification sees real data.
@@ -387,8 +415,15 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
         for (let index = 0; index < 36; index++) bot.inventory.updateSlot(9 + index, copy(confirmed.slots[window.inventoryStart + index]))
       }
       debug('executor.window_click_confirmed', () => ({ ...diagnostics(), stateId: confirmed.stateId }))
+      return { slots: confirmed.slots, carried: confirmed.carried, stateId: confirmed.stateId }
     } catch (cause) {
-      debug('executor.window_confirmation_failure', () => ({ ...diagnostics(), message: cause?.message || String(cause) }))
+      let details
+      try { details = diagnostics() } catch { details = { contextLabel, windowId: window.id, slot, mode } }
+      debug('executor.window_confirmation_failure', { ...details, message: cause?.message || String(cause) })
+      if (options.markRecoveryRequired === false && cause instanceof Error) {
+        cause.uncertainTransfer = true
+        cause.windowConfirmation = details
+      }
       throw cause
     } finally {
       for (const [name, listener] of listeners) bot._client.removeListener(name, listener)
@@ -419,8 +454,10 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
       if (finished) return
       finished = true
       clearTimeout(timer)
+      clearTimeout(answerTimer)
+      if (accepted) bot.playerMenuNeedsReread = false
       for (const [name, listener] of listeners) bot._client.removeListener(name, listener)
-      debug('executor.window_close_confirmed', { windowId: window.id, closed, confirmed: accepted, elapsedMs: performance.now() - startedAt, responseCount })
+      debug('executor.window_close_confirmed', { contextLabel, windowId: window.id, closed, responded, confirmed: accepted, elapsedMs: performance.now() - startedAt, responseCount })
       resolve({ responded, clean: accepted })
     }
     const content = packet => {
@@ -461,6 +498,8 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
         changedSlots: [], cursorItem: emptyClickCursor })
     } catch { finish(false) }
   })
+  // A PICKUP at slot -1 rereads the current menu without moving the cursor.
+  click.inspect = (window, check) => click(window, -1, 0, 0, check, () => true)
   click.close = async window => (await rereadPlayerMenu(window)).clean
   click.reread = window => rereadPlayerMenu(window, { answerWhenResponded: true, closeMenu: false })
   return click

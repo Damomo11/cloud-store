@@ -46,6 +46,13 @@ function fixture ({ mutateRevision = false, sendContent = true, rejectTransfer =
   bot._client.write = (name, packet) => {
     if (name === 'close_window') return
     assert.equal(name, 'window_click')
+    if (packet.windowId === 0 && packet.slot === -1) {
+      const player = windows.createWindow(0, 'minecraft:inventory', 'Inventory')
+      for (let index = 0; index < 36; index++) player.updateSlot(9 + index, server.slots[server.inventoryStart + index])
+      bot._client.emit('window_items', { windowId: 0, stateId: 2,
+        items: player.slots.map(Item.toNotch), carriedItem: Item.toNotch(null) })
+      return
+    }
     pendingResponses++
     maxPendingResponses = Math.max(maxPendingResponses, pendingResponses)
     const respond = () => {

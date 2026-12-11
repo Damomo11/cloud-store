@@ -404,10 +404,11 @@ test('a confirmed take is durable while the next network call is still pending',
 test('another active bot in the same barrel cannot stand in for a disconnected owner’s receipt', t => {
   const { db, warehouse, chest, window } = fixture(t)
   const source = chest(1, [{ ...stone, slot: 0, amount: 5, ownerUuid: 'alice' }])
-  db.markSlotLedgerPending(source.chestId, { cause: 'withdraw', takeKeys: [stone.itemKey] }, 'disconnected')
   const other = new Warehouse({ username: 'other' }, db, warehouse.catalog, warehouse.config, null, warehouse.warehouseState)
   other.botId = 'other'
   other.leaseBarrelSlots(source.chestId, [1])
+  db.markSlotLedgerPending(source.chestId, { cause: 'withdraw', takeKeys: [stone.itemKey] }, 'disconnected')
+  assert.throws(() => other.leaseBarrelSlots(source.chestId, [2]), /待复核/)
   assert.throws(() => warehouse.refreshChestSnapshot(source, window([raw(stone, 4)])), /待复核/)
   assert.equal(db.getBalance('alice', stone.itemKey), 5)
   assert.equal(db.listSlotLedgerPending()[0].botId, 'disconnected')

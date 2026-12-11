@@ -144,15 +144,15 @@ test('an unconfirmed whole-slot transfer stops before repeating a physical click
   f.warehouse.config.craft.confirmTimeoutMs = 5
   f.bot._client.write = (name, packet) => {
     f.packets.push(packet)
-    f.server.acceptClick({ ...packet, item: f.server.slots[packet.slot] })
+    if (packet.slot >= 0) f.server.acceptClick({ ...packet, item: f.server.slots[packet.slot] })
   }
   const key = catalog.fromPrismarineItem(f.container.slots[0]).itemKey
   let confirmed = false
   await assert.rejects(f.warehouse.tryWithdrawExactFrom(f.container, key, 64, [], {
     multiItemWithdraw: true, allowedSlots: new Set([0]), slotLimits: new Map([[0, 64]]),
     onServerConfirmed: () => { confirmed = true }
-  }), { recoveryRequired: true, uncertainTransfer: true })
-  assert.equal(f.packets.length, 1)
+  }), error => error.uncertainTransfer && error.withdrawalUnresolved && !error.recoveryRequired && /木桶取货/.test(error.message))
+  assert.deepEqual(f.packets.map(packet => packet.slot), [0, -1])
   assert.equal(confirmed, false)
 })
 
