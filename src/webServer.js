@@ -372,6 +372,7 @@ class CloudStoreWebServer {
         ok: true,
         loggedIn: false,
         botName: this.botDisplayName(),
+        bots: this.cloudStoreBots(),
         hint: `请先在游戏内输入：/msg ${this.botDisplayName()} 设置密码 你的密码`
       }
     }
@@ -383,6 +384,7 @@ class CloudStoreWebServer {
       loggedIn: true,
       user,
       botName: this.botDisplayName(),
+      bots: this.cloudStoreBots(),
       owners: this.db.listWebOwnersForUser(user),
       defaultOwnerUuid: this.db.getEffectiveDefaultOwnerUuid(user.uuid),
       active: this.activeSnapshot(),
@@ -3310,6 +3312,21 @@ class CloudStoreWebServer {
   botDisplayName () {
     const value = String(this.serviceProvider()?.bot?.username || this.config.server?.botName || this.config.server?.username || '').trim()
     return value && !value.includes('@') ? value : 'NanKinz1'
+  }
+
+  // 全部云仓库 bot（无论是否在线）：客户端私聊发货时从名单里挑在线的用。
+  // name 取实际登录的游戏内名字（spawn 后才是真名）；未上线时游戏名未知，
+  // 用账号 botName 标识代替。botName 可能在初始化时兜底成微软邮箱
+  // （index.js 首次播种 botName || username），带 @ 的一律不返回。
+  cloudStoreBots () {
+    const rows = this.botManagerProvider?.()?.list?.() || []
+    return rows.map(row => {
+      const status = String(row.status || '')
+      const online = status === 'online'
+      const raw = String((online ? row.minecraftName : row.botName) || '').trim()
+      const name = raw && !raw.includes('@') ? raw : ''
+      return { name, online }
+    }).filter(row => row.name)
   }
 
   getSession (req, res) {
