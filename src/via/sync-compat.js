@@ -163,4 +163,32 @@ function installRepairSync (bot) {
   }
 }
 
-module.exports = { installRepairSync }
+// Loaded as a Mineflayer plugin after its internal inventory plugin. Keep
+// wire indices intact for evidence listeners; adapt only Mineflayer's callback.
+function installInventorySync (bot) {
+  const client = bot._client
+  const [receive] = client.listeners('set_player_inventory')
+  if (receive) {
+    client.removeListener('set_player_inventory', receive)
+    client.prependListener('set_player_inventory', packet => {
+      const index = packet.slotId
+      if (!Number.isInteger(index) || index < 0 || index > 40) return
+      const slotId = index < 9 ? index + 36 : index < 36 ? index : index < 40 ? 44 - index : 45
+      receive.call(client, { ...packet, slotId })
+      const open = bot.currentWindow
+      if (open && slotId >= 9 && slotId < 45 && open.inventoryEnd - open.inventoryStart === 36) {
+        const item = bot.inventory.slots[slotId]
+        // Window.updateSlot sets item.slot, so the menu must get its own object.
+        const copy = item && Object.assign(Object.create(Object.getPrototypeOf(item)), item)
+        open.updateSlot(open.inventoryStart + slotId - 9, copy)
+      }
+    })
+  }
+  client.prependListener('close_window', packet => {
+    if (bot.currentWindow && bot.currentWindow.id === (packet.windowId ?? packet.containerId)) {
+      bot.playerMenuNeedsReread = true
+    }
+  })
+}
+
+module.exports = { installInventorySync, installRepairSync }

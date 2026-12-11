@@ -8,6 +8,7 @@ const crypto = require('node:crypto')
 // 注入成功后强制以 26.3（协议号 777）连接；注入失败时连接和初始物品目录都回退 1.21.11，
 // 并跳过 26.3 专用运行钩子。
 const { applyRuntimeCatalogVersion, resolveViaRuntime } = require('./via/runtime-mode')
+const { installInventorySync, installRepairSync } = require('./via/sync-compat')
 let viaReady = false
 try {
   require('./via').activate()
@@ -55,6 +56,7 @@ function createBot (config, onMsaCode) {
     locale: config.server.locale || 'zh_CN',
     disableChatSigning: true,
     logErrors: false,
+    plugins: { warehouseInventorySync: installInventorySync },
     onMsaCode
   }
 
@@ -67,9 +69,7 @@ function createBot (config, onMsaCode) {
   installVehicleDismountCompat(bot)
 
   if (runtime.viaCompat) {
-    // 26.3 的 sync_entity_position 没有 26.1 的速度字段，mineflayer 处理器会 NaN；
-    // 在 mineflayer 处理器之后注册修复监听（详见 via/sync-compat.js）
-    require('./via/sync-compat').installRepairSync(bot)
+    installRepairSync(bot)
   }
 
   // 1.21.6+ 需在 configuration 阶段声明 servux 通道（详见 servux.js 注释）
