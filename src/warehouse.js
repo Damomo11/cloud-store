@@ -33,7 +33,7 @@ class Warehouse {
     this.cushionLeaseRegistry = cushionLeaseRegistry || new CushionLeaseRegistry({
       ttlMs: config.travel?.cushion?.leaseTtlMs
     })
-    this.cushionMovementEnabled = false
+    this.cushionMovementEnabled = config.travel?.cushion?.enabled !== false
     this.cushionTravelDebugEnabled = false
     this.cushionTravel = null
     this.cushionLogWriter = typeof cushionLogWriter === 'function' ? cushionLogWriter : line => console.log(line)

@@ -120,6 +120,7 @@ test('Warehouse cushion travel completes real hops, residual pathing, safe openi
   const pathLogs = []
   const pathCallsOnly = []
   const { warehouse: pathWarehouse } = createWarehouse(pathBot, new CushionLeaseRegistry(), pathLogs, pathCallsOnly)
+  pathWarehouse.setCushionMovementEnabled(false)
   pathWarehouse.setupMovements = Warehouse.prototype.setupMovements.bind(pathWarehouse)
   pathBot.registry = minecraftData
   pathBot.pathfinder.setMovements = movements => { pathBot.pathfinder.movements = movements }

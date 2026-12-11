@@ -104,6 +104,7 @@ const DEFAULT_CONFIG = {
   },
   travel: {
     cushion: {
+      enabled: true,
       leaseTtlMs: 5000,
       clickIntervalMs: 50,
       mountTimeoutMs: 1500,

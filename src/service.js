@@ -172,7 +172,7 @@ class CloudStoreService {
     this.emergencyRescueActive = false
     this.seenMessages = new Map()
     this.craftDebugEnabled = false
-    this.cushionMovementEnabled = false
+    this.cushionMovementEnabled = config.travel?.cushion?.enabled !== false
     this.cushionTravelDebugEnabled = false
     this.craftDebugWriter = line => console.log(line)
     this.cushionDebugWriter = line => console.log(line)
@@ -1120,7 +1120,7 @@ class CloudStoreService {
   formatFleetCushionMovementReply ({ enabled, completed, failed }) {
     const state = enabled ? '开启' : '关闭'
     const summary = completed.length
-      ? `${completed.length} 个机器人（${completed.join('、')}）的坐垫移动模式已${state}，重启后恢复默认寻路。`
+      ? `${completed.length} 个机器人（${completed.join('、')}）的坐垫移动模式已${state}，重启后恢复默认模式。`
       : '坐垫移动模式开关未完成。'
     return summary + (failed.length ? ` 未完成：${failed.join('；')}。` : '')
   }
