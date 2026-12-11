@@ -1,4 +1,5 @@
 const { resolvePlayerEntity: resolveCurrentPlayerEntity } = require('./playerEntityResolver')
+const path = require('node:path')
 const { clampInt, sanitizeChatText, sleep, sumBy, notchYawDeg, notchPitchDeg } = require('./utils')
 const { startTrace, traceEvent, traceSummary, traceStandalone, shortKey } = require('./traceLog')
 const { runHotReload } = require('./hotReload')
@@ -10,6 +11,11 @@ const { nearestEntitySnapshot } = require('./entityDiagnostics')
 // 每日任务（/daily 菜单查询+自动领取）与基础动作命令：与 bot 托管平台
 // （momo-bot-platform smart-runtime）同源移植，平台侧更新时同步维护。
 const { queryDailyTasks, formatDailyTask, whisperDailyTasks } = require('./dailyTasks')
+// 「做任务」：读今天实际任务→跳过正常游玩→按配置步骤执行→重读领奖。
+// dailyQuest 与平台 smart-runtime/dailyQuest.js 字节同源（有测试守护），
+// 差异全部通过 options 注入：recipes（JSON 文件）、executeSteps（步骤
+// 执行器，走 botActions）、hasItem（物品判定，走 botActions.normalizeItemId）。
+const dailyQuest = require('./dailyQuest')
 const botActions = require('./botActions')
 
 const REPAIR_BOTTLE_ITEM_ID = 'minecraft:experience_bottle'
@@ -32,12 +38,17 @@ const CUSHION_DEBUG_RADIUS = 6
 const BOT_ACTION_COMMANDS = new Set(['上车', '下车', '拿出', '副手', '丢弃', '攻击', '挖掘', '右键', '放置', '移动', '注视', 'kiss'])
 // 每日任务 / 停止 / 开始 也不进任务池：菜单互斥锁（每日任务）与
 // 开关位（停止/开始）都是即时操作，走任务池会排在忙碌任务后面失去意义。
-const INSTANT_BOT_COMMANDS = new Set(['每日任务', '停止', '开始'])
+const INSTANT_BOT_COMMANDS = new Set(['每日任务', '停止', '开始', '做任务'])
 // 允许执行基础动作与每日任务的角色：管理员（云仓库侧的权限模型只有管理员
 // 一档，没有平台的白名单/黑名单；这些命令会动 bot 本体，不能开放给普通玩家）。
 const DAILY_TASK_COMMAND = /^!每日任务$/
 const STOP_COMMAND = /^!停止$/
 const START_COMMAND = /^!开始$/
+// 「做任务」：读当天实际任务并按配置步骤执行（平台「做任务」同源）。
+// 步骤配方不进 config.json——单独一个 JSON 文件（config/daily-quest-recipes.json），
+// 每次执行时重读：改这一个文件即生效，不用热重载/重启。
+const DAILY_QUEST_COMMAND = /^!做任务$/
+const DAILY_QUEST_RECIPES_FILE = path.resolve(process.cwd(), 'config', 'daily-quest-recipes.json')
 const KISS_COMMAND = /^!kiss(?:\s+([A-Za-z0-9_]{3,16}))?$/
 
 // 交付流水幂等键的进程级盐：任务序号重启归零，不能与旧批次撞键漏记流水。
@@ -762,6 +773,16 @@ class CloudStoreService {
       this.handleDailyTasksCommand(username, { source }).catch(error => {
         console.error(`[daily-tasks:${this.botId}] failed:`, error)
         this.msg(username, `每日任务查询失败：${error?.message || error}`)
+      })
+      return
+    }
+    // 做任务：与每日任务同一口径——菜单互斥锁与动作队列在 handler 内部，
+    // 不进任务池（进池会被忙碌 bot 挡住，失去意义）。
+    if (DAILY_QUEST_COMMAND.test(normalizedCommand)) {
+      if (this.isDuplicateCommand(username, normalizedCommand, source)) return
+      this.handleDailyQuestCommand(username, { source }).catch(error => {
+        console.error(`[daily-quest:${this.botId}] failed:`, error)
+        this.msg(username, `做任务失败：${error?.message || error}`)
       })
       return
     }
@@ -1532,6 +1553,10 @@ class CloudStoreService {
     // 在各 handler 内部，不重复。
     if (DAILY_TASK_COMMAND.test(text)) {
       await this.handleDailyTasksCommand(username, context)
+      return
+    }
+    if (DAILY_QUEST_COMMAND.test(text)) {
+      await this.handleDailyQuestCommand(username, context)
       return
     }
     if (STOP_COMMAND.test(text)) {
@@ -4009,7 +4034,7 @@ class CloudStoreService {
   // ---------- 每日任务 / 停止开始 / 基础动作（平台 smart-runtime 同源移植） ----------
 
   isInstantBotCommand (text) {
-    return DAILY_TASK_COMMAND.test(text) || STOP_COMMAND.test(text) || START_COMMAND.test(text) || this.isBotActionCommand(text)
+    return DAILY_TASK_COMMAND.test(text) || DAILY_QUEST_COMMAND.test(text) || STOP_COMMAND.test(text) || START_COMMAND.test(text) || this.isBotActionCommand(text)
   }
 
   // 基础动作命令解析：!上车 / !拿出 石头 / !挖掘 准星 / !kiss 玩家名 等，
@@ -4195,6 +4220,123 @@ class CloudStoreService {
       whisperDailyTasks(this.bot, username, tasks.map(formatDailyTask))
     } catch (error) {
       whisperDailyTasks(this.bot, username, [`查询失败：${error?.message || error}`])
+    }
+  }
+
+  // ---------- 「做任务」（平台 smart-runtime/dailyQuest 同源移植） ----------
+
+  // 步骤配方：config/daily-quest-recipes.json，每次执行时重读——
+  // 编辑这一个 JSON 文件即生效，不用热重载/重启。形状与平台网页
+  // 「每日任务步骤」配置一致：{ "all": [步骤…], "任务名": [步骤…] }，
+  // 步骤 {type:'command',command,args} 或 {type:'wait',ticks}。
+  // context.dailyQuestRecipes 供测试注入；dailyQuestRecipesFile 同。
+  loadDailyQuestRecipes (context = {}) {
+    if (context.dailyQuestRecipes !== undefined) return context.dailyQuestRecipes
+    try {
+      const fs = require('node:fs')
+      const file = context.dailyQuestRecipesFile || DAILY_QUEST_RECIPES_FILE
+      if (!fs.existsSync(file)) return {}
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+    } catch (error) {
+      console.warn(`[daily-quest:${this.botId}] 步骤配置读取失败（当作未配置）：${error?.message || error}`)
+      return {}
+    }
+  }
+
+  // 步骤执行器：把配方步骤逐条映射到 botActions（与基础动作命令同一套
+  // 实现——同一套准星几何/背包操作/窗口守卫）。失败不抛出，压进 failures
+  // 由 dailyQuest 汇总成一条（平台 #70 防刷屏口径）。
+  async executeDailyQuestSteps (bot, task) {
+    const failures = []
+    for (let index = 0; index < (task.steps || []).length; index++) {
+      const step = task.steps[index]
+      try {
+        if (step?.type === 'wait') {
+          await sleep(Math.max(0, Number(step.ticks) || 0) * 50)
+        } else if (step?.type === 'command') {
+          const args = Array.isArray(step.args) ? step.args : []
+          switch (step.command) {
+            case '指令': {
+              const text = String(args.join(' ')).trim()
+              if (!text) throw new Error('指令为空')
+              await bot.chat(text)
+              break
+            }
+            case '拿出': await botActions.collectItemToHand(bot, args[0]); break
+            case '副手': await botActions.moveHeldItemToOffhand(bot); break
+            case '丢弃': await botActions.discardInventoryItems(bot, args[0]); break
+            case '切换': bot.setQuickBarSlot?.(Number(args[0]) - 1); break
+            case '攻击': await botActions.attackAtCursor(bot); break
+            case '挖掘': await botActions.digBlockTarget(bot, args); break
+            case '右键': {
+              const before = bot.currentWindow
+              await botActions.rightClickTarget(bot, args)
+              // 任务里的右键同样收尾：打开的容器操作完自动关闭。
+              if (bot.currentWindow && bot.currentWindow !== before) {
+                await botActions.closeBlockingWindow(bot)
+              }
+              break
+            }
+            case '放置': {
+              // 放置前清主手为空/窗口挡路等失败静默重试一次（平台 #70 口径）。
+              try {
+                await botActions.placeAtCursor(bot)
+              } catch {
+                await botActions.closeBlockingWindow(bot)
+                try { await botActions.placeAtCursor(bot) } catch (secondError) {
+                  failures.push({ commandIndex: index, command: step.command, message: String(secondError?.message || secondError) })
+                }
+              }
+              break
+            }
+            case '移动': {
+              const plan = botActions.resolveMovePlan(bot, args)
+              if (!plan) throw new Error('移动命令参数无效。')
+              await botActions.moveTowardsTarget(bot, plan)
+              break
+            }
+            case '注视': await botActions.lookAtPlayer(bot, args[0]); break
+            default: throw new Error(`未知步骤命令：${step.command}`)
+          }
+        } else {
+          throw new Error(`未知步骤类型：${step?.type}`)
+        }
+      } catch (error) {
+        failures.push({ commandIndex: index, command: step?.type === 'wait' ? '等待' : step?.command, message: String(error?.message || error) })
+      }
+    }
+    return { failures }
+  }
+
+  // 「!做任务」：读今天实际任务→跳过正常游玩→按 recipes 执行步骤→
+  // 重读菜单确认并领奖（平台 executeDailyQuests 同源）。权限与每日任务
+  // 同口径（云仓库只有管理员档）；忙时回「忙」与每日任务一致。
+  async handleDailyQuestCommand (username, context = {}) {
+    const privateSource = this.isPrivateSource(context.source)
+    if (!this.isAdmin(username)) {
+      if (privateSource) this.msg(username, '你没有权限使用做任务命令。')
+      return
+    }
+    const name = this.bot.username || this.botId
+    const busy = this.botBusyForAction(username)
+    if (busy) {
+      this.msg(username, `${busy}，请稍后再试做任务。`)
+      return
+    }
+    if (this.config.debugChat) console.log(`[daily-quest:${name}] ${username} -> 做任务`)
+    try {
+      const options = {
+        ...context.dailyTaskOptions,
+        dailyTaskRecipes: this.loadDailyQuestRecipes(context),
+        hasItem: (bot, itemId) => Boolean(botActions.findInventoryItem(bot, itemId)),
+        executeSteps: (bot, task) => this.executeDailyQuestSteps(bot, task),
+        log: message => console.log(`[daily-quest:${name}] ${message}`)
+      }
+      const result = await this.runBotAction(() => dailyQuest.executeDailyQuests(this.bot, options))
+      whisperDailyTasks(this.bot, username, result.lines?.length ? result.lines : result.notice ? [result.notice] : ['今日没有需要做的任务。'])
+    } catch (error) {
+      whisperDailyTasks(this.bot, username, [`做任务失败：${error?.message || error}`])
     }
   }
 
@@ -6857,6 +6999,7 @@ class CloudStoreService {
       // 基础动作 / 每日任务 / 停止开始（平台 smart-runtime 同源命令）：
       // 私聊省略 ! 前缀也要能触发。
       '每日任务',
+      '做任务',
       '停止',
       '开始',
       '上车',

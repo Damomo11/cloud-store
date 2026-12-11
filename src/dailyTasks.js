@@ -34,61 +34,124 @@ function formatDailyTask (task) {
 
 async function queryDailyTasks (bot, options = {}) {
   return withMenuAction(bot, async () => {
+    // ownedWindow=当前读的窗口（含玩家预开的），selfOpened=本命令发 /daily
+    // 打开的窗口对象，finally 只关自己开的；玩家预先打开的窗口不替玩家关。
     let ownedWindow = null
+    let selfOpened = null
     const attempted = new Set()
-    try {
+
+    // 打开每日任务菜单（没有现成窗口时发 /daily）。领取奖励后服务器会自动
+    // 关闭菜单：关窗不算失败，从这里重新拉菜单核对后继续处理。
+    const openDailyMenu = async () => {
       if (!bot.currentWindow) {
         await waitForMenuUpdate(bot, () => bot.chat('/daily'), { ...options, waitForChange: true })
-        ownedWindow = bot.currentWindow
+        selfOpened = bot.currentWindow
       }
-      let tasks = parseDailyTasks(webRemoteWindowView(bot))
+      ownedWindow = bot.currentWindow
+      return parseDailyTasks(webRemoteWindowView(bot))
+    }
+
+    // 读当前窗口的任务列表；窗口被服务器关掉时返回 null（调用方重开核对）。
+    // 换成了别的菜单时抛错：绝不把替代 GUI 当每日任务读。
+    const readCurrent = () => {
+      if (!bot.currentWindow) return null
+      try {
+        return parseDailyTasks(webRemoteWindowView(bot))
+      } catch (error) {
+        if (ownedWindow && bot.currentWindow === ownedWindow) throw error
+        throw new Error('每日任务菜单已关闭或切换，请重新查询确认领取情况。')
+      }
+    }
+
+    const sameTasks = (a, b) =>
+      Array.isArray(a) && Array.isArray(b) &&
+      a.map(task => task.description).join('|') === b.map(task => task.description).join('|')
+
+    let tasks
+    try {
+      tasks = await openDailyMenu()
       if (tasks[0]?.notice) return tasks
-      const window = bot.currentWindow
-      const initial = tasks.map(task => task.description).join('|')
-      const read = () => {
-        if (bot.currentWindow !== window) throw new Error('每日任务菜单已关闭或切换，请重新查询确认领取情况。')
-        const snapshot = webRemoteWindowView(bot)
-        const current = parseDailyTasks(snapshot)
-        if (current.map(task => task.description).join('|') !== initial) throw new Error('每日任务内容已变化，请重新查询。')
-        return { snapshot, current }
-      }
+      // 点击领取后菜单可能被服务器关闭/重开；每次点击前都以当前窗口重立基准，
+      // 但点击后窗口换成"别的菜单对象"时立即停止领取（防同形状替代 GUI 误点），
+      // 已核对的结果照常返回。
+      let replaced = false
       for (const slot of DAILY_TASK_SLOTS) {
-        const { current } = read()
+        if (replaced) break
+        let current = readCurrent()
+        if (!current) {
+          // 上一项领取后服务器关了菜单：重开再继续。
+          tasks = await openDailyMenu()
+          if (tasks[0]?.notice) return tasks
+          current = readCurrent()
+        }
+        if (current[0]?.notice) return current
+        if (!sameTasks(current, tasks)) throw new Error('每日任务内容已变化，请重新查询。')
         const task = current.find(task => task.slot === slot)
-        if (!task.canClaim || task.claimed) continue
+        if (!task || !task.canClaim || task.claimed) continue
         // One interaction per claimable slot, with no automatic retries. A
         // successful click is not proof of payment; confirm using the lore.
-        attempted.add(slot)
         try {
           await waitForMenuUpdate(bot, () => {
-            const latest = read().current.find(task => task.slot === slot)
+            const latest = readCurrent()?.find(task => task.slot === slot)
+            if (!latest) throw new Error('任务菜单已关闭，未点击。')
             if (latest.claimed || !latest.canClaim) throw new Error('任务领取状态已变化')
+            attempted.add(slot)
             return bot.clickWindow(slot, 0, 0)
           }, options)
-          const confirmed = read().current.find(task => task.slot === slot)
-          if (!confirmed.claimed) {
+          let confirmed = readCurrent()?.find(task => task.slot === slot)
+          if (confirmed && !confirmed.claimed) {
             await waitForMenuUpdate(bot, () => {}, { ...options, waitForChange: true })
-            read()
+            confirmed = readCurrent()?.find(task => task.slot === slot)
           }
+          if (confirmed?.claimed) {
+            if (readCurrent()) tasks = readCurrent()
+            continue
+          }
+          // 点击后菜单被服务器关掉（领奖即关）：重开核对领取结果。
+          if (!bot.currentWindow) {
+            const fresh = await openDailyMenu()
+            if (fresh[0]?.notice) return fresh
+            const rechecked = fresh.find(task => task.slot === slot)
+            if (rechecked?.claimed) {
+              tasks = fresh
+              continue
+            }
+          }
+          throw new Error('领取未确认')
         } catch (error) {
           // Keep other slots available only if the original menu and task
           // identities are still intact. Never click into a replacement GUI.
-          read()
+          if (bot.currentWindow && bot.currentWindow !== ownedWindow) {
+            replaced = true
+            options.log?.(`每日任务槽位 ${slot} 领取未确认：${error?.message || error}`)
+            continue
+          }
+          // 我们自己菜单上的失败：关窗状态下先重开核对这一项再继续。
+          if (!bot.currentWindow) {
+            const fresh = await openDailyMenu()
+            if (fresh[0]?.notice) return fresh
+            const rechecked = fresh.find(task => task.slot === slot)
+            if (rechecked?.claimed) {
+              tasks = fresh
+              continue
+            }
+          }
           options.log?.(`每日任务槽位 ${slot} 领取未确认：${error?.message || error}`)
         }
       }
-      tasks = read().current
-      return tasks.map(task => ({
+      // 窗口被替换时绝不再读替代 GUI：以最后核对的基准返回。
+      const final = replaced ? tasks : (readCurrent() || tasks)
+      return final.map(task => ({
         ...task,
         claimAttempted: attempted.has(task.slot) && !task.claimed
       }))
     } finally {
       // Only close the valid daily menu opened by this command. A pre-existing
       // menu or a window the server switched to belongs to another workflow.
-      if (ownedWindow && bot.currentWindow === ownedWindow) {
+      if (selfOpened && bot.currentWindow === selfOpened) {
         try {
           parseDailyTasks(webRemoteWindowView(bot))
-          if (typeof bot.closeWindow === 'function') await bot.closeWindow(ownedWindow)
+          if (typeof bot.closeWindow === 'function') await bot.closeWindow(selfOpened)
         } catch {}
       }
     }
