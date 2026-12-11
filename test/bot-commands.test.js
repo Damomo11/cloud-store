@@ -145,19 +145,56 @@ test('一个槽位点击失败不影响其他有效槽位，失败任务不声�
   assert.deepEqual(bot.clicks, [[12, 0, 0], [14, 0, 0]])
 })
 
-test('领取后窗口切换/关闭立即停止，不能按同槽号点击其他菜单', async () => {
-  for (const replacement of [null, { ...dailyWindow(), title: '商店' }, dailyWindow()]) {
+test('领取后窗口被替换成立即停止领取（同源平台语义：不再报查询失败）', async () => {
+  // 平台 2026-12-09 修复后的语义：服务器领奖即自动关窗/换窗——旧版把
+  // 这当"查询失败"误报（奖励实际已到账）。现在：关窗=重开核对；
+  // 换成别的菜单=立即停止领取、绝不再点击，但结果如实返回不抛错。
+  for (const replacement of [{ ...dailyWindow(), title: '商店' }, dailyWindow()]) {
     const bot = menuBot()
+    const logs = []
     bot.clickWindow = async slot => {
       bot.clicks.push([slot, 0, 0])
       bot.currentWindow = replacement
       bot.emit('windowClose')
-      if (replacement) bot.emit('windowOpen', replacement)
+      bot.emit('windowOpen', replacement)
     }
-    await assert.rejects(() => queryDailyTasks(bot, fast), /菜单已关闭或切换/)
-    assert.deepEqual(bot.clicks, [[12, 0, 0]])
-    assert.deepEqual(bot.closed, [])
+    const result = await queryDailyTasks(bot, { ...fast, log: message => logs.push(message) })
+    assert.deepEqual(bot.clicks, [[12, 0, 0]], '只点过第一个可领槽位')
+    assert.deepEqual(bot.closed, [], '不关闭外来窗口')
+    assert.ok(logs.some(message => /领取未确认/.test(message)), '留有未确认日志')
+    assert.equal(result.length, 3)
   }
+})
+
+test('领取后服务器关闭菜单（领奖即关）不再报失败：重开核对后正常返回', async () => {
+  const bot = menuBot()
+  let opened = 0
+  bot.chat = text => {
+    bot.sent.push(text)
+    if (text === '/daily') {
+      // 第二次打开时该槽位已领取（真实服务器领奖后的状态）。
+      if (++opened > 1) {
+        bot.currentWindow = dailyWindow()
+        bot.currentWindow.slots[12] = item('正常游玩累计活跃 15 分钟', '15/15', '已领取', '今日活跃')
+        bot.emit('windowOpen', bot.currentWindow)
+        return
+      }
+      bot.currentWindow = dailyWindow()
+      bot.emit('windowOpen', bot.currentWindow)
+    }
+  }
+  bot.clickWindow = async slot => {
+    bot.clicks.push([slot, 0, 0])
+    // 领取成功：服务器发奖并自动关闭菜单（真实服务器行为）。
+    bot.currentWindow = null
+    bot.emit('windowClose')
+  }
+  const result = await queryDailyTasks(bot, { ...fast, menuTimeoutMs: 200 })
+  assert.equal(result[0].claimed, true)
+  assert.equal(result[0].claimAttempted, false, '已领取后不再标注待确认')
+  assert.deepEqual(bot.clicks, [[12, 0, 0]], '不重复点击')
+  assert.ok(bot.sent.filter(text => text === '/daily').length >= 2, '关窗后重开核对')
+  assert.equal(bot.currentWindow, null)
 })
 
 test('私聊输出限制长度、不向公屏发送、不接受无效收件人', () => {
@@ -363,5 +400,217 @@ test('menuView 与 dailyTasks 和平台版本保持同源（字节一致）', as
       fs.readFileSync(path.join(platformRoot, file), 'utf8'),
       `${file} 与平台版本不同步`
     )
+  }
+})
+
+// ---------- 「做任务」（平台 dailyQuest 同源 + cloud-store JSON 配置） ----------
+
+test('dailyQuest.js 与平台版本保持同源（字节一致）', async () => {
+  const fs = require('node:fs')
+  const path = require('node:path')
+  const platformRoot = path.resolve(__dirname, '..', '..', 'momo-bot-platform', 'smart-runtime')
+  if (!fs.existsSync(platformRoot)) return // 平台仓库不在旁边时跳过
+  assert.equal(
+    fs.readFileSync(path.join(__dirname, '..', 'src', 'dailyQuest.js'), 'utf8'),
+    fs.readFileSync(path.join(platformRoot, 'dailyQuest.js'), 'utf8'),
+    'dailyQuest.js 与平台版本不同步'
+  )
+})
+
+test('做任务：管理员触发，读任务→跳过正常游玩→按 all 配置执行步骤→重读领奖；非管理员拒绝', async () => {
+  const { service, bot, sent } = makeService({ admin: true })
+  const fastMenu = { menuTimeoutMs: 200, menuSettleMs: 5, menuIdleMs: 10, questSettleMs: 1 }
+  bot._client = new EventEmitter()
+  // /daily 菜单：第一轮读出 1 个待做任务（探索 8 区块）+ 1 个正常游玩（要跳过）。
+  // 全部步骤执行后（服务器计数推进）重读时全部已领取。
+  const windowWithClaimed = claimed => {
+    const win = dailyWindow()
+    win.slots[12] = item('正常游玩累计活跃 15 分钟', '15/15', claimed ? '已领取' : '› 左键领取奖励', '今日活跃')
+    win.slots[14] = item('探索 8 个不同的区块', claimed ? '8/8' : '0/8', claimed ? '已领取' : '完成目标后可领取奖励', '出门走走')
+    return win
+  }
+  let round = 0
+  const commandLog = []
+  bot.chat = text => {
+    commandLog.push(text)
+    sent.push(text)
+    if (text === '/daily') {
+      round += 1
+      bot.currentWindow = windowWithClaimed(round > 1)
+      bot.emit('windowOpen', bot.currentWindow)
+    } else if (text.startsWith('/rtp')) {
+      // 步骤指令：服务器计数推进。
+      round += 0.5
+    }
+  }
+  bot.clickWindow = async slot => {
+    bot.currentWindow.slots[slot].customLore[3] = '已领取'
+    bot._client.emit('set_slot', { windowId: 1, slot })
+  }
+  bot.closeWindow = async () => { bot.currentWindow = null }
+  bot.entity = { position: new (require('vec3').Vec3)(0, 64, 0) }
+  bot.inventory = { items: () => [{ name: 'scaffolding', count: 10 }], slots: [] }
+  bot.heldItem = null
+  const original = service.handleDailyQuestCommand.bind(service)
+  service.handleDailyQuestCommand = (username, context) => original(username, {
+    ...context,
+    dailyTaskOptions: fastMenu,
+    // JSON 配置注入：all = 一份步骤同时推进全部任务。
+    dailyQuestRecipes: { all: [{ type: 'command', command: '指令', args: ['/rtp'] }] }
+  })
+  service.handleIncoming('Admin', '做任务', 'messagestr:private', { channel: 'private' })
+  // 异步链（runBotAction 队列 + 两轮菜单读 + 步骤执行 + 重读领奖）：轮询等回执
+  // （waitForMenuUpdate 的 settle 各段叠加后整体秒级，留足 8 秒窗口）。
+  for (let attempt = 0; attempt < 400 && !sent.some(text => text.startsWith('/msg Admin')); attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  // 步骤指令已发、领奖已点、回执走私聊。
+  assert.ok(commandLog.includes('/rtp'), 'all 步骤的指令已执行: ' + JSON.stringify(commandLog))
+  assert.ok(commandLog.includes('/daily'), '读任务菜单打开过')
+  const replies = sent.filter(text => text.startsWith('/msg Admin'))
+  assert.ok(replies.some(text => /all 已执行|all 步骤已执行|已完成并领取/.test(text)), JSON.stringify(replies))
+  // 正常游玩（挂着就涨）按 all 口径也直接被 all 覆盖、不单独执行。
+
+  // 非管理员：拒绝。
+  const denied = makeService({ admin: false })
+  const deniedSent = []
+  denied.bot.chat = text => deniedSent.push(text)
+  await denied.service.handleDailyQuestCommand('Nobody', { source: 'messagestr:private' })
+  assert.ok(deniedSent.some(text => /没有权限/.test(text)), '非管理员拒绝')
+})
+
+test('做任务：物资预检走 botActions 判定——背包有脚手架放行放置步骤，缺则提示准备', async () => {
+  const { service, bot, sent } = makeService()
+  const fastMenu = { menuTimeoutMs: 200, menuSettleMs: 5, menuIdleMs: 10, questSettleMs: 1 }
+  bot._client = new EventEmitter()
+  const window = dailyWindow()
+  window.slots[14] = item('探索 8 个不同的区块', '0/8', '完成目标后可领取奖励', '出门走走')
+  window.slots[12] = item('正常游玩累计活跃 15 分钟', '15/15', '› 左键领取奖励', '今日活跃')
+  bot.chat = text => {
+    sent.push(text)
+    if (text === '/daily') {
+      bot.currentWindow = window
+      bot.emit('windowOpen', bot.currentWindow)
+    }
+  }
+  bot.clickWindow = async () => {}
+  bot.closeWindow = async () => { bot.currentWindow = null }
+  bot.entity = { position: new (require('vec3').Vec3)(0, 64, 0) }
+  // 背包空：放置步骤的脚手架预检不过 → 提示准备、不执行步骤。
+  bot.inventory = { items: () => [], slots: [] }
+  bot.heldItem = null
+  const original = service.handleDailyQuestCommand.bind(service)
+  service.handleDailyQuestCommand = (username, context) => original(username, {
+    ...context,
+    dailyTaskOptions: fastMenu,
+    dailyQuestRecipes: { all: [{ type: 'command', command: '放置', args: ['12', '65', '10'] }] }
+  })
+  await service.handleDailyQuestCommand('Admin', { source: 'messagestr:private' })
+  const starved = sent.filter(text => text.startsWith('/msg Admin'))
+  assert.ok(starved.some(text => /请先给 Bot 准备：.*脚手架/.test(text)), JSON.stringify(starved))
+  // 补 3 个脚手架再发：放行。
+  sent.length = 0
+  bot.inventory = { items: () => [{ name: 'scaffolding', count: 3 }], slots: [] }
+  await service.handleDailyQuestCommand('Admin', { source: 'messagestr:private' })
+  const supplied = sent.filter(text => text.startsWith('/msg Admin'))
+  assert.ok(!supplied.some(text => /请先给 Bot 准备/.test(text)), JSON.stringify(supplied))
+})
+
+test('做任务：窗口开着时「拿出」不再被 GUI 阻挡（closeBlockingWindow 先关窗）', async () => {
+  // 平台 2026-12-11 实锤同款修复：有每日任务菜单开着时 equip 点错窗口。
+  const { service, bot } = makeService()
+  const fastMenu = { menuTimeoutMs: 200, menuSettleMs: 5, menuIdleMs: 10 }
+  bot._client = new EventEmitter()
+  bot.entity = { position: new (require('vec3').Vec3)(0, 64, 0) }
+  bot.inventory = { items: () => [{ name: 'scaffolding', count: 10 }], slots: [] }
+  bot.currentWindow = { id: 1, title: '【每日任务】', inventoryStart: 27, slots: Array(63).fill(null) }
+  const closed = []
+  const equips = []
+  bot.closeWindow = async window => {
+    closed.push(window)
+    bot.currentWindow = null
+    bot.emit('windowClose', window)
+  }
+  bot.equip = async (item, destination) => equips.push([item.name, destination])
+  await botActions.collectItemToHand(bot, 'scaffolding')
+  assert.equal(closed.length, 1, '挡路的窗口先关掉')
+  assert.deepEqual(equips, [['scaffolding', 'hand']], '关窗后 equip 成功')
+  // 没窗口时是空操作。
+  await botActions.collectItemToHand(bot, 'scaffolding')
+  assert.equal(closed.length, 1)
+  assert.deepEqual(equips, [['scaffolding', 'hand'], ['scaffolding', 'hand']])
+})
+
+test('做任务：recipes JSON 文件加载——文件不存在时为空对象、非法 JSON 容错、合法形状透传', async () => {
+  const { service } = makeService()
+  const fs = require('node:fs')
+  const path = require('node:path')
+  const os = require('node:os')
+  // 文件不存在：{}（当作未配置）。
+  assert.deepEqual(service.loadDailyQuestRecipes({ dailyQuestRecipesFile: path.join(os.tmpdir(), 'no-such-recipes.json') }), {})
+  // 非法 JSON：容错为 {}。
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cloud-quest-recipes-'))
+  try {
+    const bad = path.join(root, 'bad.json')
+    fs.writeFileSync(bad, '{oops', 'utf8')
+    assert.deepEqual(service.loadDailyQuestRecipes({ dailyQuestRecipesFile: bad }), {})
+    // 合法形状：透传。
+    const good = path.join(root, 'good.json')
+    const recipes = { all: [{ type: 'command', command: '指令', args: ['/rtp'] }] }
+    fs.writeFileSync(good, JSON.stringify(recipes), 'utf8')
+    assert.deepEqual(service.loadDailyQuestRecipes({ dailyQuestRecipesFile: good }), recipes)
+    // 数组形状：拒绝为 {}。
+    fs.writeFileSync(good, '[]', 'utf8')
+    assert.deepEqual(service.loadDailyQuestRecipes({ dailyQuestRecipesFile: good }), {})
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+test('做任务：步骤执行器全命令映射与失败静默汇总（不抛出、不刷屏）', async () => {
+  const { service } = makeService()
+  const botActionsStubs = []
+  const bot = {
+    chat: text => botActionsStubs.push(['chat', text]),
+    setQuickBarSlot: slot => botActionsStubs.push(['quickbar', slot]),
+    entity: { position: new (require('vec3').Vec3)(0, 64, 0) },
+    inventory: { items: () => [], slots: [] },
+    currentWindow: null
+  }
+  // 直接 stub botActions 的各执行函数（不真动 mineflayer）。
+  const saved = {}
+  const stubbed = ['collectItemToHand', 'moveHeldItemToOffhand', 'discardInventoryItems', 'attackAtCursor', 'digBlockTarget', 'rightClickTarget', 'placeAtCursor', 'moveTowardsTarget', 'lookAtPlayer', 'closeBlockingWindow']
+  for (const name of stubbed) {
+    saved[name] = botActions[name]
+    botActions[name] = async function stub (...callArgs) { botActionsStubs.push([name, ...callArgs.map(a => (a && a.name) || a)]) }
+  }
+  const savedResolve = botActions.resolveMovePlan
+  botActions.resolveMovePlan = () => ({ kind: 'position' })
+  try {
+    const result = await service.executeDailyQuestSteps(bot, {
+      name: 'test', steps: [
+        { type: 'command', command: '指令', args: ['/spawn'] },
+        { type: 'wait', ticks: 1 },
+        { type: 'command', command: '拿出', args: ['scaffolding'] },
+        { type: 'command', command: '副手' },
+        { type: 'command', command: '丢弃', args: ['dirt'] },
+        { type: 'command', command: '切换', args: ['3'] },
+        { type: 'command', command: '攻击' },
+        { type: 'command', command: '挖掘', args: ['准星'] },
+        { type: 'command', command: '右键', args: ['准星'] },
+        { type: 'command', command: '放置', args: ['12', '65', '10'] },
+        { type: 'command', command: '移动', args: ['东', '3'] },
+        { type: 'command', command: '注视', args: ['Admin'] },
+        { type: 'command', command: '未知命令', args: [] }
+      ]
+    })
+    const executedNames = botActionsStubs.map(row => row[0])
+    for (const expected of ['chat', 'collectItemToHand', 'moveHeldItemToOffhand', 'discardInventoryItems', 'quickbar', 'attackAtCursor', 'digBlockTarget', 'rightClickTarget', 'placeAtCursor', 'moveTowardsTarget', 'lookAtPlayer']) {
+      assert.ok(executedNames.includes(expected), '步骤 ' + expected + ' 未执行: ' + JSON.stringify(executedNames))
+    }
+    assert.equal(result.failures.length, 1, '未知命令静默进 failures')
+    assert.match(result.failures[0].message, /未知步骤命令/)
+  } finally {
+    Object.assign(botActions, saved)
+    botActions.resolveMovePlan = savedResolve
   }
 })

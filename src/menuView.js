@@ -94,6 +94,7 @@ function waitForMenuUpdate (bot, action, options = {}) {
   const timeoutMs = options.menuTimeoutMs ?? 4000
   const settleMs = options.menuSettleMs ?? 400
   const idleMs = options.menuIdleMs ?? 1200
+  const closeGraceMs = options.menuCloseGraceMs ?? 150
   return new Promise((resolve, reject) => {
     let actionDone = false
     let changed = false
@@ -125,7 +126,11 @@ function waitForMenuUpdate (bot, action, options = {}) {
       listeners.push([target, event, listener])
     }
     on(bot, 'windowOpen', window => { changed = true; readyWindow = window; opening = false; arm(settleMs) })
-    on(bot, 'windowClose', () => { changed = true; opening = false; clearTimeout(quietTimer) })
+    on(bot, 'windowClose', () => {
+      changed = true
+      // 关窗即结论（点击领取后服务器关闭菜单）：不再等超时，宽限半拍收尾。
+      if (actionDone) arm(closeGraceMs)
+    })
     on(bot, 'end', () => finish(new Error('Bot 已断开连接。')))
     on(bot._client, 'open_window', () => { changed = true; opening = bot.currentWindow !== readyWindow; clearTimeout(quietTimer); if (!opening) arm(settleMs) })
     // Mineflayer handles these packets first, so snapshots here contain the

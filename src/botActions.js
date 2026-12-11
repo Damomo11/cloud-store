@@ -10,6 +10,14 @@
 
 const { Vec3 } = require('vec3')
 const { goals } = require('mineflayer-pathfinder')
+// equip/toss 前关挡路窗口用：waitForMenuUpdate 在 menuView（与平台 menuView
+// 同源）。require 放函数体内避免模块加载环（menuView 不依赖 botActions，
+// 这里只是保持依赖方向单一）。
+let waitForMenuUpdateLazy = null
+function waitForMenuUpdate (bot, action, options = {}) {
+  if (!waitForMenuUpdateLazy) waitForMenuUpdateLazy = require('./menuView').waitForMenuUpdate
+  return waitForMenuUpdateLazy(bot, action, options)
+}
 
 const OFF_HAND_SLOT = 45
 
@@ -44,11 +52,27 @@ function findInventoryItem (bot, itemId) {
   return bot.inventory.items().find(item => normalizeItemId(item?.name) === target)
 }
 
+// equip/clickWindow 的硬限制（平台 2026-12-11 实锤）：mineflayer 的窗口点击
+// 走的永远是 bot.currentWindow（没开窗才是背包）。有菜单/容器开着时把物品
+// 拿主手，点击包带的是那个窗口的 windowId+槽位号——编号语义完全错位，
+// 服务器直接拒绝交易，equip 失败（「拿出 脚手架」被 GUI 挡住全挂）。
+// 执行背包操作前把挡路的窗口关掉——无论谁开的。
+async function closeBlockingWindow (bot, options = {}) {
+  if (!bot.currentWindow) return
+  if (typeof bot.closeWindow !== 'function') return
+  const window = bot.currentWindow
+  try {
+    await waitForMenuUpdate(bot, () => bot.closeWindow(window), options)
+  } catch {}
+}
+
 async function collectItemToHand (bot, itemId) {
   if (!bot.entity || !bot.inventory || typeof bot.equip !== 'function') throw new Error('机器人尚未进入服务器。')
   const target = displayItemId(itemId)
   const item = findInventoryItem(bot, itemId)
   if (!item) throw new Error(target)
+  // 有窗口开着时 equip 会点错窗口（见 closeBlockingWindow 注释）：先关。
+  await closeBlockingWindow(bot)
   await bot.equip(item, 'hand')
   return { item: item.name || target }
 }
@@ -63,6 +87,8 @@ async function moveHeldItemToOffhand (bot) {
     throw error
   }
   const destination = heldItem ? 'off-hand' : 'hand'
+  // 有窗口开着时 equip 会点错窗口（见 closeBlockingWindow 注释）：先关。
+  await closeBlockingWindow(bot)
   await bot.equip(item, destination)
   return { destination, item: item.name || '物品' }
 }
@@ -75,6 +101,8 @@ async function discardInventoryItems (bot, itemId) {
     error.code = 'ITEM_MISSING'
     throw error
   }
+  // 有窗口开着时 tossStack 的点击会点错窗口（见 closeBlockingWindow 注释）：先关。
+  await closeBlockingWindow(bot)
   let stacks = 0
   let items = 0
   while (true) {
@@ -552,6 +580,7 @@ module.exports = {
   normalizeItemId,
   displayItemId,
   findInventoryItem,
+  closeBlockingWindow,
   collectItemToHand,
   moveHeldItemToOffhand,
   discardInventoryItems,
