@@ -512,3 +512,79 @@ test('large multi-item withdraw replenishes geometry budget on cache reset and s
   assert.ok(traceFlags.length > 1300)
   assert.ok(traceFlags.every(flag => flag === false), '批量取货选源评估不应触发 container_approach trace 刷屏')
 })
+
+test('scarce item using unique mixed shulker is not starved by earlier item with alternative chest', async () => {
+  const data = fixture({
+    boxes: [
+      box('mixed', 8, 1, { containedItemKey: 'campfire', containedItemId: 'minecraft:campfire' }),
+      box('alt-campfire', 8, 1, { containedItemKey: 'campfire', containedItemId: 'minecraft:campfire' }),
+      box('mixed', 8, 1, { containedItemKey: 'cherry_sign', containedItemId: 'minecraft:cherry_sign' })
+    ],
+    slots: [slot('mixed', 'near-mixed', 1), slot('alt-campfire', 'far-alt', 10)]
+  })
+  data.service.warehouse.prepareContainerApproach = async (_source, { approach }) => ({ ...approach, pathVerified: true })
+  const plan = await runtime(data, [
+    { itemKey: 'campfire', itemId: 'minecraft:campfire', displayName: '营火', amount: 8 },
+    { itemKey: 'cherry_sign', itemId: 'minecraft:cherry_sign', displayName: '樱花木告示牌', amount: 8 }
+  ])
+  const covered = data.service.sumWithdrawCoverageByKey(plan.allocations)
+  assert.equal(covered.get('request:0'), 8)
+  assert.equal(covered.get('request:1'), 8)
+  assert.equal(plan.allocations.find(a => a.requestIndex === 0).sourceShulkerItemKey, 'alt-campfire')
+  assert.equal(plan.allocations.find(a => a.requestIndex === 1).sourceShulkerItemKey, 'mixed')
+})
+
+test('higher-gain reallocation of a single mixed shulker succeeds without false approach error', async () => {
+  const data = fixture({
+    loose: [{ itemKey: 'slab', itemId: 'minecraft:dark_oak_slab', amount: 13 }],
+    boxes: [
+      box('mixed', 12, 1, { containedItemKey: 'slab', containedItemId: 'minecraft:dark_oak_slab' }),
+      box('mixed', 61, 1, { containedItemKey: 'trapdoor', containedItemId: 'minecraft:dark_oak_trapdoor' })
+    ],
+    slots: [slot('slab', 'loose-chest', 2, 13), slot('mixed', 'mixed-chest', 1)]
+  })
+  data.service.warehouse.prepareContainerApproach = async (_source, { approach }) => ({ ...approach, pathVerified: true })
+  // 模拟 stockTarget 顺位把 mixed 给了第一项 slab(12)，而实际联合规划把唯一 mixed 让给了更高收益的 trapdoor(61)
+  data.service.buildWithdrawPlanForRequest = () => ({
+    notices: [],
+    allocations: [
+      { itemKey: 'slab', amount: 13, requestIndex: 0 },
+      { itemKey: 'slab', amount: 12, requestIndex: 0 }
+    ]
+  })
+  const plan = await runtime(data, [
+    { itemKey: 'slab', itemId: 'minecraft:dark_oak_slab', displayName: '深色橡木台阶', amount: 25 },
+    { itemKey: 'trapdoor', itemId: 'minecraft:dark_oak_trapdoor', displayName: '深色橡木活板门', amount: 61 }
+  ])
+  const covered = data.service.sumWithdrawCoverageByKey(plan.allocations)
+  assert.equal(covered.get('request:0'), 13)
+  assert.equal(covered.get('request:1'), 61)
+})
+
+test('coverage gap still distinguishes unknown geometry from unreachable sources after ready probes', async () => {
+  const unknownData = fixture({
+    boxes: [box('box-a', 8, 1), box('box-b', 8, 1, { containedItemKey: 'dirt', containedItemId: 'minecraft:dirt' })],
+    slots: [slot('box-a', 'ready-chest', 1), slot('box-b', 'unknown-chest', 5)],
+    resolve: chest => chest.chestId === 'unknown-chest'
+      ? { status: 'unknown', reason: 'unloaded' }
+      : { status: 'ready', position: { x: chest.x, y: 0, z: 0 }, distance: chest.x }
+  })
+  unknownData.service.warehouse.prepareContainerApproach = async (_source, { approach }) => ({ ...approach, pathVerified: true })
+  await assert.rejects(runtime(unknownData, [
+    { ...unknownData.item, amount: 8 },
+    { itemKey: 'dirt', itemId: 'minecraft:dirt', amount: 8 }
+  ]), /开桶落脚点或路径尚未确认/)
+
+  const unreachableData = fixture({
+    boxes: [box('box-a', 8, 1), box('box-b', 8, 1, { containedItemKey: 'dirt', containedItemId: 'minecraft:dirt' })],
+    slots: [slot('box-a', 'ready-chest', 1), slot('box-b', 'blocked-chest', 5)],
+    resolve: chest => chest.chestId === 'blocked-chest'
+      ? { status: 'unreachable', reason: 'no_openable_stand' }
+      : { status: 'ready', position: { x: chest.x, y: 0, z: 0 }, distance: chest.x }
+  })
+  unreachableData.service.warehouse.prepareContainerApproach = async (_source, { approach }) => ({ ...approach, pathVerified: true })
+  await assert.rejects(runtime(unreachableData, [
+    { ...unreachableData.item, amount: 8 },
+    { itemKey: 'dirt', itemId: 'minecraft:dirt', amount: 8 }
+  ]), /没有可达的固定货源/)
+})
