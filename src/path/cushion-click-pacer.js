@@ -2,7 +2,7 @@
 
 const { sleep: defaultSleep } = require('../utils')
 
-const MIN_CLICK_INTERVAL_MS = 67
+const MIN_CLICK_INTERVAL_MS = 50
 
 class CushionClickPacer {
   constructor ({ intervalMs = MIN_CLICK_INTERVAL_MS, now = Date.now, sleep = defaultSleep } = {}) {
