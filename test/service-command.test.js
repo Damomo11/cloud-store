@@ -90,6 +90,21 @@ test('a private command repeated inside the old dedupe window creates two reques
   assert.equal(fixture.commandLogs.length, 2)
 })
 
+test('isDuplicateCommand 过期后放行，seenMessages 清扫后保持有界', async () => {
+  const fixture = createService()
+  fixture.service.config.timing.commandDedupeMs = 40
+  assert.equal(fixture.service.isDuplicateCommand('Admin', '!存', 'test'), false, '首次放行')
+  assert.equal(fixture.service.isDuplicateCommand('Admin', '!存', 'test'), true, '窗口内判重')
+  await new Promise(resolve => setTimeout(resolve, 60))
+  assert.equal(fixture.service.isDuplicateCommand('Admin', '!存', 'test'), false, '过期后同指令放行')
+  // 2026-12 之前这张表只进不出：塞 20 条早已过期的垃圾条目，写入新键时应被内联清扫
+  for (let i = 0; i < 20; i++) fixture.service.seenMessages.set(`ghost|!x${i}`, 1)
+  assert.equal(fixture.service.isDuplicateCommand('Admin', '!取', 'test'), false)
+  const live = [...fixture.service.seenMessages.entries()].filter(([, expiresAt]) => expiresAt > Date.now())
+  assert.equal(live.length, fixture.service.seenMessages.size, '过期条目全部被清扫')
+  assert.ok(fixture.service.seenMessages.size <= 3, '表大小只跟窗口内活跃指令数走')
+})
+
 test('admin bot game command bypasses shared task dedupe', async () => {
   const fixture = createService()
   fixture.service.handleIncoming('Admin', '!指令 /say hello', 'chat', { channel: 'public' })

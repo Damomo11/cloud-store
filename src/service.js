@@ -1288,20 +1288,29 @@ class CloudStoreService {
     }
   }
 
+  // seenMessages 存「过期时间戳」而非「上次出现时间」，写入时顺带清扫过期项：
+  // 表大小只跟窗口内活跃指令数走，不随连接时长无限累积（2026-12 之前只进不出，
+  // 是指令链路里唯一的无界结构；模式对齐 taskPool.acceptIncoming 的内联清扫）。
+  pruneSeenMessages (now) {
+    for (const [entry, expiresAt] of this.seenMessages) {
+      if (now >= expiresAt) this.seenMessages.delete(entry)
+    }
+  }
+
   isDuplicateCommand (username, message, source) {
     const text = this.normalizeCommandText(message)
     if (!text.startsWith('!')) return false
 
     const key = `${username.toLowerCase()}|${text}`
     const now = Date.now()
-    const last = this.seenMessages.get(key) || 0
     const dedupeMs = this.config.timing.commandDedupeMs || 1500
-    if (now - last < dedupeMs) {
+    if (now < (this.seenMessages.get(key) || 0)) {
       if (this.config.debugChat) console.log(`[command:dedupe] ignored duplicate from ${source}: ${username} -> ${this.redactSensitiveText(text)}`)
       return true
     }
 
-    this.seenMessages.set(key, now)
+    this.seenMessages.set(key, now + dedupeMs)
+    this.pruneSeenMessages(now)
     return false
   }
 
@@ -1371,9 +1380,9 @@ class CloudStoreService {
 
     const key = `${username}|${command}|${message}`
     const now = Date.now()
-    const last = this.seenMessages.get(key) || 0
-    if (now - last < 1000) return null
-    this.seenMessages.set(key, now)
+    if (now < (this.seenMessages.get(key) || 0)) return null
+    this.seenMessages.set(key, now + 1000)
+    this.pruneSeenMessages(now)
 
     return { username, command }
   }
