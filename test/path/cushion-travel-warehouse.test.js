@@ -7,8 +7,9 @@ const Warehouse = require('../../src/warehouse')
 const { DEFAULT_CONFIG } = require('../../src/config')
 const { CushionLeaseRegistry } = require('../../src/path/cushion-lease-registry')
 
-function createFixture (cushionLeaseRegistry = null, debugLines = null) {
+function createFixture (cushionLeaseRegistry = null, debugLines = null, cushionEnabled = true) {
   const config = structuredClone(DEFAULT_CONFIG)
+  config.travel.cushion.enabled = cushionEnabled
   const bot = {
     username: 'BotA',
     entity: { position: { x: 0, y: 64, z: 0 } },
@@ -53,9 +54,34 @@ test('path mode keeps the original gotoNear stand and pathfinder flow', async ()
   assert.deepEqual(f.pathCalls, [{ x: 11, y: 64, z: 0 }])
 })
 
-test('path mode stays silent by default even when the cushion logger exists', async () => {
+test('warehouse starts in cushion mode and falls back to path when the route is incomplete', async () => {
+  const f = createFixture()
+  let cushionCalls = 0
+  f.warehouse.cushionTravel = {
+    approach: async () => {
+      cushionCalls++
+      return { outcome: 'exhausted', dismounted: true }
+    },
+    abort: () => {}
+  }
+
+  assert.equal(f.warehouse.cushionMovementEnabled, true)
+  await f.warehouse.gotoNear(10, 64, 0)
+
+  assert.equal(cushionCalls, 1)
+  assert.deepEqual(f.pathCalls, [{ x: 11, y: 64, z: 0 }])
+})
+
+test('warehouse starts in path mode when config disables cushion movement', () => {
+  const f = createFixture(null, null, false)
+
+  assert.equal(f.warehouse.cushionMovementEnabled, false)
+})
+
+test('path mode stays silent when explicitly selected even when the cushion logger exists', async () => {
   const debugLines = []
   const f = createFixture(null, debugLines)
+  f.warehouse.setCushionMovementEnabled(false)
 
   await f.warehouse.gotoNear(10, 64, 0)
 
@@ -68,6 +94,7 @@ test('cushion debug logs explain path selection without creating a cushion contr
   const debugLines = []
   const f = createFixture(null, debugLines)
 
+  f.warehouse.setCushionMovementEnabled(false)
   f.warehouse.setCushionTravelDebugEnabled(true)
   await f.warehouse.gotoNear(10, 64, 0)
 
@@ -90,6 +117,7 @@ test('cushion debug logs explain path selection without creating a cushion contr
 test('a failing cushion debug writer cannot suppress default pathfinder movement', async () => {
   const f = createFixture(null, [])
   f.warehouse.cushionTravelDebugWriter = () => { throw new Error('debug sink unavailable') }
+  f.warehouse.setCushionMovementEnabled(false)
   f.warehouse.setCushionTravelDebugEnabled(true)
 
   await f.warehouse.gotoNear(10, 64, 0)
@@ -102,6 +130,7 @@ test('path failures emit detailed diagnostic boundaries before propagating', asy
   const debugLines = []
   const f = createFixture(null, debugLines)
   f.warehouse.cushionTravelDebugWriter = line => debugLines.push(line)
+  f.warehouse.setCushionMovementEnabled(false)
   f.warehouse.gotoGoalWithRecovery = async () => {
     const error = new Error('path unavailable')
     error.code = 'PATH_UNAVAILABLE'
@@ -409,6 +438,7 @@ test('cylinder container navigation keeps direct pathing when cushion mode is di
     yOffsets: [0]
   }
   f.warehouse.getCylinderStandCandidates = () => [{ x: 10, y: 64, z: 0 }]
+  f.warehouse.setCushionMovementEnabled(false)
   const calls = []
   f.warehouse.cushionTravel = {
     approach: async options => calls.push(options),

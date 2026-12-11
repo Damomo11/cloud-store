@@ -56,6 +56,7 @@ function fixture ({ origin = new Vec3(12.5, 64, 0.5), cylinder = null, floor = t
     }
   }
   const warehouse = new Warehouse(bot, {}, {}, config)
+  warehouse.setCushionMovementEnabled(false)
   const traces = []
   warehouse.trace = (phase, event, fields) => traces.push({ phase, event, ...fields })
   const pathGoals = []
