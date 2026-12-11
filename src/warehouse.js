@@ -3350,7 +3350,7 @@ class Warehouse {
               }
             }
             if (!returned) {
-              const recoverableBox = liveSourceBox()
+              const recoverableBox = repackState ? liveSourceBox() : this.findInventoryItemByKey(sourceKey)
               try {
                 await this.returnShulkerToChest(chest, recoverableBox, { lease, ownerUuid: allocation.ownerUuid })
               } catch (returnError) {
@@ -3818,9 +3818,9 @@ class Warehouse {
       ? (expectedItemKey && this.findInventoryItemByKey(expectedItemKey)) || this.findAnyInventoryShulker()
       : this.bot.inventory.items().find(item => item.slot === sourceSlot && item.count === 1 &&
         this.catalog.fromPrismarineItem(item).itemKey === expectedItemKey)
+    await this.clearCursorBeforeClick(sourceSlot, expectedItemKey)
     const box = findBox()
     if (!box) throw new Error('背包中找不到可快捷打开的潜影盒。')
-    await this.clearCursorBeforeClick()
     const normalized = this.catalog.fromPrismarineItem(box)
     this.debug(`quick shulker click ${normalized.displayName || normalized.itemId} key=${normalized.itemKey.slice(-6)} slot=${box.slot}`)
 
@@ -3839,32 +3839,47 @@ class Warehouse {
         return window
       }
       // 手势没被服务器识别时，右键会把盒子拿到光标上；点回原格放回后重试
-      if (this.bot.inventory?.selectedItem) {
+      if (attempt < 2) {
         this.trace('decision', 'shulker_click_no_window_return_box', {
           sourceBox: { key: normalized.itemKey, keyTail: shortKey(normalized.itemKey), slot: box.slot },
           attempt,
-          decision: '右键后没有收到潜影盒窗口，盒子可能停在光标上，先放回原格再重试'
+          decision: '未收到开盒窗口，先核对服务端光标与源盒，再有限重试'
         })
-        await this.bot.clickWindow(box.slot, 0, 0)
-        await sleep(Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250)))
+        await this.clearCursorBeforeClick(box.slot, normalized.itemKey)
       }
       if (attempt < 2) await sleep(250)
     }
     throw new Error('在背包内右键潜影盒后，没有收到潜影盒窗口。')
   }
 
-  async clearCursorBeforeClick () {
+  async clearCursorBeforeClick (sourceSlot = null, expectedItemKey = '') {
+    const confirmed = createConfirmedWindowClicker(this.bot, this.catalog, this.config,
+      (event, details) => this.trace('open', event, details))
+    if (confirmed) {
+      const answer = await confirmed.reread(this.bot.inventory)
+      if (!answer.responded) {
+        const error = new Error('快捷开盒前未收到服务端背包与光标快照，已停止操作。')
+        error.uncertainTransfer = true
+        throw error
+      }
+    }
     const cursor = this.bot.inventory?.selectedItem
     if (!cursor) return
     const slots = this.bot.inventory.slots || []
-    const emptySlot = slots.findIndex((item, slot) => slot >= 9 && slot < 45 && !item)
+    const restoreSource = Number.isInteger(sourceSlot) && sourceSlot >= 9 && sourceSlot < 45 &&
+      !slots[sourceSlot] && cursor.count === 1 && this.catalog.fromPrismarineItem(cursor).itemKey === expectedItemKey
+    const emptySlot = restoreSource ? sourceSlot : slots.findIndex((item, slot) => slot >= 9 && slot < 45 && !item)
     if (emptySlot < 0) throw new Error('光标上残留物品且背包没有空位，无法快捷打开潜影盒。')
     this.trace('decision', 'shulker_click_cursor_clear', {
       cursorItem: { name: cursor.name || cursor.itemId || 'unknown', slot: emptySlot },
       decision: '点击盒子前光标不为空，先把光标物品放回背包空格'
     })
-    await this.bot.clickWindow(emptySlot, 0, 0)
-    await sleep(Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250)))
+    if (confirmed) {
+      await confirmed(this.bot.inventory, emptySlot, 0, 0, () => this.assertConnectionHealthy())
+    } else {
+      await this.bot.clickWindow(emptySlot, 0, 0)
+      await sleep(Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250)))
+    }
   }
 
   // 快捷开盒取物后的 NBT 校验失败，先别急着报错：关闭所有容器，重新打开该盒，
