@@ -62,3 +62,32 @@ test('cushion diagnostics distinguish sticky serial leases from expired one-shot
   assert.equal(cushion.leaseExpired, false)
   assert.equal(cushion.reason, 'leased_by_other_bot')
 })
+
+test('cushion diagnostics treat signed negative server entity ids as valid', () => {
+  const id = -1055888145
+  const bot = {
+    username: 'BotA',
+    game: { dimension: 'overworld' },
+    entity: {
+      position: { x: 0, y: 64, z: 0 },
+      attributes: { 'player.entity_interaction_range': { value: 6 } }
+    },
+    entities: {
+      [id]: { id, name: 'cushion', position: { x: 4, y: 64, z: 0 } }
+    }
+  }
+  const diagnostics = new CushionTravelDiagnostics({
+    bot,
+    botId: 'bota',
+    leaseRegistry: { leases: new Map() },
+    isEnabled: () => true,
+    interactionRange: 5.2,
+    now: () => 1000
+  })
+
+  const [cushion] = diagnostics.localCushionSnapshot({
+    target: { x: 8, y: 64, z: 0 }
+  }).entities
+  assert.equal(cushion.id, id)
+  assert.equal(cushion.reason, 'available')
+})

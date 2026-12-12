@@ -2,6 +2,7 @@
 
 const {
   distanceBetween,
+  isValidEntityId,
   normalizeCushionName
 } = require('./cushion-candidate-planner')
 const {
@@ -115,7 +116,7 @@ class CushionTravelDiagnostics {
           Number(lease.expiresAt) <= currentTime
         )
         let reason = 'available'
-        if (!Number.isInteger(entityId) || entityId < 0) reason = 'invalid_id'
+        if (!isValidEntityId(entityId)) reason = 'invalid_id'
         else if (!position) reason = 'invalid_position'
         else if (!sameDimension) reason = 'dimension_mismatch'
         else if (isVisited) reason = 'visited'
@@ -123,7 +124,7 @@ class CushionTravelDiagnostics {
         else if (!withinInteractionRadius) reason = 'outside_interaction_radius'
         else if (!improvesTarget) reason = 'no_target_progress'
         result.push({
-          id: Number.isInteger(entityId) ? entityId : null,
+          id: isValidEntityId(entityId) ? entityId : null,
           dimension: entityDimension || null,
           position,
           key,

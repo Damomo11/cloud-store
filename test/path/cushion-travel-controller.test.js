@@ -211,6 +211,23 @@ test('a route records every cushion entity it clicks in order', async () => {
   assert.deepEqual(finish.cushionEntityIds, [1, 2, 3])
 })
 
+test('signed negative server entity ids are preserved through cushion ownership', async () => {
+  const f = createControllerFixture()
+  const id = -1055888145
+  f.bot.entities = {
+    [id]: { id, name: 'cushion', position: { x: 4, y: 64, z: 0 } }
+  }
+
+  const result = await f.controller.approach({
+    target: { x: 4, y: 64, z: 0 },
+    maxHops: 1
+  })
+
+  assert.equal(result.outcome, 'arrived')
+  assert.equal(f.clicks(), 1)
+  assert.deepEqual(result.cushionEntityIds, [id])
+})
+
 test('a residual cushion explicitly taken over by the route is recorded as owned', async () => {
   const f = createControllerFixture()
   f.bot.vehicle = { id: 99, name: 'cushion', position: { x: 0, y: 64, z: 0 } }

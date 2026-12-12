@@ -4,6 +4,7 @@ const Vec3 = require('vec3')
 const { sleep: defaultSleep } = require('../utils')
 const {
   distanceBetween,
+  isValidEntityId,
   normalizeCushionName,
   planCushionHop
 } = require('./cushion-candidate-planner')
@@ -861,7 +862,7 @@ class CushionTravelController {
   validateCandidate (candidate) {
     const entity = candidate?.entity
     const expectedId = Number(candidate?.entityId)
-    const live = Number.isInteger(expectedId) && this.bot.entities?.[expectedId]
+    const live = isValidEntityId(expectedId) && this.bot.entities?.[expectedId]
     if (!live || live !== entity || Number(live.id) !== expectedId || normalizeCushionName(live.name) !== 'cushion') {
       throw cushionError('CUSHION_ENTITY_CHANGED', 'cushion entity changed before click')
     }
@@ -973,7 +974,7 @@ class CushionTravelController {
 
   recordCushionOwnership (state, entityId, stage) {
     const id = Number(entityId)
-    if (!Number.isInteger(id) || id < 0) {
+    if (!isValidEntityId(id)) {
       throw cushionError('CUSHION_VEHICLE_CONFLICT', 'cushion entity id is unavailable')
     }
     if (state.cushionEntityIds.has(id)) return false
