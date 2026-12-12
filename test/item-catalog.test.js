@@ -1,6 +1,7 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const ItemCatalog = require('../src/itemCatalog')
+const StoreDb = require('../src/db')
 
 function typedString (value) {
   return { type: 'string', value }
@@ -194,6 +195,79 @@ test('BreweryX potion ignores brew data and tooltip hidden components', () => {
 
   const renamed = catalog.fromPrismarineItem(createItem([9, 8, 7, 6], [44, 70, 53, 16], '另一瓶药'))
   assert.notEqual(first.itemKey, renamed.itemKey)
+})
+
+test('adding YuiBrew bottle metadata to a BreweryX potion keeps the loose and boxed identities', () => {
+  const catalog = createCatalog()
+  const itemId = 'minecraft:potion'
+  for (const name of ['绿牛典藏版', '建筑药水', '大师建筑药水']) {
+    const brewData = { 'breweryx:brewdata': [86, 1, 0, 0] }
+    const before = catalog.fromServuxItem({ id: itemId, count: 1, components: {
+      'minecraft:custom_data': { PublicBukkitValues: brewData },
+      'minecraft:custom_name': { text: name },
+      'minecraft:potion_contents': { custom_color: 32768 }
+    } })
+    const components = [
+      customData({ PublicBukkitValues: { type: 'compound', value: {
+        'breweryx:brewdata': typedByteArray(brewData['breweryx:brewdata']),
+        'yuibrew:bottle_v1': typedString('{"quality":10}')
+      } } }),
+      { type: 'custom_name', data: { text: name } },
+      { type: 'potion_contents', data: { customColor: 32768 } }
+    ]
+    const after = catalog.fromPrismarineItem({ name: 'potion', count: 1, components })
+
+    assert.equal(after.itemKey, before.itemKey, name)
+    assert.match(after.metaJson, /yuibrew:bottle_v1/)
+    assert.equal(catalog.fromContainerEntry({ itemId, count: 1, components }).itemKey, before.itemKey)
+    assert.equal(catalog.canonicalizeStoredItem(after).itemKey, before.itemKey)
+  }
+})
+
+test('YuiBrew metadata is ignored for all potion forms while other fields keep their identity', () => {
+  const catalog = createCatalog()
+  const bottleData = { 'yuibrew:bottle_v1': '{"quality":6}' }
+  const component = data => ({ type: 'custom_data', data })
+  const key = (name, components) => catalog.fromPrismarineItem({ name, count: 1, components }).itemKey
+  for (const name of ['potion', 'splash_potion', 'lingering_potion']) {
+    const base = [{ type: 'potion_contents', data: { customColor: 32768 } }]
+    assert.equal(key(name, [...base, component({ PublicBukkitValues: bottleData })]), key(name, base))
+    const stableData = { 'example:variant': 'special' }
+    assert.equal(key(name, [...base, component({ PublicBukkitValues: { ...stableData, ...bottleData } })]),
+      key(name, [...base, component({ PublicBukkitValues: stableData })]))
+    assert.notEqual(key(name, [...base, component({ PublicBukkitValues: { ...stableData, ...bottleData } })]), key(name, base))
+    assert.equal(key(name, [...base, component({ ...stableData, PublicBukkitValues: bottleData })]),
+      key(name, [...base, component(stableData)]))
+  }
+  assert.notEqual(key('paper', [component({ PublicBukkitValues: bottleData })]), key('paper', []))
+})
+
+test('catalog migration merges saved potion keys and preserves inventory ownership', t => {
+  const catalog = createCatalog()
+  const db = new StoreDb(':memory:', { admins: [] })
+  t.after(() => db.close())
+  const potion = catalog.fromServuxItem({ id: 'minecraft:potion', count: 1, components: {
+    'minecraft:custom_name': { text: '建筑药水' }
+  } })
+  const legacy = { ...potion, itemKey: 'minecraft:potion|old-bottle-key', metaJson: JSON.stringify({
+    metadata: null,
+    components: [
+      ...JSON.parse(potion.metaJson).components,
+      { type: 'custom_data', data: { PublicBukkitValues: { 'yuibrew:bottle_v1': '{"quality":6}' } } }
+    ]
+  }) }
+  db.upsertChest({ chestId: '1,2,3', x: 1, y: 2, z: 3, blockName: 'barrel' })
+  db.replaceChestSlots('1,2,3', [{ ...potion, slot: 0 }, { ...legacy, slot: 1 }], { ownerBySlot: { 0: 'alice', 1: 'bob' } })
+  db.adjustUnlocated('alice', legacy.itemKey, 1)
+
+  assert.equal(db.setCatalog(catalog).moved, 1)
+  assert.equal(db.getBalance('alice', potion.itemKey), 2)
+  assert.equal(db.getBalance('bob', potion.itemKey), 1)
+  assert.equal(db.getUnlocatedAmount('alice', potion.itemKey), 1)
+  assert.deepEqual(db.db.prepare('SELECT slot, item_key, owner_uuid FROM slot_ledger ORDER BY slot').all(), [
+    { slot: 0, item_key: potion.itemKey, owner_uuid: 'alice' },
+    { slot: 1, item_key: potion.itemKey, owner_uuid: 'bob' }
+  ])
 })
 
 // 2026-11-24 绿牛典藏版案：同一瓶 BreweryX 药水，Servux 隔空读到占位符 lore

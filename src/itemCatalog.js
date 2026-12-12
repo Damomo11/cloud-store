@@ -561,7 +561,8 @@ class ItemCatalog {
     // 线 sync 写 3099d1fa、开窗实测 a6530f2f，取货按账本开 7 桶全扑空 5/5 卡死
     //（2026-11 线案）。剥后两路都归一成无 block_state 形状，桶档重算即合并。
     const noBlockState = this.stripBlockStateComponentsForFingerprint(itemId, undamaged)
-    const stripped = this.stripVolatileMetaForFingerprint(itemId, noBlockState)
+    const potionMeta = this.stripYuiBrewBottleDataForFingerprint(itemId, noBlockState)
+    const stripped = this.stripVolatileMetaForFingerprint(itemId, potionMeta)
     // 药水 potion_contents 两代形状归一：8月开窗解码（potionId 数字 + 驼峰空字段）
     // vs Servux/26.x（potion 字符串）。不归一则同一瓶药水 sync 记 c1ce82、开窗
     // 算 2138bb，取货按账本开 7 桶全扑空（2026-11-20 长抗火药水案）。空字段一律
@@ -575,6 +576,24 @@ class ItemCatalog {
     }
     if (this.isNoteBlock(itemId)) return this.canonicalNoteBlockMetaForFingerprint(fireworksUnified)
     return this.sortMetaComponentsForFingerprint(fireworksUnified)
+  }
+
+  // 药水从木桶进入背包时可能新增 YuiBrew 标记。库存指纹忽略该字段，原始元数据照常保存。
+  stripYuiBrewBottleDataForFingerprint (itemId, meta) {
+    if (!/^minecraft:(?:(?:splash|lingering)_)?potion$/.test(itemId) || !Array.isArray(meta?.components)) return meta
+    const bottleKey = 'yuibrew:bottle_v1'
+    const components = meta.components.flatMap(component => {
+      const values = component?.data?.PublicBukkitValues
+      if (component?.type !== 'custom_data' || !values || !Object.hasOwn(values, bottleKey)) return [component]
+
+      const data = { ...component.data }
+      const remainingValues = { ...values }
+      delete remainingValues[bottleKey]
+      if (Object.keys(remainingValues).length) data.PublicBukkitValues = remainingValues
+      else delete data.PublicBukkitValues
+      return Object.keys(data).length ? [{ ...component, data }] : []
+    })
+    return { ...meta, components }
   }
 
   // potion_contents 组件指纹归一：顶层组件里 type === 'potion_contents' 的
