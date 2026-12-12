@@ -136,7 +136,8 @@ const DEFAULT_CONFIG = {
     // 打开后内容、拆盒过程、取出数量、放回结果和每个决策；排查取货失败时把日志发回即可。
     enabled: true,
     directory: 'logs',
-    retentionDays: 14
+    retentionDays: 14,
+    runtimeIntervalMs: 5000
   },
   resourcePack: {
     autoAccept: true

@@ -10,7 +10,7 @@ const Vec3 = require('vec3')
 const { sleep, sumBy, notchYawDeg, notchPitchDeg, stableStringify, canStackPhysically, physicalStackKey } = require('./utils')
 const { logLocalError } = require('./localErrorLog')
 const { isFatalProtocolReadError } = require('./botConnection')
-const { traceEvent, shortKey } = require('./traceLog')
+const { traceEvent, measureTracePhase, shortKey } = require('./traceLog')
 const { openServerContainer, readServerContainer, snapshotCraftWindow } = require('./craft/server-container-evidence')
 const { createConfirmedDepositor } = require('./craft/confirmed-deposit')
 const { createConfirmedWindowClicker } = require('./craft/confirmed-window')
@@ -2241,11 +2241,12 @@ class Warehouse {
           withdrawn.push({ ...itemInfo, amount: moved })
           const serverConfirmed = options.multiItemWithdraw &&
             (ownTake === 0 || ownConfirmed) && (claimTake === 0 || claimConfirmed)
-          const settleStartedAt = Date.now()
+          const settleStartedAt = performance.now()
           if (!serverConfirmed) await sleep(this.config.timing.containerSettleMs)
           this.trace('take', 'withdraw_settle', {
             scope: 'barrel_item', serverConfirmed: Boolean(serverConfirmed),
-            waitedMs: Date.now() - settleStartedAt,
+            requestedMs: serverConfirmed ? 0 : this.config.timing.containerSettleMs,
+            waitedMs: Math.round(performance.now() - settleStartedAt),
             skippedMs: serverConfirmed ? Number(this.config.timing.containerSettleMs) || 0 : 0
           })
           this.debug(`withdraw moved ${moved} ${itemInfo.displayName || key} from ${this.describeChest(chest)} remaining=${job.remaining}`)
@@ -4780,10 +4781,11 @@ class Warehouse {
         !container.selectedItem && !this.bot.inventory?.selectedItem
       allPassesConfirmed &&= serverConfirmed
       const settleMs = Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250))
-      const settleStartedAt = Date.now()
+      const settleStartedAt = performance.now()
       if (!serverConfirmed) await sleep(settleMs)
       this.trace('take', 'withdraw_settle', {
-        scope: 'take_pass', serverConfirmed, waitedMs: Date.now() - settleStartedAt,
+        scope: 'take_pass', serverConfirmed, requestedMs: serverConfirmed ? 0 : settleMs,
+        waitedMs: Math.round(performance.now() - settleStartedAt),
         skippedMs: serverConfirmed ? settleMs : 0
       })
       // 轮末按轮首冻结的排除集重数自有格子：他 bot 占用格的增减不计入本轮。
@@ -5891,7 +5893,9 @@ class Warehouse {
       chest: this.describeChest(chest),
       from: this.describePosition(this.bot.entity.position)
     })
-    const approach = await this.gotoForContainer(chest)
+    const trace = this.activeTrace?.kind === 'withdraw' ? this.activeTrace : null
+    const approach = await measureTracePhase(trace, 'barrel_approach', { chestId: chest.chestId },
+      () => this.gotoForContainer(chest))
     const block = this.bot.blockAt(new Vec3(chest.x, chest.y, chest.z))
     if (!block || !this.chestNames.has(block.name)) {
       this.trace('error', 'goto_barrel_block_missing', {
@@ -5909,7 +5913,9 @@ class Warehouse {
       for (let attempt = 0; ; attempt++) {
         try {
           const revision = this.warehouseState.chestRevisions.get(chest.chestId) || 0
-          const container = await this.openContainerBlock(block, this.timeoutForOpenAttempt(attempt), approach)
+          const timeoutMs = this.timeoutForOpenAttempt(attempt)
+          const container = await measureTracePhase(trace, 'barrel_open', { chestId: chest.chestId, attempt: attempt + 1, timeoutMs },
+            () => this.openContainerBlock(block, timeoutMs, approach))
           this.windowReadRevisions.set(container, revision)
           this.warnUnexpectedContainerWindow(container, chest)
           return container

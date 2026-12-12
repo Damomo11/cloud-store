@@ -5,7 +5,7 @@ const { craftReconciliationKeys } = require('./snapshots')
 const CraftLedger = require('./ledger')
 const { isPlainCraftInput } = require('./ingredients')
 const { planToCraftCommand } = require('./index')
-const { shortKey } = require('../traceLog')
+const { shortKey, traceStandalone } = require('../traceLog')
 const { logLocalError } = require('../localErrorLog')
 
 function merge (items) {
@@ -179,14 +179,17 @@ class CraftController {
 
   async measurePhase (phase, details, action) {
     this.debug('controller.phase_start', { ...details, phase })
-    const startedAt = performance.now()
+    const startedAt = new Date().toISOString()
+    const started = performance.now()
+    let outcome = 'error'
     try {
       const result = await action()
-      this.debug('controller.phase_complete', { ...details, phase, elapsedMs: performance.now() - startedAt })
+      outcome = 'ok'
+      this.debug('controller.phase_complete', { ...details, phase, elapsedMs: performance.now() - started })
       return result
     } catch (cause) {
       this.debug('controller.phase_failure', {
-        ...details, phase, elapsedMs: performance.now() - startedAt, message: cause?.message || String(cause),
+        ...details, phase, elapsedMs: performance.now() - started, message: cause?.message || String(cause),
         ...(cause?.targetChestReconciled ? { targetChestReconciled: true } : {}),
         ...(cause?.recoveryChestDiff ? {
           recoveryChestDiff: {
@@ -202,6 +205,10 @@ class CraftController {
         ...(cause?.containerSnapshot ? { containerSnapshot: cause.containerSnapshot } : {})
       })
       throw cause
+    } finally {
+      traceStandalone('craft', phase, 'phase_timing', {
+        ...details, bot: this.botId, startedAt, durationMs: Math.round(performance.now() - started), outcome
+      })
     }
   }
 
@@ -565,7 +572,19 @@ class CraftController {
   physicalTotals () {
     // Physical rows, peer movements and their ledger pair share one DB view.
     if (this.db.db?.inTransaction === false && typeof this.db.transaction === 'function') {
-      return this.db.transaction(() => CraftController.prototype.physicalTotals.call(this))
+      const startedAt = new Date().toISOString()
+      const started = performance.now()
+      let outcome = 'error'
+      try {
+        const totals = this.db.transaction(() => CraftController.prototype.physicalTotals.call(this))
+        outcome = 'ok'
+        return totals
+      } finally {
+        traceStandalone('craft', 'inventory_snapshot', 'phase_timing', {
+          bot: this.botId, operationId: this.active?.operationId,
+          startedAt, durationMs: Math.round(performance.now() - started), outcome
+        })
+      }
     }
     // Aggregate registered storage by exact identity before loading metadata.
     // Read afresh at each checkpoint; recovery must never use cached amounts.
@@ -825,6 +844,7 @@ class CraftController {
   async run (request, { settleOnInterruption = false } = {}) {
     if (this.active) throw new Error('合成任务尚未结束。')
     const requestStartedAt = performance.now()
+    const id = request.part?.id || `craft:${randomUUID()}`
     this.debug('controller.request_start', {
       target: { name: request.item, quantity: request.quantity },
       ownerScope: request.owner?.scope || null
@@ -840,7 +860,7 @@ class CraftController {
       }
     }
     const abort = new AbortController()
-    const lease = { abort }
+    const lease = { abort, operationId: id }
     this.active = lease
     try {
       // 取料 sweep 已改桶级租约保护（warehouse.withdrawAllocationsLocked），合成流程
@@ -851,7 +871,7 @@ class CraftController {
         // 未归位（服务器包 staleness 的幻影），关窗重读即可纠正。之前直接断言
         // 会把幻影当真残留拒绝开工（2026-11-05 金苹果合成即被此路径打挂）。
         // 真背包物品残留 settle 后依然 fail-fast，不会误开工。
-        await this.measurePhase('preflight', {}, async () => {
+        await this.measurePhase('preflight', { operationId: id }, async () => {
           await this.settleResidue()
           await this.settleStaleMenu()
           await this.warehouse.reconcilePendingSlotLedger?.()
@@ -892,7 +912,6 @@ class CraftController {
         })
         const allocations = request.part?.allocations || this.allocate(planned.plan.inventoryUses, this.availableItems(request.owner.uuid))
         this.checkQuota(request.owner, planned.plan, allocations)
-        const id = request.part?.id || `craft:${randomUUID()}`
         let operation = this.ledger.begin({ id, preReserved: Boolean(request.part), botId: this.botId, owner: request.owner, actor: request.actor, target: planned.command.target, allocations,
           data: { ...(request.part ? { groupPart: true } : {}), held: [], pending: null, physicalTotals: this.physicalTotals(), stepIndex: 0,
             progress: { stepIndex: 0, nextTrigger: 0 }, plan: planned.command,
@@ -1081,7 +1100,7 @@ class CraftController {
       if (!cancelled && this.ledger.pending(this.botId).length) {
         this.debug('controller.auto_recovery_start', { pendingCount: this.ledger.pending(this.botId).length })
         try {
-          const recovered = await this.measurePhase('auto_recovery', {}, () => this.recover())
+          const recovered = await this.measurePhase('auto_recovery', { operationId: id }, () => this.recover())
           this.debug('controller.auto_recovery_complete', {
             status: recovered.status,
             operationId: recovered.operationId || null,
@@ -1129,7 +1148,7 @@ class CraftController {
     }
     const start = saved
     const abort = new AbortController()
-    const lease = { abort }
+    const lease = { abort, operationId: id }
     this.active = lease
     const batchTimeoutMs = Number(plan.budgetMs) || Number(this.config?.craft?.timeoutMs) || 1200000
     let deadline = Date.now() + batchTimeoutMs
@@ -1371,8 +1390,9 @@ class CraftController {
 
   async recover ({ timeoutMs = AUTO_RECOVER_TIMEOUT_MS } = {}) {
     if (this.active || this.executor?.isBusy()) throw new Error('旧合成操作尚未结束，不能开始恢复。')
-    this.debug('controller.recovery_start', { botId: this.botId, pendingCount: this.ledger.pending(this.botId).length })
-    const lease = { abort: new AbortController() }
+    const pending = this.ledger.pending(this.botId)
+    this.debug('controller.recovery_start', { botId: this.botId, pendingCount: pending.length })
+    const lease = { abort: new AbortController(), operationId: pending[0]?.id }
     this.active = lease
     // Abort the work itself, not just the caller waiting for it. Retain the
     // active lease and lock until in-flight physical operations have drained.
@@ -1399,7 +1419,8 @@ class CraftController {
           try {
             check()
             this.debug('controller.recovery_attempt', { attempt: attempt + 1, maxAttempts: RECOVER_RETRY_ATTEMPTS })
-            const result = await this.recoverLocked(check, { finalAttempt: attempt + 1 === RECOVER_RETRY_ATTEMPTS })
+            const result = await this.measurePhase('recovery_attempt', { operationId: pending[0]?.id, attempt: attempt + 1 },
+              () => this.recoverLocked(check, { finalAttempt: attempt + 1 === RECOVER_RETRY_ATTEMPTS }))
             check()
             this.debug('controller.recovery_complete', { status: result.status, operationId: result.operationId || null, diffRegistered: Boolean(result.diffRegistered) })
             return result
@@ -1532,7 +1553,7 @@ class CraftController {
     const recovery = await this.recover()
     if (recovery.status !== 'resumable') return recovery
     if (this.active) throw new Error(`续跑失败后无法安全核验实物差异，恢复记录仍保留：${error.message}`)
-    const lease = { abort: new AbortController() }
+    const lease = { abort: new AbortController(), operationId: id }
     this.active = lease
     const check = () => {
       if (lease.abort.signal.aborted) {
