@@ -4,6 +4,7 @@ const { clampInt, sanitizeChatText, sleep, sumBy, notchYawDeg, notchPitchDeg } =
 const { startTrace, traceEvent, traceSummary, traceStandalone, shortKey } = require('./traceLog')
 const { runHotReload } = require('./hotReload')
 const { planShortages, normalizeItemId } = require('./shortagePlanner')
+const { isPlainCraftInput } = require('./craft/ingredients')
 const { findWithdrawPinyinItems } = require('./withdrawPinyin')
 const { planWithdrawSources, takeSourcePlan } = require('./withdrawSourcePlan')
 const { ServuxClient, getEarlyPayloadLog, buildRegisterPacket } = require('./servux')
@@ -2131,16 +2132,9 @@ class CloudStoreService {
   }
 
   craftAvailableRows (ownerUuid) {
-    if (typeof this.db.getCraftAvailableRows === 'function') {
-      return this.db.getCraftAvailableRows(ownerUuid) || []
-    }
-    if (typeof this.db.getCraftAvailableItems === 'function') {
-      return this.db.getCraftAvailableItems(ownerUuid) || []
-    }
-    const ledger = this.craftLedger()
-    return typeof ledger.getCraftAvailableRows === 'function'
-      ? ledger.getCraftAvailableRows(ownerUuid) || []
-      : ledger.getCraftAvailableItems(ownerUuid) || []
+    const source = this.db.getCraftAvailableRows || this.db.getCraftAvailableItems ? this.db : this.craftLedger()
+    const rows = source.getCraftAvailableRows ? source.getCraftAvailableRows(ownerUuid) : source.getCraftAvailableItems(ownerUuid)
+    return (rows || []).filter(isPlainCraftInput)
   }
 
   // Read-only withdrawal planning shared by Web previews and the execution path.
@@ -3746,6 +3740,13 @@ class CloudStoreService {
       }
       return result
     } catch (error) {
+      if (error.craftSettled) {
+        retry = Boolean(this.db.hasPendingCraft?.(this.botId))
+        if (error.groupPart) require('./craft/groups').reportGroups(this)
+        else if (recipient) this.msg(recipient, '合成失败：' + error.message)
+        this.taskPool?.dispatch()
+        return { status: 'failed', message: error.message }
+      }
       retry = true
       const message = String(error?.message || error)
       console.error(`[craft:auto-recover] ${this.bot.username} will retry:`, message)

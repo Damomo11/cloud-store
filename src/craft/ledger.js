@@ -312,6 +312,28 @@ class CraftLedger {
     return this.db.getCraftAvailableRows(ownerUuid)
   }
 
+  replaceCraftInputs (id, released, replacements) {
+    return this.transaction(() => {
+      const op = this.get(id)
+      if (op?.state !== 'running' || op.phase !== 'ready' || op.data.pending || op.data.held.length ||
+          op.data.pendingReturnChestId != null || op.data.returning) throw new Error('合成原料尚未确认回仓，不能更换预留。')
+      const adjust = (row, sign) => this.db.adjustInventoryReservation(id, op.owner.uuid, row.itemKey, sign * row.amount)
+      const boxes = new Map((op.data.boxReservations || this.boxReservations(op.reservations)).map(row => [row.itemKey, row.amount]))
+      for (const row of replacements) if (row.withdrawMode !== 'shulker_extract') adjust(row, 1)
+      for (const box of this.boxReservations(replacements)) {
+        adjust(box, 1)
+        boxes.set(box.itemKey, (boxes.get(box.itemKey) || 0) + box.amount)
+      }
+      // A mixed box may still contain other reserved ingredients. Keep its
+      // shell reserved until normal extraction or final settlement.
+      for (const row of released) if (row.withdrawMode !== 'shulker_extract') adjust(row, -1)
+      this.db.db.prepare('UPDATE craft_operations SET reservations_json = ? WHERE id = ?')
+        .run(JSON.stringify(this.listCraftReservations(id)), id)
+      const boxReservations = [...boxes].map(([itemKey, amount]) => ({ itemKey, amount }))
+      return this.checkpoint(id, 'ready', { ...op.data, boxReservations, rejectedResult: null })
+    })
+  }
+
   getReservedCraftRows (operation) {
     const id = String(operation?.id || '')
     const ownerUuid = String(operation?.owner?.uuid || '')

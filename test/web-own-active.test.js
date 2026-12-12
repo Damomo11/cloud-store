@@ -23,6 +23,23 @@ test('own status retains a durable craft while its recovery is between scheduled
   assert.equal(server.activeSnapshot(user), null)
 })
 
+test('only the original player sees committed craft progress, including between recovery attempts', () => {
+  const active = [{ ...own, type: 'craft' }]
+  const server = fixture(active)
+  server.db.pendingCraftOperations = () => [{ id: 'part1', actor: 'Alice', botId: 'bot-two' }]
+  server.db.craftTaskProgress = (id, actor) => {
+    assert.equal(id, 'part1')
+    assert.equal(actor, 'Alice')
+    return { operationId: 'group', confirmedBatches: 29, batchIndex: 29, stored: 1721 }
+  }
+  assert.equal(server.activeSnapshot(user).batchIndex, 29)
+  assert.equal(server.activeSnapshot().confirmedBatches, undefined)
+  assert.equal(server.activeSnapshot({ username: 'Bob' }), null)
+  active.length = 0
+  assert.equal(server.activeSnapshot(user).operationId, 'group')
+  assert.equal(server.activeSnapshot(user).stored, 1721)
+})
+
 test('own snapshot selects this player while global snapshot keeps the first task', () => {
   const server = fixture([other, own])
   assert.equal(server.activeSnapshot().botName, 'Bot1')

@@ -3596,13 +3596,18 @@ GET /api/admin/inventory/slots?ownerUuid=归属UUID&itemKey=物品key
     const matches = task => Boolean(task) && (!user || this.isSameUsername(task.username, user.username) || this.isSameUsername(task.targetUsername, user.username))
     const active = pool?.active?.find(matches) || (matches(service?.active) ? service.active : null)
     const queuedTasks = (pool?.queued || []).filter(matches)
+    const ownCraft = user && (!active || (['craft', 'craft_recovery'].includes(active.type) && this.isSameUsername(active.username, user.username)))
+    const botName = active?.botName || service?.bot?.username || ''
+    const botId = active && ownCraft && ([...(service?.taskPool?.workers || [])].find(w => w.bot?.username === botName)?.botId || service?.botId)
+    const pending = ownCraft && this.db.pendingCraftOperations?.().find(row =>
+      this.isSameUsername(row.actor, user.username) && (!botId || botId === row.botId))
+    const progress = pending && this.db.craftTaskProgress?.(pending.id, user.username)
     if (!active && !queuedTasks.length) {
-      const pending = user && this.db.pendingCraftOperations?.().find(row => this.isSameUsername(row.actor, user.username))
       if (!pending) return null
       const worker = [...(service?.taskPool?.workers || [])].find(worker => worker.botId === pending.botId)
       return { type: 'craft_recovery', username: pending.actor, targetUsername: pending.actor,
         phase: 'waiting_recovery', operationId: pending.id, botName: worker?.bot?.username || pending.botId,
-        queuedCount: 0, message: '原合成正在等待自动恢复并核对回仓' }
+        ...progress, queuedCount: 0, message: '原合成正在等待自动恢复并核对回仓' }
     }
     if (!active) {
       const queued = queuedTasks[0]
@@ -3611,6 +3616,7 @@ GET /api/admin/inventory/slots?ownerUuid=归属UUID&itemKey=物品key
         username: queued.username,
         targetUsername: queued.targetUsername || queued.username,
         phase: 'queued',
+        ...(['craft', 'craft_recovery'].includes(queued.type) && progress),
         queuedCount: queuedTasks.length,
         botName: '',
         message: `任务排队中（共 ${queuedTasks.length} 个）`
@@ -3623,7 +3629,8 @@ GET /api/admin/inventory/slots?ownerUuid=归属UUID&itemKey=物品key
       phase: active.phase || 'running',
       batchIndex: active.batchIndex || 0,
       totalBatches: active.totalBatches || 0,
-      botName: active.botName || service?.bot?.username || '',
+      botName,
+      ...progress,
       ...(user && this.isSameUsername(active.username, user.username) && active.phase === 'deposit_collecting' &&
         active.returnRequestId && !active.cancelled && !active.depositStopReason && active.returnUntil > Date.now()
         ? { returnRequestId: active.returnRequestId, collectMs: active.returnUntil - Date.now(), returnSlots: active.returnSlots }

@@ -3332,6 +3332,29 @@ class StoreDb {
       WHERE state NOT IN ('completed', 'failed')`).all()
   }
 
+  // Only committed batches count. A group has one stable identity even when
+  // the worker currently visible to /api/me finishes, recovers or reconnects.
+  craftTaskProgress (id, actor) {
+    const order = this.db.prepare(`
+      SELECT COALESCE(g.id, o.id) AS operationId, g.id AS groupId,
+             COALESCE(g.item, json_extract(o.target_json, '$.name'), json_extract(o.target_json, '$.itemId')) AS item,
+             json_extract(o.owner_json, '$.uuid') AS ownerUuid
+      FROM craft_operations o LEFT JOIN craft_parts p ON p.id = o.id
+      LEFT JOIN craft_groups g ON g.id = p.group_id
+      WHERE o.id = ? AND o.actor = ? COLLATE NOCASE AND o.state = 'running'
+    `).get(id, actor)
+    if (!order?.item) return null
+    const { confirmedBatches, stored } = order.groupId
+      ? this.db.prepare(`SELECT SUM((SELECT COUNT(*) FROM craft_batches b WHERE b.operation_id = p.id)) AS confirmedBatches,
+          SUM(p.produced) AS stored FROM craft_parts p WHERE p.group_id = ?`).get(order.groupId)
+      : this.db.prepare('SELECT COUNT(*) AS confirmedBatches, 0 AS stored FROM craft_batches WHERE operation_id = ?').get(id)
+    return {
+      operationId: order.operationId, ownerUuid: order.ownerUuid,
+      itemId: 'minecraft:' + order.item.replace(/^minecraft:/, ''),
+      confirmedBatches, batchIndex: confirmedBatches, stored
+    }
+  }
+
   pendingCraftOperations () {
     if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='craft_operations'").get()) return []
     return this.db.prepare("SELECT id, bot_id AS botId, actor, state, phase FROM craft_operations WHERE state NOT IN ('completed','complete','failed') ORDER BY bot_id, id")

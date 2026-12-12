@@ -3,6 +3,7 @@
 const { randomUUID } = require('node:crypto')
 const { craftReconciliationKeys } = require('./snapshots')
 const CraftLedger = require('./ledger')
+const { isPlainCraftInput } = require('./ingredients')
 const { planToCraftCommand } = require('./index')
 const { shortKey } = require('../traceLog')
 const { logLocalError } = require('../localErrorLog')
@@ -382,9 +383,10 @@ class CraftController {
   }
 
   availableItems (ownerUuid) {
-    return typeof this.ledger.getCraftAvailableRows === 'function'
+    const rows = typeof this.ledger.getCraftAvailableRows === 'function'
       ? this.ledger.getCraftAvailableRows(ownerUuid)
       : this.ledger.getCraftAvailableItems(ownerUuid)
+    return rows.filter(isPlainCraftInput)
   }
   availableStock (ownerUuid) {
     const totals = {}
@@ -396,7 +398,7 @@ class CraftController {
   }
 
   allocate (uses, rows) {
-    const pool = rows.map(item => ({ ...item }))
+    const pool = rows.filter(isPlainCraftInput).map(item => ({ ...item }))
     const allocations = []
     for (const use of uses) {
       let remaining = use.quantity
@@ -436,6 +438,50 @@ class CraftController {
       totals.set(name, Number(totals.get(name) || 0) + quantity)
     }
     return [...totals.entries()].map(([name, quantity]) => ({ name, quantity }))
+  }
+
+  stopReturnedCraft (operation, reason) {
+    if (operation.phase !== 'ready' || operation.data.pendingReturnChestId != null || operation.data.returning) {
+      throw new Error('原合成仍待核对回仓。')
+    }
+    this.assertCleanInventory()
+    this.ledger.finish(operation.id, 'failed', reason)
+    throw Object.assign(new Error(reason), { craftSettled: true, groupPart: Boolean(operation.data.groupPart) })
+  }
+
+  // Orders reserved by older versions can still own a custom item under a
+  // vanilla ID. Only substitute the deficit of the unfinished step, after
+  // recovery has proved all physical returns and before a new withdrawal.
+  inputsForStep (operation, step, remaining) {
+    const rows = this.ledger.getReservedCraftRows(operation)
+    const plain = rows.filter(isPlainCraftInput)
+    if (plain.length === rows.length) return { operation, rows }
+    const released = []
+    const needs = []
+    for (const use of this.batchInputUses(step, remaining)) {
+      const id = 'minecraft:' + use.name
+      let gap = use.quantity - plain.reduce((sum, row) => sum + (row.itemId === id ? row.amount : 0), 0)
+      if (gap <= 0) continue
+      const invalid = rows.filter(row => row.itemId === id && !isPlainCraftInput(row))
+      if (!invalid.length) continue
+      needs.push({ name: use.name, quantity: gap })
+      for (const row of invalid) {
+        if (!gap) break
+        const amount = Math.min(row.amount, gap)
+        released.push({ ...row, amount })
+        gap -= amount
+      }
+    }
+    if (!needs.length) return { operation, rows: plain }
+    const available = this.availableItems(operation.owner.uuid)
+    for (const use of needs) {
+      const shortage = use.quantity - available.reduce((sum, row) => sum + (row.itemId === 'minecraft:' + use.name ? row.amount : 0), 0)
+      if (shortage > 0) this.stopReturnedCraft(operation, `已核实回仓，排除自定义物品后缺普通原料 ${use.name} ×${shortage}，请补货。`)
+    }
+    const replacements = this.allocate(needs, available)
+    operation = this.ledger.replaceCraftInputs(operation.id, released, replacements)
+    this.debug('controller.replaced_ingredients', { operationId: operation.id, needs })
+    return { operation, rows: this.ledger.getReservedCraftRows(operation).filter(isPlainCraftInput) }
   }
 
   unusedReservedRows (operation) {
@@ -637,7 +683,7 @@ class CraftController {
     const pool = (sourceRows || requirements.map(input => ({
       ...this.catalog.fromItemIdAmount(input.itemId, input.count * requestedLimit),
       amount: input.count * requestedLimit
-    }))).filter(item => item.amount > 0).sort((a, b) => a.itemKey.localeCompare(b.itemKey))
+    }))).filter(item => item.amount > 0 && isPlainCraftInput(item)).sort((a, b) => a.itemKey.localeCompare(b.itemKey))
     const availableByItemId = new Map()
     for (const item of pool) availableByItemId.set(item.itemId, (availableByItemId.get(item.itemId) || 0) + item.amount)
     let supplyLimit = requestedLimit
@@ -856,7 +902,9 @@ class CraftController {
               check()
               this.assertCleanInventory()
               const remaining = step.times - trigger
-              const heldAllocations = this.ledger.getReservedCraftRows(operation)
+              const prepared = this.inputsForStep(operation, step, remaining)
+              operation = prepared.operation
+              const heldAllocations = prepared.rows
               const triggers = Math.min(this.maxTriggersPerBatch(step, heldAllocations, remaining), remaining)
               const budget = this.batchBudget(step, heldAllocations, triggers)
               this.warehouse.debug?.(`craft batch budget item=${step.result.name} triggers=${triggers} inputSlots=${budget.inputSlots} outputSlots=${budget.outputSlots} usedSlots=${budget.usedSlots}/36 reserve=1 freeSlots=${budget.freeSlots} gridStackLimit=${budget.gridStackLimit}`)
@@ -957,6 +1005,7 @@ class CraftController {
             inventory: this.summarizeItems(this.inventory())
           })
           operation = this.ledger.get(id)
+          if (error.craftSettled) throw error
           const interrupted = abort.signal.aborted &&
             (error === abort.signal.reason || error?.message === abort.signal.reason?.message)
           // Only a provably unchanged transfer can be cleaned up automatically.
@@ -1087,6 +1136,9 @@ class CraftController {
           await this.settleStaleMenu(check)
         })
         this.assertCleanInventory()
+        if (operation.data.rejectedResult?.count >= 3) {
+          this.stopReturnedCraft(operation, `配方 ${plan.craftSteps[start.stepIndex]?.result.name} 连续 3 次未得到预期产物，已核实原料未消耗并回仓，停止重试。`)
+        }
         await this.measurePhase('home', { operationId: id, resumed: true }, () => this.warehouse.goHomeIfAway())
         for (let index = start.stepIndex; index < plan.craftSteps.length; index++) {
           const step = plan.craftSteps[index]
@@ -1095,7 +1147,9 @@ class CraftController {
             check()
             this.assertCleanInventory()
             const remaining = step.times - trigger
-            const heldAllocations = this.ledger.getReservedCraftRows(operation)
+            const prepared = this.inputsForStep(operation, step, remaining)
+            operation = prepared.operation
+            const heldAllocations = prepared.rows
             const triggers = Math.min(this.maxTriggersPerBatch(step, heldAllocations, remaining), remaining)
             const plannedInputs = this.allocate(this.batchInputUses(step, triggers), heldAllocations)
             const stepId = `${index}:${trigger}+${triggers}`
@@ -1686,6 +1740,12 @@ class CraftController {
       // from the cursor after that batch. Unknown deltas never reach here.
       const nextProgress = pending?.recoveryProgress ||
         (conversion ? (pending.progressAfter || operation.data.progress) : (pending?.progressBefore || operation.data.progress))
+      let rejectedResult = operation.data.rejectedResult
+      if (conversion || partialConversion) rejectedResult = null
+      else if (intent.phase === 'crafting' && pending && operation.message === 'unexpected or unconfirmed craft result slot') {
+        const same = rejectedResult?.stepIndex === nextProgress.stepIndex && rejectedResult.nextTrigger === nextProgress.nextTrigger
+        rejectedResult = { ...nextProgress, count: same ? rejectedResult.count + 1 : 1 }
+      }
       this.ledger.transaction(() => {
         if (conversion || partialConversion) {
           operation = this.ledger.checkpoint(operation.id, 'crafting', { ...operation.data, held: pending.before, pending })
@@ -1704,7 +1764,7 @@ class CraftController {
           }
         }
         operation = this.ledger.checkpoint(operation.id, 'ready', { ...operation.data, held: [], pending: null,
-          progress: nextProgress, physicalTotals: actual, recoveryReconciled: true })
+          progress: nextProgress, physicalTotals: actual, recoveryReconciled: true, rejectedResult })
       })
       this.debug('controller.recovery_resumable', {
         operationId: operation.id,

@@ -82,6 +82,30 @@ function fixture (quantity, partial = false, failFirstExecution = true) {
     request: { actor: 'Alice', owner: { uuid: 'alice', username: 'Alice', scope: 'personal' }, item: 'stick', quantity } }
 }
 
+test('three proven unchanged result-slot failures return the inputs and retire the original order', async () => {
+  const f = fixture(4)
+  try {
+    let attempts = 0
+    f.controller.executor.execute = async () => {
+      attempts++
+      throw new Error('unexpected or unconfirmed craft result slot')
+    }
+    const first = await f.controller.run(f.request)
+    const id = first.operationId
+    assert.equal(first.status, 'resumable')
+    for (let i = 1; i <= 2; i++) {
+      assert.equal(f.controller.ledger.get(id).data.rejectedResult.count, i)
+      await assert.rejects(f.controller.resume(id), /result slot/)
+      assert.equal((await f.controller.recover()).operationId, id)
+    }
+    await assert.rejects(f.controller.resume(id), err => err.craftSettled && /连续 3 次/.test(err.message))
+    assert.equal(attempts, 3)
+    assert.equal(f.controller.ledger.get(id).state, 'failed')
+    assert.equal(f.stored.get('oak_planks'), 2)
+    assert.deepEqual(f.controller.ledger.listCraftReservations(id), [])
+  } finally { f.db.close() }
+})
+
 for (const stage of ['goHomeIfAway', 'withdrawAllocationsLocked']) {
   test(`the service automatically completes the original order after transient ${stage} failure`, async () => {
     const f = fixture(4, false, false)

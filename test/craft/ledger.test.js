@@ -5,6 +5,9 @@ const os = require('node:os')
 const path = require('node:path')
 const StoreDb = require('../../src/db')
 const CraftLedger = require('../../src/craft/ledger')
+const { CraftController } = require('../../src/craft/controller')
+const { isPlainCraftInput } = require('../../src/craft/ingredients')
+const Service = require('../../src/service')
 const { DEFAULT_CONFIG } = require('../../src/config')
 
 const owner = { uuid: 'alice', username: 'Alice', scope: 'personal', vaultName: '' }
@@ -80,6 +83,77 @@ test('held-only checkpoints retain the ledger paired with the physical baseline 
     op = f.ledger.checkpoint(op.id, 'withdrawing', { ...op.data, physicalTotals: fresh })
     assert.deepEqual(op.data.physicalLedgerTotals, f.db.getLedgerTotals())
     assert.notDeepEqual(op.data.physicalLedgerTotals, baseline)
+  } finally { f.close() }
+})
+
+function controllerFor (ledger) {
+  return Object.assign(Object.create(CraftController.prototype), { ledger, assertCleanInventory () {} })
+}
+
+test('vanilla ID aliases never supply a recipe in service previews, split planning or mixed source boxes', () => {
+  const iron = { itemId: 'minecraft:iron_ingot', itemKey: 'iron', amount: 49, nbtJson: 'null', metaJson: '{"metadata":null,"components":null}' }
+  const tea = { ...iron, amount: 8, itemKey: 'tea', metaJson: '{"components":[{"data":{"craftengine:id":"tsl:ice_red_tea"}}]}' }
+  const boxed = { ...tea, withdrawMode: 'shulker_extract', sourceShulkerItemKey: 'box', sourceContainedAmountPerBox: 8 }
+  const db = { getCraftAvailableRows: () => [tea, boxed, iron] }
+  const service = Object.assign(Object.create(Service.prototype), { db })
+  const controller = controllerFor(db)
+  assert.deepEqual(service.availableCraftStock('alice'), { iron_ingot: 49 })
+  assert.deepEqual(controller.availableStock('alice'), { iron_ingot: 49 })
+  assert.deepEqual(controller.allocate([{ name: 'iron_ingot', quantity: 8 }], db.getCraftAvailableRows()), [qty(iron, 8)])
+  assert.throws(() => controller.allocate([{ name: 'iron_ingot', quantity: 50 }], db.getCraftAvailableRows()), /不足/)
+  assert.equal(isPlainCraftInput({ ...iron, metaJson: '{"components":[],"metadata":0}', sourceShulkerMetaJson: tea.metaJson }), true)
+  for (const row of [named, tea, boxed, { metaJson: '{' }, { metaJson: '{"removeComponents":["foo"]}' }]) assert.equal(isPlainCraftInput(row), false)
+})
+
+test('legacy reservations replace only the remaining deficit from this owner without changing balances or cursor', () => {
+  const f = fixture()
+  try {
+    const controller = controllerFor(f.ledger)
+    const progress = { stepIndex: 1, nextTrigger: 757 }
+    const op = f.ledger.begin(input({ allocations: [qty(named, 3), qty(plank, 1)], data: { progress, held: [], pending: null } }))
+    const step = { inputs: [{ names: ['oak_planks'], count: 1 }] }
+    const repaired = controller.inputsForStep(op, step, 4)
+    assert.deepEqual(repaired.operation.data.progress, progress)
+    assert.deepEqual(repaired.rows.map(row => [row.itemKey, row.amount]), [[plank.itemKey, 4]])
+    assert.equal(f.db.getBalance(owner.uuid, named.itemKey), 3)
+    assert.equal(f.db.getBalance(owner.uuid, plank.itemKey), 8)
+    assert.equal(f.ledger.listCraftReservations(op.id).length, 1)
+    assert.equal(controller.inputsForStep(repaired.operation, step, 4).rows[0].amount, 4)
+    prepare(f)
+    assert.throws(() => f.ledger.replaceCraftInputs(op.id, [], [qty(plank, 1)]), /尚未确认回仓/)
+    assert.equal(f.ledger.listCraftReservations(op.id)[0].amount, 4)
+  } finally { f.close() }
+})
+
+test('lack of ordinary equivalents after return closes only the original reservation', () => {
+  const f = fixture()
+  try {
+    f.ledger.begin(input({ id: 'craft:other', botId: 'busy', allocations: [qty(plank, 8)] }))
+    const op = f.ledger.begin(input({ allocations: [qty(named, 3)] }))
+    const step = { inputs: [{ names: ['oak_planks'], count: 1 }] }
+    assert.throws(() => controllerFor(f.ledger).inputsForStep(op, step, 3), /缺普通原料 oak_planks ×3/)
+    assert.equal(f.ledger.get(op.id).state, 'failed')
+    assert.deepEqual(f.ledger.listCraftReservations(op.id), [])
+    assert.equal(f.ledger.listCraftReservations('craft:other')[0].amount, 8)
+    assert.equal(f.db.getBalance(owner.uuid, named.itemKey), 3)
+  } finally { f.close() }
+})
+
+test('committed batches follow the group when a worker finishes or a recovery takes over', () => {
+  const f = fixture()
+  try {
+    const op = f.ledger.begin(input())
+    prepare(f)
+    confirm(f)
+    assert.equal(f.db.craftTaskProgress(op.id, 'alice').confirmedBatches, 1)
+    assert.equal(f.db.craftTaskProgress(op.id, 'Bob'), null)
+    f.db.db.exec(`INSERT INTO craft_groups(id, actor, receiver, owner_json, item, quantity)
+      VALUES ('group1','Alice','bot-a','{}','stick',12);
+      INSERT INTO craft_parts(id,group_id,command_json,allocations_json,state,produced)
+      VALUES ('craft:1','group1','{}','[]','running',0), ('craft:2','group1','{}','[]','completed',4)`)
+    assert.deepEqual(f.db.craftTaskProgress(op.id, 'Alice'), {
+      operationId: 'group1', itemId: 'minecraft:stick', ownerUuid: owner.uuid, confirmedBatches: 1, batchIndex: 1, stored: 4
+    })
   } finally { f.close() }
 })
 
