@@ -393,6 +393,7 @@ class CloudStoreWebServer {
       botName: this.botDisplayName(),
       bots: this.cloudStoreBots(),
       owners: this.db.listWebOwnersForUser(user),
+      buildReturnVersion: 1,
       defaultOwnerUuid: this.db.getEffectiveDefaultOwnerUuid(user.uuid),
       active: this.activeSnapshot(),
       ownActive: this.activeSnapshot(user),
@@ -746,7 +747,7 @@ class CloudStoreWebServer {
     const ownerUuid = String(body.ownerUuid || user.uuid)
     this.requireOwnerAccess(user, ownerUuid)
     const service = this.requireService()
-    const message = service.startWebDeposit(user, ownerUuid)
+    const message = service.startWebDeposit(user, ownerUuid, body.requestId)
     return { ok: true, message, active: this.activeSnapshot(), ownActive: this.activeSnapshot(user) }
   }
 
@@ -773,9 +774,11 @@ class CloudStoreWebServer {
     if (!this.isSameUsername(targetUsername, user.username)) {
       throw new Error('存取组合只能由本人接收物品，不能指定其他目标玩家。')
     }
+    const options = { continueWithDeposit: true }
+    if (body.requestId !== undefined) options.requestId = body.requestId
     const message = Array.isArray(body.items)
-      ? service.startWebWithdrawMany(user, ownerUuid, body.items, targetUsername, { continueWithDeposit: true })
-      : service.startWebWithdraw(user, ownerUuid, body.item, body.amount, targetUsername, { continueWithDeposit: true })
+      ? service.startWebWithdrawMany(user, ownerUuid, body.items, targetUsername, options)
+      : service.startWebWithdraw(user, ownerUuid, body.item, body.amount, targetUsername, options)
     return { ok: true, message, active: this.activeSnapshot(), ownActive: this.activeSnapshot(user) }
   }
 
@@ -789,7 +792,7 @@ class CloudStoreWebServer {
     if (targetUsername && !/^[A-Za-z0-9_]{3,16}$/.test(targetUsername)) throw new Error('目标玩家 ID 格式不正确。')
     const service = this.requireService()
     const plan = service.previewWithdrawShortage(user, ownerUuid, items)
-    return { ok: true, ...plan, withdrawRequestVersion: 1, active: this.activeSnapshot(), ownActive: this.activeSnapshot(user) }
+    return { ok: true, ...plan, withdrawRequestVersion: 1, buildReturnVersion: 1, active: this.activeSnapshot(), ownActive: this.activeSnapshot(user) }
   }
 
   apiDefaultOwner (session, body) {
@@ -3287,6 +3290,10 @@ class CloudStoreWebServer {
       batchIndex: active.batchIndex || 0,
       totalBatches: active.totalBatches || 0,
       botName: active.botName || service?.bot?.username || '',
+      ...(user && this.isSameUsername(active.username, user.username) && active.phase === 'deposit_collecting' &&
+        active.returnRequestId && !active.cancelled && !active.depositStopReason && active.returnUntil > Date.now()
+        ? { returnRequestId: active.returnRequestId, collectMs: active.returnUntil - Date.now(), returnSlots: active.returnSlots }
+        : {}),
       queuedCount: queuedTasks.length,
       message: this.activePhaseMessage(active)
     }

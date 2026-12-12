@@ -25,7 +25,13 @@ test('a retried withdrawal reuses its physical job and final receipt across a re
   submit([row]); submit([row])
   assert.equal(jobs.length, 1)
   assert.throws(() => submit([{ ...row, amount: 7 }]), /内容不一致/)
-  const worker = { handleWithdraw: async () => ({ status: 'delivered', delivered: [row] }) }
+  const worker = Object.assign(Object.create(service), {
+    getPlayer: () => user, attachWarehouseTrace () {}, detachWarehouseTrace () {},
+    runWithdrawFlow: async flow => {
+      assert.equal(flow.returnRequestId, id)
+      return { status: 'delivered', delivered: [row] }
+    }
+  })
   await jobs[0](worker)
   assert.equal(db.withdrawRequest('requester', 'warehouse', id).receipt.delivered[0].amount, 8)
   db.db.close(); db = service.db = new StoreDb(file, DEFAULT_CONFIG)
@@ -42,5 +48,28 @@ test('a retried withdrawal reuses its physical job and final receipt across a re
   assert.ok(db.beginWithdrawRequest('a', 'w', queued))
   assert.equal(db.reserveWithdrawRequest('a', 'w', started, 'original'), false)
   assert.equal(db.withdrawRequest('a', 'w', started).status, 'running')
+  service.db = db
+  const depositId = randomUUID(), comboId = randomUUID()
+  const deposited = [{ itemId: 'minecraft:bucket', itemKey: 'bucket', amount: 6 }]
+  for (let n = 0; n < 2; n++) {
+    service.startWebDeposit(user, 'warehouse', depositId)
+    service.startWebWithdrawMany(user, 'warehouse', [row], user.username, { requestId: comboId, continueWithDeposit: true })
+  }
+  assert.equal(jobs.length, 3)
+  assert.throws(() => service.startWebWithdrawMany(user, 'warehouse', [row], user.username, { requestId: comboId }), /内容不一致/)
+  assert.throws(() => service.startWebDeposit(user, 'warehouse', comboId), /内容不一致/)
+  await jobs[1]({ handleDeposit: async (_u, _o, opts) => { assert.equal(opts.requestId, depositId); return { deposited } } })
+  worker.runWithdrawFlow = async flow => {
+    assert.equal(flow.returnRequestId, comboId)
+    assert.equal(flow.continueWithDeposit, true)
+    return { status: 'delivered_then_deposit', delivered: [row], deposit: { deposited } }
+  }
+  await jobs[2](worker)
+  for (const key of [depositId, comboId]) {
+    const result = db.withdrawRequest(user.uuid, 'warehouse', key)
+    assert.equal(result.status, 'delivered')
+    assert.deepEqual(result.receipt.deposited, deposited)
+    assert.equal(result.receipt.delivered.length, key === depositId ? 0 : 1)
+  }
   db.db.close()
 })

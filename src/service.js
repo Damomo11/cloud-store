@@ -2014,10 +2014,31 @@ class CloudStoreService {
     })
   }
 
-  startWebDeposit (user, ownerUuid) {
+  startWebDeposit (user, ownerUuid, requestId) {
     const owner = this.resolveWebStorageOwner(user, ownerUuid)
-    this.enqueueTask(user.username, 'deposit', worker => worker.handleDeposit(user.username, owner))
-      .catch(error => this.handleCommandError(user.username, error))
+    if (requestId !== undefined && !this.db.reserveWithdrawRequest(user.uuid, ownerUuid, requestId, 'deposit')) return '已找到原存货单，继续核对原单。'
+    const record = (status, receipt) => {
+      if (requestId !== undefined) this.db.updateWithdrawRequest(user.uuid, ownerUuid, requestId, status, receipt)
+    }
+    const run = async worker => {
+      if (requestId !== undefined && !this.db.beginWithdrawRequest(user.uuid, ownerUuid, requestId)) return
+      const result = await worker.handleDeposit(user.username, owner, { requestId })
+      record('delivered', { outcome: 'deposit', delivered: [], deposited: result?.deposited || [], reason: result?.reason || '' })
+      return result
+    }
+    const fail = error => {
+      record('needs_review', { message: String(error.message || error).slice(0, 1024) })
+      this.handleCommandError(user.username, error)
+    }
+    try {
+      this.enqueueTask(user.username, 'deposit', run, {
+        rejectOnError: requestId !== undefined,
+        onCancelled: () => record('no_delivery', { outcome: 'cancelled', delivered: [], deposited: [] })
+      }).catch(fail)
+    } catch (error) {
+      record('needs_review', { message: String(error.message || error).slice(0, 1024) })
+      throw error
+    }
     return `存货任务已提交到${this.ownerScopeName(owner)}，空闲机器人会自动处理。`
   }
 
@@ -2036,7 +2057,7 @@ class CloudStoreService {
     const id = options.requestId
     if (id !== undefined) {
       const items = requests.map(row => [row.itemKey, row.amount, Boolean(row.looseOnly)])
-      const contents = JSON.stringify([target.toLowerCase(), items])
+      const contents = JSON.stringify([target.toLowerCase(), items, ...(options.continueWithDeposit ? ['deposit'] : [])])
       if (!this.db.reserveWithdrawRequest(user.uuid, ownerUuid, id, contents)) return '已找到原取货单，继续核对原单。'
     }
 
@@ -2065,9 +2086,9 @@ class CloudStoreService {
         const delivered = (result?.delivered || []).map(row => ({ itemId: row.itemId, itemKey: row.itemKey, amount: row.amount }))
         const outcome = result?.status || 'unknown'
         // Interrupted delivery may already have moved physical items. Preserve it for reconciliation.
-        const status = outcome === 'delivered' ? 'delivered'
+        const status = outcome === 'delivered' || outcome === 'delivered_then_deposit' ? 'delivered'
           : ['empty_plan', 'failed_no_location', 'failed_no_withdraw'].includes(outcome) ? 'no_delivery' : 'needs_review'
-        record(status, { outcome, delivered })
+        record(status, { outcome, delivered, ...(options.continueWithDeposit ? { deposited: result?.deposit?.deposited || [], reason: result?.deposit?.reason || '' } : {}) })
       }
       return result
     }
@@ -2076,7 +2097,8 @@ class CloudStoreService {
       this.handleCommandError(user.username, error)
     }
     try {
-      this.enqueueTask(user.username, 'withdraw', run, { rejectOnError: id !== undefined }).catch(failed)
+      this.enqueueTask(user.username, 'withdraw', run, { rejectOnError: id !== undefined,
+        onCancelled: () => record('no_delivery', { outcome: 'cancelled', delivered: [], deposited: [] }) }).catch(failed)
     } catch (error) {
       record('needs_review', { message: String(error.message || error).slice(0, 1024) })
       throw error
@@ -2324,7 +2346,7 @@ class CloudStoreService {
             decision: '库存额度已满，拒绝存货'
           })
           this.msg(username, `${this.ownerSubjectName(storageOwner)}额度已满：${quota.usedSlots}/${quota.quotaSlots} 格。请先取出一些物品。`)
-          return
+          return { reason: '仓库额度已满' }
         }
 
         if (this.active) this.active.phase = 'deposit_teleport_to_player'
@@ -2392,6 +2414,12 @@ class CloudStoreService {
       this.msg(username, `开始收集物品，请在10秒内丢给我；你离开机器人超过${leaveDistance}格后会提前结束。`)
 
       const deadline = Date.now() + this.config.timing.pickupWindowMs
+      if (this.active && options.requestId) {
+        const quota = this.getStorageQuota(storageOwner.uuid, storageOwner.scope)
+        this.active.returnSlots = Math.max(0, Math.min(this.bot.inventory.emptySlotCount(), quota.quotaSlots - quota.usedSlots))
+        this.active.returnRequestId = options.requestId
+        this.active.returnUntil = deadline
+      }
       const shouldStopCollecting = () => {
         if (this.active?.cancelled) return true
         // 背包捡满就提前结束收集（与"玩家远离"同级的提前结束条件）：满背包
@@ -2413,7 +2441,11 @@ class CloudStoreService {
         return true
       }
       if (this.config.debug) console.log(`[deposit] collecting for ${username}, window=${this.config.timing.pickupWindowMs}ms`)
-      await this.warehouse.collectNearbyDropsUntil(deadline, shouldStopCollecting)
+      try {
+        await this.warehouse.collectNearbyDropsUntil(deadline, shouldStopCollecting)
+      } finally {
+        if (this.active && options.requestId) this.active.returnUntil = 0
+      }
       if (this.config.debug) console.log(`[deposit] collect window ended for ${username}, cancelled=${this.active?.cancelled}, reason=${this.active?.depositStopReason || 'timeout'}`)
       if (this.isActiveCancelled()) {
         logCancelledSession()
@@ -2474,6 +2506,10 @@ class CloudStoreService {
         this.msg(username, `${reason}剩余${this.formatDepositSummary(result.leftover)}已转记为 momo，避免影响下一个玩家。`)
       }
       this.db.clearRecoveryTask(this.botId)
+      return {
+        deposited: result.deposited.map(({ itemId, itemKey, amount }) => ({ itemId, itemKey, amount })),
+        reason: result.leftover.length ? (result.stopReason || '仓库空间不足') : ''
+      }
     } catch (error) {
       const held = this.catalog.aggregatePrismarineItems(this.bot.inventory.items())
       logSession('error', held, {
@@ -2596,8 +2632,10 @@ class CloudStoreService {
         deliveryToOther,
         deliveryMode,
         continueWithDeposit,
+        returnRequestId: options.requestId,
         trace
       }) || summary
+      return summary
     } catch (error) {
       traceEvent(trace, 'error', 'task_error', {
         message: error?.message || String(error),
@@ -2865,8 +2903,8 @@ class CloudStoreService {
     }
 
     if (continueWithDeposit) {
-      await this.handleDeposit(username, storageOwner, { alreadyAtPlayer: attempt.stayedWithPlayerForDeposit })
-      return withShortagePlan({ status: 'delivered_then_deposit', delivered: deliveredTotal, missing: attempt.allMissing || [] })
+      const deposit = await this.handleDeposit(username, storageOwner, { alreadyAtPlayer: attempt.stayedWithPlayerForDeposit, requestId: flow.returnRequestId })
+      return withShortagePlan({ status: 'delivered_then_deposit', delivered: deliveredTotal, missing: attempt.allMissing || [], deposit })
     }
     this.db.clearRecoveryTask(this.botId)
     return withShortagePlan({ status: 'delivered', delivered: deliveredTotal, missing: attempt.allMissing || [] })

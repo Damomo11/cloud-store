@@ -66,6 +66,7 @@ test('withdraw planning endpoint returns a read-only shortage plan and active sn
     assert.equal(response.status, 200)
     assert.equal(response.body.ok, true)
     assert.equal(response.body.withdrawRequestVersion, 1)
+    assert.equal(response.body.buildReturnVersion, 1)
     assert.equal(response.body.shortage[0].missing, 3)
     assert.equal(response.body.craft[0].status, 'unavailable')
     assert.equal(response.body.active, null)
@@ -86,6 +87,32 @@ test('withdraw planning endpoint enforces warehouse access', async () => {
     assert.equal(calls.length, 0)
   } finally {
     await new Promise(resolve => server.server?.close(resolve))
+  }
+})
+
+test('build returns carry their request id and the combined route only delivers to the requester', async () => {
+  const requestId = '841be24b-3bdd-4055-b80d-89a44626c2c8'
+  for (const action of ['deposit', 'withdraw-deposit']) {
+    const { server } = createFixture()
+    const service = server.serviceProvider()
+    const submitted = []
+    service.startWebDeposit = (...args) => submitted.push(args)
+    service.startWebWithdrawMany = (...args) => submitted.push(args)
+    try {
+      const response = await request(server, { requestId, ownerUuid: 'shared', targetUsername: 'Alice', items: [{ itemKey: 'stone', amount: 4 }] }, '/api/action/' + action)
+      assert.equal(response.status, 200)
+      assert.equal(submitted.length, 1)
+      assert.equal(submitted[0][0].uuid, 'player-1')
+      assert.equal(submitted[0][1], 'shared')
+      if (action === 'deposit') assert.equal(submitted[0][2], requestId)
+      else {
+        assert.deepEqual(submitted[0][4], { requestId, continueWithDeposit: true })
+        assert.throws(() => server.apiWithdrawDeposit(server.sessions.get('test-session'), { targetUsername: 'SomeoneElse', requestId }), /本人/)
+        assert.equal(submitted.length, 1)
+      }
+    } finally {
+      await new Promise(resolve => server.server.close(resolve))
+    }
   }
 })
 

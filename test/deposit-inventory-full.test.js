@@ -60,6 +60,30 @@ function createFixture ({ emptySlotCount = 36, depositResult } = {}) {
   return { service, said, deposits, teleports }
 }
 
+test('only the depositor sees the live collection window, followed by an itemized receipt', async () => {
+  const Web = require('../src/webServer')
+  const { service } = createFixture({ emptySlotCount: 9, depositResult: { deposited: [stone(8)], leftover: [] } })
+  const api = Object.assign(Object.create(Web.prototype), { serviceProvider: () => service })
+  service.active.username = 'Alice'
+  service.config.timing.pickupWindowMs = 10000
+  service.warehouse.collectNearbyDropsUntil = async () => {
+    const active = api.activeSnapshot({ username: 'Alice' })
+    assert.equal(active.type, 'deposit')
+    assert.equal(active.phase, 'deposit_collecting')
+    assert.equal(active.targetUsername, 'Alice')
+    assert.equal(active.returnRequestId, 'id')
+    assert.equal(active.returnSlots, 9)
+    assert.ok(active.collectMs > 0)
+    assert.equal(api.activeSnapshot().returnRequestId, undefined)
+  }
+  service.warehouse.waitForPickupSettle = async () => {
+    assert.equal(api.activeSnapshot({ username: 'Alice' }).returnRequestId, undefined)
+  }
+  const result = await service.handleDeposit('Alice', { uuid: 'uuid-alice', username: 'Alice', scope: 'personal' }, { requestId: 'id' })
+  assert.equal(result.deposited[0].amount, 8)
+  assert.equal(api.activeSnapshot({ username: 'Alice' }).returnRequestId, undefined)
+})
+
 test('collecting stops early with inventory_full when the backpack has no empty slot', async () => {
   const { service, said, deposits, teleports } = createFixture({
     emptySlotCount: 0,
