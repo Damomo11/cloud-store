@@ -45,6 +45,7 @@ const { configureTraceLog } = require('./traceLog')
 const { installConsoleLogBuffer } = require('./consoleLogBuffer')
 const { watchPackLanguage } = require('./packLang')
 const { startMemStatsLog } = require('./memStats')
+const { startRuntimeStatsLog } = require('./runtimeStats')
 
 function createBot (config, onMsaCode) {
   const runtime = viaRuntime
@@ -174,6 +175,15 @@ console.log(`Minecraft version: ${viaRuntime.connectionVersion}, catalog: ${viaR
 let shuttingDown = false
 const taskPool = new BotTaskPool(config)
 const states = new Map(accounts.map(account => [account.id, createBotState(account)]))
+const runtimeStats = startRuntimeStatsLog({
+  intervalMs: Number(config.traceLog?.runtimeIntervalMs ?? 5000),
+  getContext: () => ({
+    queued: taskPool.queue.length,
+    activeTasks: [...states.values()].flatMap(({ service }) => service?.active
+      ? [{ botId: service.botId, type: service.active.type, phase: service.active.phase }]
+      : [])
+  })
+})
 const currentService = () => [...states.values()].find(state => state.service)?.service || null
 const botManager = {
   list: listManagedAccounts,
@@ -910,6 +920,7 @@ process.on('unhandledRejection', (reason) => {
 function shutdownForHotReload () {
   if (shuttingDown) return
   shuttingDown = true
+  runtimeStats.stop()
   for (const state of states.values()) {
     if (state.reconnectTimer) clearTimeout(state.reconnectTimer)
     state.reconnectTimer = null

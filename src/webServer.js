@@ -1705,7 +1705,7 @@ GET /api/admin/log-files
 \`\`\`
 
 返回 rows：文件名 name、大小 sizeBytes、修改时间 modifiedAtMs。重点文件：
-- withdraw-trace-YYYY-MM-DD.jsonl：取货/存入/同步全链路日志（每行一个 JSON 事件，带 traceId，可按 traceId 串起一次任务的全部环节）。
+- withdraw-trace-YYYY-MM-DD.jsonl：仓库链路与运行诊断日志。取货按 traceId 串联，合成阶段按 operationId 串联；phase_timing 用 startedAt 和 durationMs 标注各阶段，runtime_sample 用 startedAt 到 ts 标注 CPU 与事件循环的采样区间。
 - errors.jsonl：系统错误记录。
 
 ### 3. 日志文件内容查看（默认读末尾 256KB）

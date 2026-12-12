@@ -1,7 +1,7 @@
 const { resolvePlayerEntity: resolveCurrentPlayerEntity } = require('./playerEntityResolver')
 const path = require('node:path')
 const { clampInt, sanitizeChatText, sleep, sumBy, notchYawDeg, notchPitchDeg } = require('./utils')
-const { startTrace, traceEvent, traceSummary, traceStandalone, shortKey } = require('./traceLog')
+const { startTrace, traceEvent, traceSummary, traceStandalone, measureTracePhase, shortKey } = require('./traceLog')
 const { runHotReload } = require('./hotReload')
 const { planShortages, normalizeItemId } = require('./shortagePlanner')
 const { isPlainCraftInput } = require('./craft/ingredients')
@@ -2960,7 +2960,7 @@ class CloudStoreService {
       allWithdrawn.push(...delivered)
 
       this.setWithdrawBatchProgress(index + 1, batches.length, 'withdraw_teleport_to_player')
-      const teleported = await this.teleportToPlayer(deliveryTarget, { notify: false })
+      const teleported = await this.teleportToPlayer(deliveryTarget, { notify: false, trace, batchId })
       traceEvent(trace, 'delivery', 'teleport_to_player', {
         batchId,
         target: deliveryTarget,
@@ -2969,9 +2969,11 @@ class CloudStoreService {
       if (!teleported) {
         this.setWithdrawBatchProgress(index + 1, batches.length, 'withdraw_tpa_timeout_return_home')
         this.saveRecoveryTask('withdraw', username, storageOwner, deliveryTarget, 'withdraw_tpa_timeout_return_home', [], batchId, ownersByKey)
-        await this.warehouse.goHome({ requireWarehouse: true })
+        await measureTracePhase(trace, 'return_home', { batchId, reason: 'tpa_timeout' },
+          () => this.warehouse.goHome({ requireWarehouse: true }))
         // 格子账下取出的东西已出账，回存落地会自动记回原主名下：按这批物品各自的主人回存
-        const result = await this.warehouse.depositInventoryWithoutBalance('withdraw_tpa_timeout', `actor=${username}, target=${deliveryTarget}`, { ownerUuid: storageOwner.uuid, ownersByKey })
+        const result = await measureTracePhase(trace, 'restock', { batchId, reason: 'tpa_timeout' },
+          () => this.warehouse.depositInventoryWithoutBalance('withdraw_tpa_timeout', `actor=${username}, target=${deliveryTarget}`, { ownerUuid: storageOwner.uuid, ownersByKey }))
         if (result.leftover.length) {
           throw new Error(`传送取消后仍有物品未能回库，已保留原归属等待恢复：${this.formatItemList(result.leftover)}`)
         }
@@ -3049,13 +3051,14 @@ class CloudStoreService {
       }
 
       this.setWithdrawBatchProgress(index + 1, batches.length, 'withdraw_return_home')
-      await this.warehouse.goHome({ requireWarehouse: true })
+      await measureTracePhase(trace, 'return_home', { batchId }, () => this.warehouse.goHome({ requireWarehouse: true }))
       if (this.isActiveCancelled()) {
         cancelled = true
         break
       }
       // 未交付的计划物品回原主，玩家额外塞入的其他物品归本次取货仓库。
-      const residual = await this.warehouse.depositInventoryForOwner(storageOwner.uuid, storageOwner.username, { ownersByKey })
+      const residual = await measureTracePhase(trace, 'restock', { batchId },
+        () => this.warehouse.depositInventoryForOwner(storageOwner.uuid, storageOwner.username, { ownersByKey }))
       if (residual.leftover?.length) {
         throw new Error(`取货剩余物品未能回库，已保留原归属等待恢复：${this.formatItemList(residual.leftover)}`)
       }
@@ -3131,10 +3134,10 @@ class CloudStoreService {
         transferError = error
       }
       const settleMs = Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250))
-      const settleStartedAt = Date.now()
+      const settleStartedAt = performance.now()
       if (settleMs > 0) await sleep(settleMs)
       traceEvent(context.trace, 'take', 'withdraw_settle', {
-        scope: 'batch_guard', waitedMs: Date.now() - settleStartedAt, skippedMs: 0
+        scope: 'batch_guard', requestedMs: settleMs, waitedMs: Math.round(performance.now() - settleStartedAt), skippedMs: 0
       })
 
       const held = this.catalog.aggregatePrismarineItems(this.bot.inventory.items())
@@ -6886,9 +6889,10 @@ class CloudStoreService {
     if (options.notify !== false) {
       this.msg(username, `已向你发送传送请求，请在${timeoutMs / 1000}秒内接受。`)
     }
-    this.bot.chat(commandTemplate.replace('{player}', username))
-
-    const ok = await this.waitForPlayerNearby(username, timeoutMs, radius, options)
+    const ok = await measureTracePhase(options.trace, 'tpa_arrival', { batchId: options.batchId, timeoutMs }, () => {
+      this.bot.chat(commandTemplate.replace('{player}', username))
+      return this.waitForPlayerNearby(username, timeoutMs, radius, options)
+    })
     if (ok) {
       if (this.config.debug) {
         const arrivedEntity = this.resolvePlayerEntity(username).entity
@@ -6898,7 +6902,8 @@ class CloudStoreService {
           : '玩家实体未解析到'
         console.log(`[teleport] arrived near ${username} bot=${this.describePosition(botEntity?.position)} 视角 yaw=${notchYawDeg(botEntity?.yaw ?? 0).toFixed(1)}° pitch=${notchPitchDeg(botEntity?.pitch ?? 0).toFixed(1)}° ${playerPart}`)
       }
-      await this.waitForTeleportChunksReady(username, { ignoreCancellation: options.ignoreCancellation })
+      await measureTracePhase(options.trace, 'tpa_chunks', { batchId: options.batchId },
+        () => this.waitForTeleportChunksReady(username, { ignoreCancellation: options.ignoreCancellation }))
       return true
     }
 
