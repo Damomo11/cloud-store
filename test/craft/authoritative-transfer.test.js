@@ -25,7 +25,8 @@ function fixture (options = {}) {
   bot._client = new EventEmitter()
   bot.closeWindow = window => { if (bot.currentWindow === window) bot.currentWindow = null }
   bot.inventory = windows.createWindow(0, 'minecraft:inventory', 'Inventory')
-  if (!options.withdraw) bot.inventory.updateSlot(9, make(4))
+  const depositAmounts = options.depositAmounts || [4]
+  if (!options.withdraw) depositAmounts.forEach((amount, slot) => bot.inventory.updateSlot(9 + slot, make(amount)))
   bot.username = 'CraftBot'
   const server = options.withdraw ? { chest: make(4), player: null } : { chest: null, player: make(4) }
   let packetMode = options.packetMode
@@ -35,6 +36,7 @@ function fixture (options = {}) {
   const openedChestIds = []
   let withdrawals = 0
   let current
+  let serverSlots
   bot.clickWindow = async (slot, mouseButton, mode) => {
     current.acceptClick({ slot, mouseButton, mode, item: current.slots[slot] })
     if (options.accepted !== false) {
@@ -60,6 +62,7 @@ function fixture (options = {}) {
       current.acceptClick({ ...packet, item: current.slots[packet.slot] })
       server.chest = make(4)
       server.player = null
+      if (options.depositAmounts) serverSlots = [...current.slots]
       const response = { windowId: current.id, stateId: 1,
         items: current.slots.map(item => Item.toNotch(item)), carriedItem: Item.toNotch(null) }
       if (options.transferMode === 'old') {
@@ -98,6 +101,8 @@ function fixture (options = {}) {
     current = windows.createWindow(7 + opens, options.containerType || 'minecraft:generic_9x3', 'Barrel')
     current.updateSlot(0, server.chest)
     current.updateSlot(current.inventoryStart, server.player)
+    if (serverSlots) serverSlots.forEach((item, slot) => current.updateSlot(slot, item))
+    else if (options.depositAmounts) depositAmounts.forEach((amount, slot) => current.updateSlot(current.inventoryStart + slot, make(amount)))
     bot.currentWindow = current
     current.close = () => {
       for (let slot = current.inventoryStart; slot < current.inventoryEnd; slot++) {
@@ -196,6 +201,20 @@ test('craft return holds one barrel through the transfer and releases it before 
     assert.equal(f.warehouse.warehouseState.barrelLeases.size, 0)
     assert.equal(f.warehouse.warehouseState.barrelSlotLeases.size, 0)
   } finally { f.close() }
+})
+
+test('craft return stores nine stacks in one barrel and opens it once more for independent verification', async t => {
+  const f = fixture({ modern: true, depositAmounts: Array(9).fill(64) })
+  t.after(() => f.close())
+  const item = f.catalog.fromPrismarineItem(f.bot.inventory.items()[0])
+
+  const result = await f.warehouse.depositAllPossible({ requireServerEvidence: true, craftBatch: true, barrelLease: true, ownerUuid: 'alice' })
+
+  assert.deepEqual(result.deposited, [{ ...item, amount: 576 }])
+  assert.deepEqual(f.openedChestIds, [f.chest.chestId, f.chest.chestId])
+  assert.deepEqual(f.bot.inventory.items(), [])
+  assert.equal(f.db.getBalance('alice', item.itemKey), 576)
+  assert.deepEqual([...f.db.listSlotOwners(f.chest.chestId).values()], Array(9).fill('alice'))
 })
 
 test('craft withdrawal cannot attribute a peer unconfirmed return to its own slot receipt', async () => {

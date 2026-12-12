@@ -1031,11 +1031,12 @@ class Warehouse {
   }
 
   // Shift-click 不可并入别人的同款格子；指定落点的存入则另行筛选目标格。
-  canDepositForOwner (container, itemKey, chestId, ownerUuid) {
+  canDepositForOwner (container, itemKey, chestId, ownerUuid, confirmedOwner) {
     if (typeof this.db.listSlotOwners !== 'function') return true
     const owners = this.db.listSlotOwners(chestId)
     return this.containerContentItems(container).every(item =>
-      this.catalog.fromPrismarineItem(item).itemKey !== itemKey || owners.get(item.slot) === String(ownerUuid || ''))
+      this.catalog.fromPrismarineItem(item).itemKey !== itemKey ||
+      (owners.get(item.slot) ?? confirmedOwner?.(item)) === String(ownerUuid || ''))
   }
 
   // 存货预占（窗口侧）：开窗后按实际窗口内容重算候选占用格子 = 空槽 ∪ 同 key 格。

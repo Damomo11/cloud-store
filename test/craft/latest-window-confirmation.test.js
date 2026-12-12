@@ -41,6 +41,38 @@ function fixture (container = false, { table = false, allowPacking = false, resy
   return { bot, window, source, click, accepted, emit, events }
 }
 
+for (const foreignStack of [false, true]) {
+  test(`confirmed deposit ${foreignStack ? 'still rejects an unrelated stack with no owner' : 'reuses the barrel before ownership is written to the ledger'}`, async () => {
+    const f = fixture(true)
+    const secondSlot = f.source + 1
+    const stone = count => new Item(registry.itemsByName.stone.id, count)
+    f.window.updateSlot(secondSlot, stone(64))
+    const warehouse = Object.assign(Object.create(Warehouse.prototype), {
+      bot: f.bot, catalog, config: { craft: { confirmTimeoutMs: 50 } },
+      db: { listSlotOwners: () => new Map() },
+      isSlotLeasedByOther: () => false
+    })
+    const clicks = []
+    f.bot._client.write = (_name, packet) => {
+      clicks.push(packet.slot)
+      const items = f.window.slots.map(notch)
+      items[packet.slot] = notch(null)
+      items[0] = notch(stone(clicks.length === 1 ? 1 : 64))
+      if (clicks.length === 2) items[1] = notch(stone(1))
+      f.emit({ ...f.accepted, stateId: clicks.length, items })
+    }
+    const deposit = createConfirmedDepositor(warehouse, () => {}, f.window, undefined, {
+      chestId: '0,64,0', ownerFor: () => 'alice'
+    })
+    const move = slot => deposit(f.window, { ...f.window.slots[slot], windowSlot: slot })
+
+    assert.equal(await move(f.source), 1)
+    if (foreignStack) f.window.updateSlot(2, stone(1))
+    assert.equal(await move(secondSlot), foreignStack ? 0 : 64)
+    assert.deepEqual(clicks, foreignStack ? [f.source] : [f.source, secondSlot])
+  })
+}
+
 for (const foreignOnly of [false, true]) {
   test(`deposit confirmation keeps its task lease identity when socket replies outside that task (${foreignOnly ? 'foreign destination rejected' : 'own destination accepted'})`, async t => {
     const f = fixture(true)

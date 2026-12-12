@@ -23,11 +23,17 @@ function createConfirmedDepositor (warehouse, check = () => {}, container, emitD
   if (!click) return null
   const normalized = value => value ? { itemKey: catalog.fromPrismarineItem(value).itemKey, amount: value.count } : null
   const equal = (a, b) => a?.itemKey === b?.itemKey && a?.amount === b?.amount
+  const confirmedSlots = new Map()
   return async (window, item) => {
     check()
+    if (window !== activeWindow) confirmedSlots.clear()
     activeWindow = window
     const key = catalog.fromPrismarineItem(item).itemKey
-    if (options.ownerFor && !warehouse.canDepositForOwner(window, key, options.chestId, options.ownerFor(key))) return 0
+    const ownerUuid = String(options.ownerFor?.(key) || '')
+    if (options.ownerFor && !warehouse.canDepositForOwner(window, key, options.chestId, ownerUuid, value => {
+      const confirmed = confirmedSlots.get(value.slot)
+      if (confirmed && !foreignSlot?.(value.slot) && equal(confirmed, normalized(value))) return confirmed.ownerUuid
+    })) return 0
     const free = warehouse.containerFreeSpaceFor(window, key, item)
     if (free <= 0) return 0
     const slot = item.windowSlot
@@ -37,7 +43,7 @@ function createConfirmedDepositor (warehouse, check = () => {}, container, emitD
     let moved = 0
     try {
       if (window.selectedItem) throw new Error('craft deposit started with a nonempty cursor')
-      await click(window, slot, 0, 1, check, (slots, cursor) => {
+      const confirmation = await click(window, slot, 0, 1, check, (slots, cursor) => {
         if (cursor) return false
         const after = slots.map(normalized)
         if (after[slot] && after[slot].itemKey !== key) return false
@@ -61,6 +67,18 @@ function createConfirmedDepositor (warehouse, check = () => {}, container, emitD
         moved = decrease
         return true
       })
+      // The ledger is refreshed at the end of this barrel visit. Until then,
+      // only reuse ownership proved by accepted clicks in this same window.
+      if (options.ownerFor) {
+        for (let index = 0; index < window.inventoryStart; index++) {
+          if (!equal(confirmedSlots.get(index), before[index])) confirmedSlots.delete(index)
+          if (foreignSlot?.(index) || (before[index] && !confirmedSlots.has(index))) continue
+          const after = normalized(confirmation.slots[index])
+          if (after?.itemKey === key && !equal(before[index], after)) {
+            confirmedSlots.set(index, { ...after, ownerUuid })
+          }
+        }
+      }
       return moved
     } catch (error) {
       error.uncertainTransfer = true
