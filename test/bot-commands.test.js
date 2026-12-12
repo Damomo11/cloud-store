@@ -264,7 +264,10 @@ test('每日任务：管理员私聊触发查询+领取，结果私聊回执；�
   const original = service.handleDailyTasksCommand.bind(service)
   service.handleDailyTasksCommand = (username, context) => original(username, { ...context, dailyTaskOptions: fastMenu })
   service.handleIncoming('Admin', '每日任务', 'messagestr:private', { channel: 'private' })
-  await new Promise(resolve => setTimeout(resolve, 300))
+  // 平台版 queryDailyTasks 的 waitForMenuUpdate settle 叠加后秒级：轮询等回执。
+  for (let attempt = 0; attempt < 200 && !sent.some(text => text.startsWith('/msg Admin')); attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
   assert.equal(sent[0], '/daily')
   assert.match(sent[1], /^\/msg Admin \[BotA 每日任务\] 正常游玩累计活跃15分钟（15\/15）已领取$/)
   assert.match(sent[2], /挖掘或放置20个方块（0\/20）未完成$/)
@@ -578,7 +581,7 @@ test('做任务：步骤执行器全命令映射与失败静默汇总（不抛�
   }
   // 直接 stub botActions 的各执行函数（不真动 mineflayer）。
   const saved = {}
-  const stubbed = ['collectItemToHand', 'moveHeldItemToOffhand', 'discardInventoryItems', 'attackAtCursor', 'digBlockTarget', 'rightClickTarget', 'placeAtCursor', 'moveTowardsTarget', 'lookAtPlayer', 'closeBlockingWindow']
+  const stubbed = ['collectItemToHand', 'useItemOnce', 'moveHeldItemToOffhand', 'discardInventoryItems', 'attackAtCursor', 'digBlockTarget', 'rightClickTarget', 'placeAtCursor', 'placeAtCoordinates', 'blockPlacedActually', 'moveTowardsTarget', 'lookAtPlayer', 'closeBlockingWindow']
   for (const name of stubbed) {
     saved[name] = botActions[name]
     botActions[name] = async function stub (...callArgs) { botActionsStubs.push([name, ...callArgs.map(a => (a && a.name) || a)]) }
@@ -591,6 +594,7 @@ test('做任务：步骤执行器全命令映射与失败静默汇总（不抛�
         { type: 'command', command: '指令', args: ['/spawn'] },
         { type: 'wait', ticks: 1 },
         { type: 'command', command: '拿出', args: ['scaffolding'] },
+        { type: 'command', command: '使用', args: ['golden_carrot'] },
         { type: 'command', command: '副手' },
         { type: 'command', command: '丢弃', args: ['dirt'] },
         { type: 'command', command: '切换', args: ['3'] },
@@ -598,13 +602,14 @@ test('做任务：步骤执行器全命令映射与失败静默汇总（不抛�
         { type: 'command', command: '挖掘', args: ['准星'] },
         { type: 'command', command: '右键', args: ['准星'] },
         { type: 'command', command: '放置', args: ['12', '65', '10'] },
+        { type: 'command', command: '放置', args: ['准星'] },
         { type: 'command', command: '移动', args: ['东', '3'] },
         { type: 'command', command: '注视', args: ['Admin'] },
         { type: 'command', command: '未知命令', args: [] }
       ]
     })
     const executedNames = botActionsStubs.map(row => row[0])
-    for (const expected of ['chat', 'collectItemToHand', 'moveHeldItemToOffhand', 'discardInventoryItems', 'quickbar', 'attackAtCursor', 'digBlockTarget', 'rightClickTarget', 'placeAtCursor', 'moveTowardsTarget', 'lookAtPlayer']) {
+    for (const expected of ['chat', 'collectItemToHand', 'useItemOnce', 'moveHeldItemToOffhand', 'discardInventoryItems', 'quickbar', 'attackAtCursor', 'digBlockTarget', 'rightClickTarget', 'placeAtCoordinates', 'placeAtCursor', 'moveTowardsTarget', 'lookAtPlayer']) {
       assert.ok(executedNames.includes(expected), '步骤 ' + expected + ' 未执行: ' + JSON.stringify(executedNames))
     }
     assert.equal(result.failures.length, 1, '未知命令静默进 failures')

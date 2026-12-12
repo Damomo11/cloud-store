@@ -4289,6 +4289,7 @@ class CloudStoreService {
               break
             }
             case '拿出': await botActions.collectItemToHand(bot, args[0]); break
+            case '使用': await botActions.useItemOnce(bot, args[0]); break
             case '副手': await botActions.moveHeldItemToOffhand(bot); break
             case '丢弃': await botActions.discardInventoryItems(bot, args[0]); break
             case '切换': bot.setQuickBarSlot?.(Number(args[0]) - 1); break
@@ -4304,13 +4305,23 @@ class CloudStoreService {
               break
             }
             case '放置': {
-              // 放置前清主手为空/窗口挡路等失败静默重试一次（平台 #70 口径）。
+              // 准星=对着准星放；三坐标=placeAtCoordinates（找邻面参考放）。
+              // 放置偶发 blockUpdate 超时（服务端已放下但事件没回来）：
+              // 复核已放下（blockPlacedActually）当成功，再重试一次；
+              // 仍失败静默进 failures（平台 #70 口径）。
+              const placeOnce = async () => {
+                if (args.length === 1 && args[0] === '准星') await botActions.placeAtCursor(bot)
+                else await botActions.placeAtCoordinates(bot, args[0], args[1], args[2])
+              }
               try {
-                await botActions.placeAtCursor(bot)
+                await placeOnce()
               } catch {
-                await botActions.closeBlockingWindow(bot)
-                try { await botActions.placeAtCursor(bot) } catch (secondError) {
-                  failures.push({ commandIndex: index, command: step.command, message: String(secondError?.message || secondError) })
+                if (botActions.blockPlacedActually(bot, args)) { /* 已放下：当成功 */ }
+                else {
+                  await botActions.closeBlockingWindow(bot)
+                  try { await placeOnce() } catch (secondError) {
+                    failures.push({ commandIndex: index, command: step.command, message: String(secondError?.message || secondError) })
+                  }
                 }
               }
               break
