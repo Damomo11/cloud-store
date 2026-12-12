@@ -619,3 +619,43 @@ test('做任务：步骤执行器全命令映射与失败静默汇总（不抛�
     botActions.resolveMovePlan = savedResolve
   }
 })
+
+// ---------- 中文物品名解析（2026-12-12 实锤：给了金萝卜还报缺） ----------
+
+test('做任务：物品名解析过 catalog 中文别名桥——金萝卜/金胡萝卜都认，预检不误报', async () => {
+  const { service, bot, sent } = makeService()
+  // catalog 是 null（makeService 不带）：验证 builtin 别名与回落链。
+  // 1) 金萝卜 → builtin → minecraft:golden_carrot（不靠 catalog/语言文件）。
+  assert.equal(service.resolveQuestItemId('金萝卜'), 'minecraft:golden_carrot')
+  // 2) 英文名/带命名空间 id 直通（botActions.normalizeItemId 口径）。
+  assert.equal(service.resolveQuestItemId('golden_carrot'), 'minecraft:golden_carrot')
+  assert.equal(service.resolveQuestItemId('minecraft:golden_carrot'), 'minecraft:golden_carrot')
+  assert.equal(service.resolveQuestItemId(''), '')
+  // 3) catalog 别名 Map 存在时优先走它（模拟 zh_cn 已加载）。
+  const { service: svcWithCatalog } = makeService()
+  const fakeCatalog = { aliases: new Map([['金胡萝卜', 'minecraft:golden_carrot'], ['脚手架', 'minecraft:scaffolding']]) }
+  svcWithCatalog.catalog = fakeCatalog
+  assert.equal(svcWithCatalog.resolveQuestItemId('金胡萝卜'), 'minecraft:golden_carrot')
+  assert.equal(svcWithCatalog.resolveQuestItemId('脚手架'), 'minecraft:scaffolding')
+  // 4) 端到端：配方写「金萝卜」，背包有 golden_carrot——预检放行不再误报。
+  const fastMenu = { menuTimeoutMs: 200, menuSettleMs: 5, menuIdleMs: 10, questSettleMs: 1 }
+  bot._client = new EventEmitter()
+  bot.chat = text => { sent.push(text) }
+  bot.clickWindow = async () => {}
+  bot.closeWindow = async () => { bot.currentWindow = null }
+  bot.entity = { position: new (require('vec3').Vec3)(0, 64, 0) }
+  bot.inventory = { items: () => [{ name: 'golden_carrot', count: 3 }, { name: 'scaffolding', count: 12 }], slots: [] }
+  bot.heldItem = null
+  const original = service.handleDailyQuestCommand.bind(service)
+  service.handleDailyQuestCommand = (username, context) => original(username, {
+    ...context,
+    dailyTaskOptions: fastMenu,
+    dailyQuestRecipes: { all: [{ type: 'command', command: '使用', args: ['金萝卜'] }] }
+  })
+  await service.handleDailyQuestCommand('Admin', { source: 'messagestr:private' })
+  for (let attempt = 0; attempt < 200 && !sent.some(t => t.startsWith('/msg Admin')); attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  const replies = sent.filter(t => t.startsWith('/msg Admin'))
+  assert.ok(!replies.some(t => /请先给 Bot 准备/.test(t)), '配方写金萝卜、背包有 golden_carrot 不应误报缺: ' + JSON.stringify(replies))
+})
