@@ -16,8 +16,7 @@ function splitQuantities (quantity, yieldCount, workers, threshold) {
 function createGroup (service, request, original) {
   const pool = service.taskPool
   if (!pool?.scheduledCraftParts) return null
-  const workers = [...pool.workers].filter(w => w.ready && !w.connectionInvalidated && w.config?.craft?.enabled !== false &&
-    (!w.db?.hasPendingCraft?.(w.botId) || pool.hasInFlightCraft(w.botId))).length - 1
+  const workers = pool.craftLimit()
   const { name, quantity } = request.target
   const final = original.command.craftSteps.at(-1)
   const threshold = Math.max(2, Number(service.config.craft?.parallelThreshold) || 128)
@@ -109,8 +108,8 @@ function dispatchGroups (service) {
       target: command.target, part, notify: () => {} }), { silent: true, rejectOnError: true,
       onCancelled: reason => { if (reason !== 'hot-reload') failQueuedPart(service.db, row.id, String(reason)) }
     }).catch(error => {
-      // A started part is now owned by the durable bot-specific recovery journal.
-      if (!pool.reloadStopping && !service.connectionInvalidated) failQueuedPart(service.db, row.id, error.message)
+      // The controller settles started parts. An interruption before the journal exists must settle the queued part here.
+      if (!pool.reloadStopping) failQueuedPart(service.db, row.id, error.message)
     }).finally(() => {
       pool.scheduledCraftParts.delete(row.id)
       if (service.ready && !service.connectionInvalidated) reportGroups(service)

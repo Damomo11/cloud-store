@@ -2,6 +2,10 @@ const { AsyncLocalStorage } = require('node:async_hooks')
 const { setTimeout: delay } = require('node:timers/promises')
 const { CushionLeaseRegistry } = require('./path/cushion-lease-registry')
 
+function isStorageTask (task) {
+  return task.type === 'withdraw' || task.type === 'deposit'
+}
+
 function notifyTaskCancelled (task, reason) {
   if (typeof task.onCancelled !== 'function') return
   try {
@@ -268,15 +272,25 @@ class BotTaskPool {
       !candidate.paused
   }
 
-  craftCapacity () {
-    const idle = [...this.workers].filter(worker => this.availableWorker(worker))
-    return Math.max(0, Math.min(idle.length - 1, idle.filter(worker => worker.config?.craft?.enabled !== false).length))
+  onlineWorkers () {
+    return [...this.workers].filter(worker => worker.ready && !worker.connectionInvalidated)
+  }
+
+  craftLimit (online = this.onlineWorkers()) {
+    const slots = online.length === 1 ? 1 : Math.floor(online.length / 2)
+    return Math.min(slots, online.filter(worker => !worker.paused && worker.config?.craft?.enabled !== false).length)
+  }
+
+  craftCapacity (online = this.onlineWorkers()) {
+    const running = [...this.inFlight.values()].filter(task => task.type === 'craft' || task.type === 'craft_recovery').length
+    const idle = online.filter(worker => this.availableWorker(worker) && worker.config?.craft?.enabled !== false).length
+    return Math.max(0, Math.min(this.craftLimit(online) - running, idle))
   }
 
   eligibleWorkerForTask (task) {
     // Craft recovery is bound to the bot that owns its physical inventory and
     // durable journal. Unlike ordinary private tasks, it must never fall back.
-    if (task.type === 'craft_recovery' || task.type === 'packing_recovery' || (task.type === 'craft' && task.resumeOperationId)) {
+    if (task.type === 'craft_recovery' || task.type === 'packing_recovery') {
       const original = task.stickyWorker
       const sticky = this.workers.has(original) ? original : original?.botId
         ? [...this.workers].find(worker => worker.botId === original.botId)
@@ -379,13 +393,22 @@ class BotTaskPool {
     // A queued exclusive request may be bypassed, but a running one owns the
     // pool until its original promise drains (including disconnect cleanup).
     if ([...this.inFlight.values()].some(task => task.exclusive)) return
+    let craftCapacity, preferStorage, keepCraftSlot
     for (let index = 0; index < this.queue.length; index++) {
+      if (index === 0) {
+        const online = this.onlineWorkers()
+        craftCapacity = this.queue.some(task => task.type === 'craft') ? this.craftCapacity(online) : 0
+        const bothWaiting = online.length > 1 && craftCapacity > 0 &&
+          this.queue.some(task => task.type === 'craft' && !task.exclusive) &&
+          this.queue.some(task => isStorageTask(task) && !task.exclusive)
+        // Fill the storage share first, then give any remaining craft slot to craft.
+        const storageRunning = [...this.inFlight.values()].filter(isStorageTask).length
+        preferStorage = bothWaiting && storageRunning < online.length - this.craftLimit(online)
+        keepCraftSlot = bothWaiting && !preferStorage
+      }
       const task = this.queue[index]
-      // An encumbered bot can resume its own journal. Fresh work must leave
-      // one unencumbered, idle account for ordinary warehouse requests.
-      if (task.type === 'craft' && (task.resumeOperationId
-        ? this.hasInFlightCraft() && ![...this.workers].some(w => w.botId !== task.stickyWorker?.botId && this.availableWorker(w))
-        : this.craftCapacity() === 0)) continue
+      if (task.type === 'craft' && (craftCapacity === 0 || (preferStorage && !task.exclusive))) continue
+      if (keepCraftSlot && isStorageTask(task) && !task.exclusive) continue
       const worker = this.eligibleWorkerForTask(task)
       // Pending exclusive requests do not starve ordinary tasks while waiting
       // for the pool to become idle. Once started, the guard above protects it.
@@ -397,7 +420,7 @@ class BotTaskPool {
       }
       if (!worker) continue
       this.queue.splice(index, 1)
-      index--
+      index = -1
       this.run(worker, task)
     }
   }
@@ -411,8 +434,7 @@ class BotTaskPool {
         enqueuedAt: task.enqueuedAt,
         startedAt: Date.now(),
         commandLogId: task.commandLogId || 0,
-        exclusive: Boolean(task.exclusive),
-        resumeOperationId: task.resumeOperationId
+        exclusive: Boolean(task.exclusive)
       }))
       task.resolve(result)
     } catch (error) {

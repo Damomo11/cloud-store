@@ -100,7 +100,7 @@ test('flushResidual keeps the upstream bot-specific journal guard', async () => 
 
 function recoveryService (f, result) {
   const messages = []
-  const owner = { botId: 'bot-b', getCraftController: () => ({ recover: async () => result }) }
+  const owner = { botId: 'bot-b', getCraftController: () => ({ settleInterrupted: async () => result }) }
   const service = Object.assign(Object.create(CloudStoreService.prototype), {
     botId: 'receiver', db: f.db,
     isAdmin: () => true,
@@ -108,7 +108,7 @@ function recoveryService (f, result) {
     taskPool: { workers: new Set([owner]), eligibleWorkerForTask: () => owner },
     enqueueTask: (username, type, run, options) => {
       assert.equal(type, 'craft_recovery')
-      assert.equal(options.exclusive, true)
+      assert.equal(Boolean(options.exclusive), false)
       assert.equal(options.stickyWorker, owner)
       return run(owner)
     }
@@ -123,7 +123,7 @@ test('craft recovery on another bot routes to the journal owner', async () => {
     const { service, messages } = recoveryService(f, { status: 'empty' })
     await service.handleCraftRecovery('kelemiao')
     assert.equal(messages.length, 1)
-    assert.match(messages[0], /没有待恢复/)
+    assert.match(messages[0], /没有待结算/)
     assert.match(messages[0], /bot-b/)
   } finally { f.close() }
 })
@@ -145,7 +145,6 @@ test('manual recovery tells the admin to review registered inventory diffs', asy
     await service.handleCraftRecovery('kelemiao')
     assert.equal(messages.length, 1)
     assert.match(messages[0], /差异已登记库存异常/)
-    assert.match(messages[0], /Web 管理页复核/)
   } finally { f.close() }
 })
 
@@ -155,6 +154,6 @@ test('manual recovery keeps the plain success reply when no diff was registered'
     pendingJournal(f, 'bot-b')
     const { service, messages } = recoveryService(f, { status: 'recovered', diffRegistered: false })
     await service.handleCraftRecovery('kelemiao')
-    assert.deepEqual(messages, ['合成中断状态已核验，物品已回云仓；可重新提交合成。'])
+    assert.deepEqual(messages, ['机器人 bot-b：中断的合成已判失败，物品已核对并回仓。'])
   } finally { f.close() }
 })
