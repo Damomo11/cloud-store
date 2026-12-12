@@ -806,7 +806,18 @@ class CraftController {
 
   maxTriggersPerBatch (step, sourceRows, limit) {
     const budget = this.batchBudget(step, sourceRows, limit)
-    if (budget.triggers < 1) throw new Error('无法在保留 1 个保险槽位时装入单次合成材料和产物。')
+    if (budget.triggers < 1) {
+      if (sourceRows) {
+        for (const input of this.batchInputUses(step, 1)) {
+          const available = sourceRows.reduce((sum, row) =>
+            row.itemId === 'minecraft:' + input.name && isPlainCraftInput(row) ? sum + row.amount : sum, 0)
+          if (available < input.quantity) {
+            throw new Error(`合成 ${step.result.name} 原料不足：本步至少需要 ${input.name} ×${input.quantity}，当前可用 ${available}。`)
+          }
+        }
+      }
+      throw new Error('无法在保留 1 个保险槽位时装入单次合成材料和产物。')
+    }
     return budget.triggers
   }
 

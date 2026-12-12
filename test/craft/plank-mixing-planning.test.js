@@ -16,6 +16,37 @@ const materials = result => result.plan.craftSteps.map(step =>
 const batches = result => result.plan.craftSteps.map(step => [step.times, step.inputs.map(input => [input.names[0], input.count * step.times]).sort()])
 const uses = result => Object.fromEntries(result.plan.inventoryUses.map(use => [use.name, use.quantity]))
 
+test('Trier bookshelf order keeps intermediate slab crafts ahead of the consumers that need them', () => {
+  const available = {
+    birch_planks: 3684, birch_slab: 1842, crimson_planks: 42, crimson_slab: 21,
+    jungle_planks: 36, jungle_slab: 18, spruce_planks: 180, spruce_slab: 90,
+    warped_planks: 4467, warped_slab: 261
+  }
+  const result = plan('chiseled_bookshelf', 1270, available, { config: { server: { version: '26.3' } } })
+  assert.equal(result.ok, true)
+  const stock = uses(result)
+  for (const step of result.command.craftSteps) {
+    for (const input of step.inputs) {
+      const name = input.names[0]
+      assert.ok(stock[name] >= input.count * step.times, `${step.recipeId} used ${name} before it was crafted`)
+      stock[name] -= input.count * step.times
+    }
+    for (const out of step.outputs || [step.result]) stock[out.name] = (stock[out.name] || 0) + out.count * step.times
+  }
+  assert.equal(stock.chiseled_bookshelf, 1270)
+  const { CraftController } = require('../../src/craft/controller')
+  const ItemCatalog = require('../../src/itemCatalog')
+  const catalog = new ItemCatalog(require('../../src/config').DEFAULT_CONFIG.server.version, {}, {})
+  const rows = Object.entries(available).map(([name, amount]) => ({ ...catalog.fromItemIdAmount('minecraft:' + name, amount), amount }))
+  const controller = Object.assign(Object.create(CraftController.prototype), {
+    catalog, db: { getOwnerBalances: () => rows }, ledger: { getCraftAvailableRows: () => rows }
+  })
+  controller.checkQuota({ uuid: 'alice' }, result.plan)
+  const bookshelf = result.plan.craftSteps.find(step => step.inputs.some(input => input.names[0] === 'warped_slab'))
+  const missingSlabs = rows.filter(row => row.itemId !== 'minecraft:warped_slab')
+  assert.throws(() => controller.maxTriggersPerBatch(bookshelf, missingSlabs, 1), /原料不足.*warped_slab ×3.*当前可用 0/)
+})
+
 test('a chest is planned from 4 oak and 4 spruce planks', () => {
   const result = plan('chest', 1, { oak_planks: 4, spruce_planks: 4 })
   assert.equal(result.ok, true, result.reason)

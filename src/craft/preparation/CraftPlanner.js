@@ -697,18 +697,16 @@ function uniformPlankTriggers(names, count, limit, state) {
   return low;
 }
 function finalizeSteps(steps) {
-  const merged = /* @__PURE__ */ new Map();
-  const order = [];
+  const merged = [];
+  let previousKey;
   for (const s of steps) {
-    // Ported addition: steps of one recipe may declare different materials
-    // (a chest from oak only, then from oak and spruce). Only identical
-    // declarations add up.
+    // 递归顺序已保证先做原料。一部分用现货、另一部分要先合成原料时，
+    // 跨步骤合并会把后半批提前到原料之前。只合并相邻且选材相同的步骤。
     const key = `${s.recipeId} ${s.inputs.map((i) => `${i.names.join(",")}x${i.count}`).join("|")}`;
-    const cur = merged.get(key);
-    if (cur) {
-      cur.times += s.times;
+    if (key === previousKey) {
+      merged[merged.length - 1].times += s.times;
     } else {
-      merged.set(key, {
+      merged.push({
         recipeId: s.recipeId,
         result: { ...s.result },
         requiresTable: Boolean(s.requiresTable),
@@ -716,10 +714,10 @@ function finalizeSteps(steps) {
         times: s.times,
         inputs: s.inputs.map((i) => ({ names: [...i.names], count: i.count }))
       });
-      order.push(key);
+      previousKey = key;
     }
   }
-  return order.map((id) => merged.get(id));
+  return merged;
 }
 function defaultResourceMapPath() {
   // Ported: collection-side resource map; keep pointing at cloud-store data/ so the
