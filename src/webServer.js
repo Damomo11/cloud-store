@@ -99,6 +99,8 @@ class CloudStoreWebServer {
         return this.sendJson(res, { ok: true, ownActive: this.activeSnapshot(user) })
       }
       if (req.method === 'GET' && url.pathname === '/api/me') return this.sendJson(res, this.apiMe(session))
+      if (req.method === 'GET' && url.pathname === '/api/mods') return this.sendJson(res, this.apiMods())
+      if (req.method === 'GET' && url.pathname === '/api/mods/download') return this.downloadMod(res, url)
       if (req.method === 'GET' && url.pathname === '/api/bots/ready') {
         this.requireUser(session)
         return this.sendJson(res, this.apiBotReadiness())
@@ -426,6 +428,91 @@ class CloudStoreWebServer {
       queued: pool?.queue.length || 0,
       reason: ready.length ? '机器人已上线，可接收任务' : !online.length ? '等待机器人进入游戏' : '机器人正在恢复或停止接单'
     }
+  }
+
+  // 玩家自研云仓库客户端 mod 列表：导航页展示 + 从 data/mods/ 目录直接下载。
+  // 玩家在游戏内 GUI 里点存/取，等价于私聊机器人发对应命令，服务器不需要装任何 mod。
+  modCatalog () {
+    return [
+      {
+        id: 'tslhub',
+        name: 'TSL Hub',
+        author: 'Muuoa',
+        version: '0.10.30',
+        fileName: 'TSLHub-0.10.30-MC1.21.x-26.3-Universal.jar',
+        description: 'Muuoa 写的云仓库客户端 mod：游戏内 GUI 直接存取云仓库，附带取货与合成、传送 / 修装备等日常助手功能，支持自动更新。',
+        tagline: '功能更全的日常助手',
+        features: ['游戏内 GUI 存取云仓库', '取货与合成快捷面板', '传送 / 修装备 / 自动飞行等助手功能', '支持自动更新'],
+        environment: 'Fabric 客户端 mod',
+        versions: 'MC 1.21.x ~ 26.3（一份 Universal jar 自动适配）'
+      },
+      {
+        id: 'cloud-store',
+        name: 'Cloud Store',
+        author: 'Momorits1917',
+        version: '0.3.0',
+        fileName: 'Cloud-Store-0.3.0-26.3fix.jar',
+        description: 'Momorits1917 写的云仓库客户端 mod：专注云仓库本体的轻量 GUI，界面简洁直观，只保留存取查询常用操作。',
+        tagline: '专注云仓库的轻量选择',
+        features: ['游戏内 GUI 存取云仓库', '个人 / 组织仓库快捷操作', '多物品一次取出', '界面轻量，操作直观'],
+        environment: 'Fabric 客户端 mod',
+        versions: 'MC 26.1 ~ 26.3'
+      }
+    ]
+  }
+
+  modFileName (id) {
+    return this.modCatalog().find(mod => mod.id === id)?.fileName || ''
+  }
+
+  // 跟数据库文件同级的 data/ 目录：跟随 db 而不是 process.cwd()，
+  // 这样测试起临时目录实例、生产从仓库根启动都落在各自的 data/mods/。
+  modsDirectory () {
+    const dbPath = this.db?.db?.name
+    return dbPath && dbPath !== ':memory:' ? path.join(path.dirname(dbPath), 'mods') : path.resolve(process.cwd(), 'data', 'mods')
+  }
+
+  // 只允许下载 data/mods/ 内登记过的白名单文件；目录不存在或文件缺失时
+  // 返回 ok: false 而不是抛 404 文本，让导航页能给出“找管理员放文件”的提示。
+  apiMods () {
+    const directory = this.modsDirectory()
+    const mods = this.modCatalog().map(mod => {
+      const filePath = path.join(directory, mod.fileName)
+      try {
+        const stat = fs.statSync(filePath)
+        return { ...mod, available: stat.isFile(), sizeLabel: stat.isFile() ? this.formatFileSize(stat.size) : '', sizeBytes: stat.isFile() ? stat.size : 0 }
+      } catch {
+        return { ...mod, available: false, sizeLabel: '', sizeBytes: 0 }
+      }
+    })
+    return { ok: true, mods }
+  }
+
+  downloadMod (res, url) {
+    const id = String(url.searchParams.get('id') || '').trim()
+    const fileName = this.modFileName(id)
+    if (!fileName) throw new Error('未知的 mod。')
+    const filePath = path.join(this.modsDirectory(), fileName)
+    let stat
+    try {
+      stat = fs.statSync(filePath)
+      if (!stat.isFile()) throw new Error()
+    } catch {
+      throw new Error(`mod 文件不存在，请联系管理员把它放到 data/mods/ 目录：${fileName}`)
+    }
+    const safeName = fileName.replace(/[^A-Za-z0-9_.-]/g, '_')
+    res.writeHead(200, {
+      'Content-Type': 'application/java-archive',
+      'Content-Disposition': `attachment; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(fileName)}`,
+      'Content-Length': stat.size,
+      'Cache-Control': 'no-store'
+    })
+    const stream = fs.createReadStream(filePath)
+    stream.on('error', error => {
+      console.warn(`[web] mod download stream failed: ${error.message}`)
+      res.destroy(error)
+    })
+    stream.pipe(res)
   }
 
   requireSubscriptions () {
@@ -4368,6 +4455,19 @@ const HTML = `<!doctype html>
     .plan-card h3 { color: #fff; font-size: 22px; margin: 0 0 5px; }
     .plan-price { color: var(--gold); font-size: 27px; font-weight: 850; margin: 14px 0; }
     .plan-price small { color: var(--muted); font-size: 12px; font-weight: 400; }
+    .mods-hero { border: 1px solid #4a3921; background: linear-gradient(135deg, #211b12, #17171a 58%, #121214); border-radius: 14px; padding: 24px 28px; margin-bottom: 18px; }
+    .mods-hero h2 { color: #fff; font-size: 23px; margin: 0 0 10px; }
+    .mods-hero p { margin: 0 0 8px; color: #d8d4ca; }
+    .mods-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 380px)); gap: 14px; justify-content: start; align-items: stretch; }
+    .mod-card { width: 100%; border: 1px solid var(--line); border-radius: 14px; background: linear-gradient(160deg, #202024, #151518); padding: 20px; display: flex; flex-direction: column; }
+    .mod-card h3 { color: #fff; font-size: 22px; margin: 0 0 4px; }
+    .mod-card .mod-tagline { color: var(--gold); font-size: 14px; margin: 0 0 12px; }
+    .mod-card .mod-meta { color: var(--muted); font-size: 13px; margin: 0 0 12px; }
+    .mod-card ul { margin: 0 0 16px; padding-left: 18px; color: #c9c6bd; font-size: 14px; display: grid; gap: 5px; }
+    .mod-card .mod-actions { margin-top: auto; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .mod-card .mod-size { color: var(--muted); font-size: 13px; }
+    .mod-card .mod-missing { color: #ffb1b1; font-size: 13px; }
+    a.solid { display: inline-block; padding: 9px 14px; border-radius: 7px; background: var(--gold); color: #1a1510; border: 1px solid var(--gold); font-weight: 700; text-decoration: none; }
     .plan-features { display: grid; gap: 7px; color: #cbc7bd; margin: 0 0 18px; padding: 0; list-style: none; }
     .plan-features li::before { content: '✓'; color: var(--gold); margin-right: 8px; }
     .plan-card button { margin-top: auto; width: 100%; }
@@ -4487,6 +4587,7 @@ const HTML = `<!doctype html>
       .alias-row .alias-add { grid-column: 1 / -1; }
       .member-row { grid-template-columns: 1fr; }
       .warehouse-create-grid { grid-template-columns: 1fr; }
+      .mods-grid { grid-template-columns: minmax(0, 1fr); }
       .subscription-grid { grid-template-columns: minmax(0, 1fr); }
       .admin-subscription-layout, .settings-grid { grid-template-columns: 1fr; }
       .litematicbar { grid-template-columns: 1fr; }
@@ -4534,6 +4635,7 @@ const HTML = `<!doctype html>
         <button class="navbtn" data-view="subscriptions">◇　订阅</button>
         <button class="navbtn" data-view="my">☺　我的</button>
         <button id="warehouseAdminLink" class="navbtn hidden" data-view="warehouseAdmin">♜　组织管理</button>
+        <button class="navbtn" data-view="mods">๑　Mod 下载</button>
         <button class="navbtn" data-view="help">？　帮助</button>
         <button id="botPlatformLink" class="navbtn" type="button">⌘　Bot 自托管平台</button>
         <button id="adminLink" class="navbtn hidden" data-view="admin">▣　管理</button>
@@ -4791,6 +4893,17 @@ const HTML = `<!doctype html>
             </div>
           </section>
         </div>
+      </section>
+      <section id="modsView" class="hidden">
+        <div class="toolbar"><div class="title">Mod 下载</div></div>
+        <div class="mods-hero">
+          <div>
+            <h2>在游戏里直接用云仓库</h2>
+            <p>不想背私聊命令？装一个云仓库 mod，在游戏内打开 GUI 就能存取物品，体验和网页面板一样顺。</p>
+            <p class="muted">两个都是玩家自行开发的客户端 mod，只装在你自己的游戏里，服务器不用装任何东西。可以都下载装上试一试，好用留哪个就留哪个。</p>
+          </div>
+        </div>
+        <div id="modsGrid" class="mods-grid"></div>
       </section>
       <section id="myView" class="hidden">
         <div class="toolbar"><div class="title">我的</div><button id="myRefresh" class="primary">刷新</button></div>
@@ -5519,6 +5632,25 @@ const HTML = `<!doctype html>
         '<ul class="plan-features">' + (plan.features || []).map(feature => '<li>' + esc(feature) + '</li>').join('') + '</ul>' +
         '<button class="' + (!isFreeBase ? 'solid' : 'ghost') + '" data-subscription-purchase data-owner="' + esc(ownerUuid || '') + '" data-plan="' + esc(plan.id) + '"' + (unavailable ? ' disabled' : '') + '>' + buttonText + '</button>' +
       '</article>';
+    }
+
+    async function loadMods() {
+      const data = await api('/api/mods');
+      const mods = data.mods || [];
+      $('modsGrid').innerHTML = mods.map(mod => {
+        const features = (mod.features || []).map(feature => '<li>' + esc(feature) + '</li>').join('');
+        const download = mod.available
+          ? '<a class="solid mod-download" href="/api/mods/download?id=' + encodeURIComponent(mod.id) + '" download>下载 ' + esc(mod.name) + '</a><span class="mod-size">' + esc(mod.sizeLabel || '') + '</span>'
+          : '<span class="mod-missing">文件还没放上去，联系管理员把它放到服务器 data/mods/ 目录。</span>';
+        return '<article class="mod-card">' +
+          '<h3>' + esc(mod.name) + '</h3>' +
+          '<div class="mod-tagline">' + esc(mod.tagline || '') + '</div>' +
+          '<div class="mod-meta">作者 ' + esc(mod.author) + ' · v' + esc(mod.version) + '<br>' + esc(mod.environment) + ' · ' + esc(mod.versions) + '</div>' +
+          '<ul>' + features + '</ul>' +
+          '<p class="muted" style="margin:0 0 14px">' + esc(mod.description) + '</p>' +
+          '<div class="mod-actions">' + download + '</div>' +
+        '</article>';
+      }).join('');
     }
 
     async function loadSubscriptions() {
@@ -7706,12 +7838,14 @@ const HTML = `<!doctype html>
       $('myView').classList.toggle('hidden', view !== 'my');
       $('warehouseAdminView').classList.toggle('hidden', view !== 'warehouseAdmin');
       $('helpView').classList.toggle('hidden', view !== 'help');
+      $('modsView').classList.toggle('hidden', view !== 'mods');
       $('adminView').classList.toggle('hidden', view !== 'admin');
       if (view !== 'admin') stopAdminLogPolling();
       if (view === 'transactions') loadTransactions().catch(error => toast(error.message));
       if (view === 'subscriptions') loadSubscriptions().catch(error => toast(error.message));
       if (view === 'my') loadMyCurrent().catch(error => toast(error.message));
       if (view === 'warehouseAdmin') loadWarehouseAdminOrganizations().catch(error => toast(error.message));
+      if (view === 'mods') loadMods().catch(error => toast(error.message));
       if (view === 'admin') loadAdminCurrent().catch(error => toast(error.message));
     }
 
