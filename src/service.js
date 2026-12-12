@@ -70,38 +70,10 @@ function craftDeliveryNote (result) {
     : ''
 }
 
-async function recoverAndResumeCraft (service, controller, recovery = null) {
-  const recovered = recovery || await controller.recover()
-  if (recovered?.status !== 'resumable') return recovered
-  if (!recovered.operationId || typeof controller.resume !== 'function') {
-    throw new Error('合成恢复确认可以续跑，但缺少原订单续跑入口；恢复记录已保留。')
-  }
-  const operation = controller.ledger?.get?.(recovered.operationId)
-  service.debugCraft?.('service.resume_start', {
-    operationId: recovered.operationId,
-    stepIndex: recovered.stepIndex ?? null,
-    nextTrigger: recovered.nextTrigger ?? null
-  })
-  let resumed
-  try {
-    resumed = await controller.resume(recovered.operationId)
-  } catch (resumeError) {
-    service.debugCraft?.('service.resume_failure', {
-      operationId: recovered.operationId,
-      message: resumeError.message
-    })
-    // Navigation/return failures must keep the same durable order available
-    // for another automatic attempt, rather than settling it as failed here.
-    throw resumeError
-  }
-  if (resumed?.status === 'complete' && operation?.actor && !operation.data?.groupPart) {
-    const target = operation.target || {}
-    const item = target.name || target.item || target.itemId || '目标物品'
-    const name = service.catalog?.getDisplayName?.(item) || item
-    const quantity = Number(target.quantity || target.amount || 0)
-    service.msg?.(operation.actor, `机器人已恢复并继续完成原合成订单：${name}${quantity > 0 ? ` ×${quantity}` : ''}。${craftDeliveryNote(resumed)}`)
-  }
-  return { ...resumed, resumedFromRecovery: true, recoveredOperationId: recovered.operationId }
+function craftSettlementNotice (result) {
+  if (result.status === 'empty') return '没有待结算的合成任务。'
+  if (result.status === 'aborted') return `中断的合成已判失败并释放预留，实物待核对：${result.message}`
+  return `中断的合成已判失败，物品已核对并回仓。${result.diffRegistered ? '差异已登记库存异常，请在 Web 管理页复核。' : ''}`
 }
 
 // 服务器在 tpa 提示里附带的「点击即执行」按钮指令，藏在消息 JSON 的 extra 树里
@@ -344,7 +316,7 @@ class CloudStoreService {
         }
         if (this.connectionInvalidated) throw new Error('连接已失效，合成恢复留待新连接。')
         if (this.craftController?.isBusy() || this.bot._craftingExecutor?.isBusy()) return
-        await recoverAndResumeCraft(this, this.getCraftController())
+        await this.getCraftController().settleInterrupted()
       } finally {
         this.recoveringFromDeath = false
         this.taskPool?.dispatch()
@@ -422,10 +394,6 @@ class CloudStoreService {
       this.detachWarehouseTrace()
       this.recoveringFromDeath = false
     }
-  }
-
-  async recoverAndResumeCraft (controller = this.getCraftController(), recovery = null) {
-    return recoverAndResumeCraft(this, controller, recovery)
   }
 
   withdrawOwnersByKey (items, fallbackOwner, ownersByKey = [], repack = null) {
@@ -545,7 +513,7 @@ class CloudStoreService {
         await this.taskPool.waitForCraftDrain?.(this.botId)
       }
       if (this.connectionInvalidated) throw new Error('连接已失效，合成恢复留待新连接。')
-      await recoverAndResumeCraft(this, this.getCraftController())
+      await this.getCraftController().settleInterrupted()
       return
     }
     await this.warehouse?.recoverWithdrawBeforeInventory?.()
@@ -1542,7 +1510,7 @@ class CloudStoreService {
         ? `给 ${context.targetUsername} 修装备失败：${error.message}`
         : `给 ${context.targetUsername} 的取货失败：${error.message}`)
     } else if (typeof error?.craftNotify === 'function') {
-      if (!error.craftRecoveryPending) error.craftNotify(`操作失败：${error.message}`)
+      error.craftNotify(`操作失败：${error.message}`)
     } else {
       this.msg(username, `操作失败：${error.message}`)
     }
@@ -1944,12 +1912,12 @@ class CloudStoreService {
       // The task pool already owns this craft's execution lease. Recover directly
       // before invoking the task; the preflight active context keeps death and
       // disconnect cancellation visible while that recovery is awaiting I/O.
-      if (type === 'craft' && !extra.resumeOperationId && this.db.hasPendingCraft?.(this.botId)) {
+      if (type === 'craft' && this.db.hasPendingCraft?.(this.botId)) {
         if (this.connectionInvalidated) throw new Error('连接已失效，合成恢复留待原机器人重连。')
-        await this.withBotContext(() => recoverAndResumeCraft(this, this.getCraftController()))
+        await this.withBotContext(() => this.getCraftController().settleInterrupted())
       }
       if (active.cancelled || active.dead || this.connectionInvalidated) throw new Error('机器人生命周期已变化，任务已取消。')
-      if (type !== 'craft_recovery' && !(type === 'craft' && extra.resumeOperationId)) this.db.assertNoPendingCraft?.('', this.botId)
+      if (type !== 'craft_recovery') this.db.assertNoPendingCraft?.('', this.botId)
       const migration = this.db.runDeferredMigrations?.()
       if (migration?.catalogError || migration?.offlineIdentityError) {
         throw new Error('恢复后的库存身份迁移尚未完成，请检查日志并重试。')
@@ -1987,10 +1955,10 @@ class CloudStoreService {
 
   enqueueTask (username, type, run, options = {}) {
     if (!this.taskPool) return this.runExclusive(username, type, () => run(this), {
-      exclusive: Boolean(options.exclusive), resumeOperationId: options.resumeOperationId
+      exclusive: Boolean(options.exclusive)
     })
     const stickyWorker = options.stickyWorker &&
-      (type === 'craft_recovery' || options.resumeOperationId || this.taskPool.workers.has(options.stickyWorker))
+      (type === 'craft_recovery' || this.taskPool.workers.has(options.stickyWorker))
       ? options.stickyWorker
       : null
     return this.taskPool.enqueue({
@@ -1999,7 +1967,6 @@ class CloudStoreService {
       run,
       commandLogId: this.db.currentCommandLogId(),
       exclusive: Boolean(options.exclusive),
-      resumeOperationId: options.resumeOperationId,
       stickyWorker,
       rejectOnError: Boolean(options.rejectOnError),
       onQueued: position => {
@@ -3411,7 +3378,7 @@ class CloudStoreService {
       return
     }
     this.msg(username, '合成请求已提交：' + parsed.itemName + ' ×' + parsed.quantity + '；开工时重新核对库存。')
-    if (this.taskPool?.craftCapacity?.() === 0) this.msg(username, '合成正在排队，将保留一台空闲机器人处理日常存取。')
+    if (this.taskPool?.craftCapacity?.() === 0) this.msg(username, '合成正在排队，等待可用的合成机器人。')
     await this.enqueueTask(username, 'craft', worker => worker.runCraftCommand(request))
   }
 
@@ -3505,6 +3472,10 @@ class CloudStoreService {
     // 不可重入锁，锁内再调会死锁。窗口/光标/合成格异常不再拦截（所有者拍板）：
     // 背包之外的残留先收进背包（以服务器菜单为准），随本次清理一并回仓。
     try {
+      const assertRunning = () => {
+        if (this.isActiveCancelled?.()) throw new Error('合成任务已中断。')
+      }
+      assertRunning()
       const residue = this.bot.inventory.items()
       if (residue.length || this.hasResidueOutsideBackpack()) {
         this.debugCraft('service.residual_cleanup_start', { items: residue.map(item => {
@@ -3513,20 +3484,16 @@ class CloudStoreService {
         }), outside: this.hasResidueOutsideBackpack() })
         const controller = this.getCraftController()
         // 只有本地视图显示背包之外有残留时才清理；背包放不下的物品先留在原地，背包
-        // 回存腾出空位后再收一次。任务取消后清理随即中止，和其余的开工前清理一样不提示。
+        // 回存腾出空位后再收一次。任务取消后立即停止清理。
         const check = () => {
-          if (this.isActiveCancelled()) {
-            const cancelled = new Error('任务已取消，背包外残留清理中止。')
-            cancelled.silent = true
-            throw cancelled
-          }
+          assertRunning()
           this.warehouse.assertConnectionHealthy?.()
         }
         const collect = () => this.hasResidueOutsideBackpack()
           ? controller.collectNonBackpackResidue(check).then(result => result.blocked)
           : false
         let blocked = await collect()
-        if (this.isActiveCancelled()) return
+        assertRunning()
         if (this.catalog.aggregatePrismarineItems(this.bot.inventory.items()).length) {
           notify('检测到机器人背包残留物品，正在按归属回仓清理，随后自动开工合成。')
         }
@@ -3535,33 +3502,32 @@ class CloudStoreService {
           const beforeReturn = this.catalog.aggregatePrismarineItems(this.bot.inventory.items())
           if (!beforeReturn.length) return beforeReturn
           await this.warehouse.goHomeIfAway()
-          if (this.isActiveCancelled()) return beforeReturn
+          assertRunning()
           await this.flushResidual()
           return beforeReturn
         }
 
         const beforeReturn = await returnInventory()
-        if (this.isActiveCancelled()) return
+        assertRunning()
         if (blocked || this.hasResidueOutsideBackpack()) {
           blocked = await collect()
-          if (this.isActiveCancelled()) return
+          assertRunning()
           await returnInventory()
-          if (this.isActiveCancelled()) return
+          assertRunning()
         }
         this.debugCraft('service.residual_cleanup_complete', {
           beforeReturn: beforeReturn.map(item => ({ itemId: item.itemId, amount: item.amount, fingerprint: shortKey(item.itemKey) })),
           remaining: this.catalog.aggregatePrismarineItems(this.bot.inventory.items())
             .map(item => ({ itemId: item.itemId, amount: item.amount, fingerprint: shortKey(item.itemKey) }))
         })
-        if (this.isActiveCancelled()) return
+        assertRunning()
       }
       this.debugCraft('service.controller_start', { target: command.target })
       const controller = this.getCraftController()
-      let result = await controller.run({
+      const result = await controller.run({
         actor: command.player, owner: command.owner, item: command.target.name, quantity: command.target.quantity,
         ...(command.part ? { part: command.part } : {})
-      })
-      if (result.status === 'resumable') result = await recoverAndResumeCraft(this, controller, result)
+      }, { settleOnInterruption: true })
       this.debugCraft('service.command_complete', {
         status: result.status,
         operationId: result.operationId || null,
@@ -3572,13 +3538,6 @@ class CloudStoreService {
       return result
     } catch (error) {
       this.debugCraft('service.command_failure', { message: error.message, target: command.target })
-      // A durable recovery journal owns the final outcome. A terminal failure
-      // here would make the client abandon an order that recovery can complete.
-      error.craftRecoveryPending = Boolean(this.db.hasPendingCraft?.(this.botId))
-      if (error.craftRecoveryPending) {
-        this.scheduleCraftAutoRecovery()
-        notify('合成暂时中断，已保留进度和物品归属，将自动核验并继续重试，无需手动恢复。')
-      }
       // Success already uses the receiving bot's notifier. Failures must use
       // the same sender even when the pool selected a different worker.
       error.craftNotify = notify
@@ -3608,22 +3567,10 @@ class CloudStoreService {
       const stickyWorker = owner || { botId }
       const canStart = !this.taskPool || Boolean(this.taskPool.eligibleWorkerForTask({ type: 'craft_recovery', stickyWorker }))
       const task = Promise.resolve(this.enqueueTask(username, 'craft_recovery', async worker => {
-        const result = await recoverAndResumeCraft(worker, worker.getCraftController())
-        this.msg(username, result.resumeFailedSettled
-          ? (result.diffRegistered
-              ? `机器人 ${botId} 的续跑失败；实物差异已记入 momo 并登记库存异常，恢复记录已释放，可重新提交合成。`
-              : `机器人 ${botId} 的续跑失败；已按核验后的实物状态记账并释放恢复记录，可重新提交合成。`)
-          : result.status === 'empty'
-          ? `机器人 ${botId} 没有待恢复的合成任务。`
-          : result.resumedFromRecovery
-            ? '已核对中断时的物品，并从上次确认位置继续完成原合成订单。'
-            : result.status === 'recovery_required'
-              ? `机器人 ${botId} 的合成状态无法唯一确认，订单和库存预留仍保留，请核对实物后再处理。`
-            : result.diffRegistered
-            ? '合成中断状态已核验，物品已回云仓；对账差异已登记库存异常，请在 Web 管理页复核；可重新提交合成。'
-            : '合成中断状态已核验，物品已回云仓；可重新提交合成。')
+        const result = await worker.getCraftController().settleInterrupted()
+        this.msg(username, `机器人 ${botId}：${craftSettlementNotice(result)}`)
         return result
-      }, { exclusive: true, stickyWorker }))
+      }, { stickyWorker }))
       if (canStart) outcomes.push(await task)
       else {
         this.msg(username, `已为 ${botId} 排队恢复，等待原机器人上线并结束旧操作；恢复完成前仍按原有规则保护库存。`)
@@ -3665,9 +3612,7 @@ class CloudStoreService {
     return { status: stopped.length ? 'aborted' : 'stopping', stopped: stopped.length }
   }
 
-  // One watchdog per live bot: retry transient failures without requiring a
-  // reconnect or an administrator. Only reconciliation owns the global lease;
-  // resuming the long craft is a separate, bot-bound ordinary craft task.
+  // Settle outstanding journals and dispatch persisted group parts once the bot is ready.
   scheduleCraftAutoRecovery (delayMs = 5000) {
     if (this.connectionInvalidated || this.config?.craft?.enabled === false || !this.bot._craftingExecutor) return
     if (this.craftAutoRecoveryRunning) return
@@ -3701,8 +3646,7 @@ class CloudStoreService {
       // the same bot's inventory. A later tick retries without holding a lease.
       if (!this.ready || this.active || this.recoveringFromDeath || this.taskPool?.fused || this.bot._craftingExecutor.isBusy?.() ||
         this.taskPool?.hasInFlightCraft?.(this.botId) || this.getCraftController().isBusy?.() ||
-        this.taskPool?.queue?.some(task => task.stickyWorker?.botId === this.botId &&
-          (task.type === 'craft_recovery' || task.resumeOperationId))) return
+        this.taskPool?.queue?.some(task => task.stickyWorker?.botId === this.botId && task.type === 'craft_recovery')) return
       const controller = this.getCraftController()
       const opActor = op => String(op?.actor || op?.actorUsername || op?.owner?.username || '').trim()
       const pendingOp = controller.ledger?.pending?.(this.botId)?.[0] ||
@@ -3710,43 +3654,20 @@ class CloudStoreService {
       admin = this.db.listAdmins().find(row => row.username)?.username || ''
       recipient = opActor(pendingOp)
       const taskUsername = recipient || admin
-      console.log(`[craft:auto-recover] ${this.bot.username} retrying its pending craft journal`)
-      let result = await this.enqueueTask(taskUsername, 'craft_recovery', worker => worker.getCraftController().recover(),
-        { exclusive: true, stickyWorker: this, silent: true, rejectOnError: true })
-      if (result?.operationId) {
-        recipient = opActor(controller.ledger?.get?.(result.operationId)) || recipient
-      }
-      if (result?.status === 'resumable' && result.operationId && !this.connectionInvalidated) {
-        // enqueueTask resolves after recovery has released its pool lease. The
-        // resume is pinned to the original bot, even across a reconnect.
-        const recovery = result
-        result = await this.enqueueTask(recipient || taskUsername, 'craft', worker =>
-          recoverAndResumeCraft(worker, worker.getCraftController(), recovery),
-        { stickyWorker: this, resumeOperationId: recovery.operationId, silent: true, rejectOnError: true })
-        recipient = opActor(controller.ledger?.get?.(result?.operationId || recovery.operationId)) || recipient
-      }
+      const result = await this.enqueueTask(taskUsername, 'craft_recovery', worker => worker.getCraftController().settleInterrupted(),
+        { stickyWorker: this, silent: true, rejectOnError: true })
       retry = Boolean(this.db.hasPendingCraft?.(this.botId))
       if (!retry) {
         this.craftAutoRecoveryAttempts = 0
         this.craftAutoRecoveryLastError = ''
         this.taskPool?.dispatch()
-        const notice = result?.resumedFromRecovery
-          ? `机器人 ${this.bot.username} 已自动核验并继续完成原合成订单。`
-          : result?.status === 'recovered'
-            ? `机器人 ${this.bot.username} 已自动恢复中断合成，物品已回仓${result.diffRegistered ? '，差异已登记库存异常' : ''}。`
-            : null
         const target = recipient || admin
-        if (notice && target && !pendingOp?.data?.groupPart) this.msg(target, notice)
+        if (result && result.status !== 'empty' && target && !pendingOp?.data?.groupPart) {
+          this.msg(target, `机器人 ${this.bot.username}：${craftSettlementNotice(result)}`)
+        }
       }
       return result
     } catch (error) {
-      if (error.craftSettled) {
-        retry = Boolean(this.db.hasPendingCraft?.(this.botId))
-        if (error.groupPart) require('./craft/groups').reportGroups(this)
-        else if (recipient) this.msg(recipient, '合成失败：' + error.message)
-        this.taskPool?.dispatch()
-        return { status: 'failed', message: error.message }
-      }
       retry = true
       const message = String(error?.message || error)
       console.error(`[craft:auto-recover] ${this.bot.username} will retry:`, message)

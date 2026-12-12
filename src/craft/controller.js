@@ -158,6 +158,7 @@ function deriveObservedConsumption (before, observed, produced, expectedConsumed
 // 重连/spawn 钩子或人工。放弃后后台的 recover 若最终跑完，同样是一笔经
 // 对账核对的状态落库，没有账目风险。
 const AUTO_RECOVER_TIMEOUT_MS = 120000
+const INTERRUPTION_SETTLEMENT_TIMEOUT_MS = 30000
 // 恢复对账失败后的自愈重试次数与间隔：单次失败（服务器包竞速、卡顿窗口读数漂移
 // 等）不应把全库锁到人工介入；重试无果才降级为记异常销账（settleRecoveryDiff）。
 const RECOVER_RETRY_ATTEMPTS = 3
@@ -821,19 +822,22 @@ class CraftController {
     return budget.triggers
   }
 
-  async run (request) {
+  async run (request, { settleOnInterruption = false } = {}) {
     if (this.active) throw new Error('合成任务尚未结束。')
     const requestStartedAt = performance.now()
     this.debug('controller.request_start', {
       target: { name: request.item, quantity: request.quantity },
       ownerScope: request.owner?.scope || null
     })
-    // Recover before taking the new order's non-reentrant warehouse lock.
+    // Settle old journals before taking the new order’s warehouse lock.
     if (this.ledger.pending(this.botId).length) {
-      this.debug('controller.pending_recovery_start', { pendingCount: this.ledger.pending(this.botId).length })
-      const recovered = await this.recover()
-      this.debug('controller.pending_recovery_complete', { status: recovered.status, operationId: recovered.operationId || null })
-      if (this.ledger.pending(this.botId).length) throw new Error('本机器人存在未恢复的合成任务，请先执行 !合成恢复。')
+      if (settleOnInterruption) await this.settleInterrupted()
+      else {
+        this.debug('controller.pending_recovery_start', { pendingCount: this.ledger.pending(this.botId).length })
+        const recovered = await this.recover()
+        this.debug('controller.pending_recovery_complete', { status: recovered.status, operationId: recovered.operationId || null })
+        if (this.ledger.pending(this.botId).length) throw new Error('本机器人存在未恢复的合成任务，请先执行 !合成恢复。')
+      }
     }
     const abort = new AbortController()
     const lease = { abort }
@@ -1062,9 +1066,15 @@ class CraftController {
         }
       })()
     } catch (error) {
-      // Recover online failures immediately, retaining a proven cursor for the
-      // service to resume. If recovery itself fails, the live watchdog retries.
-      // Death/disconnect cancellation belongs to the lifecycle/new connection.
+      if (settleOnInterruption) {
+        this.active = null
+        const settlement = await this.settleInterrupted({ reason: error.message, cancelled: abort.signal.aborted })
+        if (settlement.status === 'aborted') {
+          error.message += `；合成已判失败并释放预留，实物待核对：${settlement.message}`
+        }
+        throw error
+      }
+      // Callers managing recovery themselves can keep a proven cursor for explicit resume.
       const cancelled = abort.signal.aborted &&
         (error === abort.signal.reason || error?.message === abort.signal.reason?.message)
       this.active = null
@@ -1077,8 +1087,6 @@ class CraftController {
             operationId: recovered.operationId || null,
             diffRegistered: Boolean(recovered.diffRegistered)
           })
-          // The service continues this same order from the proven cursor. Keep
-          // reservations and confirmed batches instead of abandoning it.
           if (recovered.status === 'resumable' && recovered.operationId) return recovered
         } catch (recoverError) {
           this.debug('controller.auto_recovery_failure', { message: recoverError.message })
@@ -1087,7 +1095,7 @@ class CraftController {
             error.message = `${error.message}；自动恢复未完成，将在连接恢复后自动重试：${recoverError.message}`
           } else {
             // 重试+差异销账后仍然留有记录（如木桶登记为空、恢复自身网络失败）：
-            // Keep the record for the service watchdog's next automatic retry.
+            // Keep the journal for the caller to reconcile later.
             error.message = `${error.message}；自动恢复未完成，将自动重试：${recoverError.message}`
           }
         }
@@ -1332,6 +1340,33 @@ class CraftController {
       })
       return this.ledger.checkpoint(operation.id, 'ready', { ...operation.data, held: [], pending: null })
     })
+  }
+
+  async settleInterrupted ({ reason = '', cancelled = false } = {}) {
+    const pending = this.ledger.pending(this.botId)
+    if (!pending.length) return { status: 'empty' }
+    if (this.active || this.executor?.isBusy()) throw new Error('旧合成操作尚未结束，不能结算中断订单。')
+    const operation = pending[0]
+    const failure = reason || operation.message || '合成中断'
+    let message = '合成执行已取消'
+    if (!cancelled) {
+      try {
+        const result = await this.recover({ timeoutMs: INTERRUPTION_SETTLEMENT_TIMEOUT_MS })
+        if (result.status === 'resumable') {
+          this.ledger.finish(result.operationId, 'failed', failure)
+        }
+        if (!this.ledger.pending(this.botId).length) return { ...result, status: 'recovered' }
+        message = '仍有未确认的合成实物'
+      } catch (error) {
+        message = error.message
+      }
+    }
+    // Keep the journal evidence for inventory review while releasing the order and reservations.
+    for (const order of this.ledger.pending(this.botId)) {
+      this.ledger.abortCraftOperation(order.id, `${reason || order.message || '合成中断'}；实物未核对：${message}`)
+      this.debug('controller.interrupted_craft_aborted', { operationId: order.id, message })
+    }
+    return { status: 'aborted', operationId: operation.id, message }
   }
 
   async recover ({ timeoutMs = AUTO_RECOVER_TIMEOUT_MS } = {}) {

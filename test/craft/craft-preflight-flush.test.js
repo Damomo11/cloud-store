@@ -250,11 +250,7 @@ test('任务已取消：清理不发出任何点击就中止，不记账', async
     confirmedCleanup(f, async () => { cleanups++; return { collected: [], blocked: false } })
     f.service.active = { cancelled: true }
 
-    await assert.rejects(f.service.runCraftCommand(f.command), error => {
-      assert.match(error.message, /任务已取消/)
-      assert.equal(error.silent, true)
-      return true
-    })
+    await assert.rejects(f.service.runCraftCommand(f.command), /合成任务已中断/)
 
     assert.equal(cleanups, 0)
     assert.equal(f.transactionCount('residual_to_momo'), 0)

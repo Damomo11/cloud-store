@@ -45,6 +45,31 @@ test('crafts serialize while deposits and withdrawals run on other bots', async 
   await deposit
 })
 
+for (const online of [1, 2, 3, 4, 5]) {
+  test(`dispatch shares ${online} online bots between craft and storage`, async t => {
+    const pool = new BotTaskPool()
+    const workers = Array.from({ length: online }, (_, i) => ({ ...createWorker(`bot-${i}`), ready: false }))
+    for (const worker of workers) pool.register(worker)
+    pool.register({ ...createWorker('offline'), ready: false })
+    let release
+    const gate = new Promise(resolve => { release = resolve })
+    t.after(release)
+    const started = []
+    const enqueue = type => pool.enqueue({ type, run: () => { started.push(type); return gate } })
+    const tasks = Array.from({ length: online }, () => enqueue('craft'))
+    for (let i = 0; i < online; i++) tasks.push(enqueue(i % 2 ? 'withdraw' : 'deposit'))
+    for (const worker of workers) worker.ready = true
+    pool.dispatch()
+    const crafts = online === 1 ? 1 : Math.floor(online / 2)
+    const storage = online - crafts
+    assert.equal(started.length, online)
+    assert.ok(started.slice(0, storage).every(type => type !== 'craft'))
+    assert.deepEqual(started.slice(storage), Array(crafts).fill('craft'))
+    release()
+    await Promise.all(tasks)
+  })
+}
+
 test('public broadcast claims survive delayed bots and private-command pruning', t => {
   let now = 100000
   t.mock.method(Date, 'now', () => now)
@@ -278,19 +303,19 @@ test('a duplicate unregister cannot release a replacement connection cushion', (
   assert.equal(pool.cushionLeaseRegistry.renew(lease), true)
 })
 
-test('four ready bots start three crafts and leave the fourth immediately available for normal pickup', async () => {
+test('four ready bots start two crafts and leave two available for storage', async () => {
   const pool = new BotTaskPool()
   for (const name of ['a', 'b', 'c', 'd']) pool.register(createWorker(name))
-  const release = []
-  const crafts = Array.from({ length: 4 }, () => pool.enqueue({ type: 'craft', run: () => new Promise(resolve => release.push(resolve)) }))
-  assert.equal(release.length, 3)
-  assert.equal(pool.queue.length, 1)
+  let finish
+  const gate = new Promise(resolve => { finish = resolve })
+  let started = 0
+  const crafts = Array.from({ length: 4 }, () => pool.enqueue({ type: 'craft', run: () => { started++; return gate } }))
+  assert.equal(started, 2)
+  assert.equal(pool.queue.length, 2)
   let pickup = false
   await pool.enqueue({ type: 'withdraw', run: () => { pickup = true } })
   assert.equal(pickup, true)
-  release[0]()
-  await crafts[0]
-  assert.equal(release.length, 4)
-  release.slice(1).forEach(done => done())
+  finish()
   await Promise.all(crafts)
+  assert.equal(started, 4)
 })

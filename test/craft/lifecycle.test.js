@@ -35,8 +35,6 @@ test('a craft keeps its craft lease after unregister while ordinary work continu
   assert.equal(pool.hasInFlightCraft(), true)
   release()
   await first
-  assert.equal(secondStarted, false)
-  pool.register(worker)
   await second
   await ordinary
   assert.equal(secondStarted, true)
@@ -144,7 +142,7 @@ test('respawn waits for the cancelled craft lease and then attempts recovery', a
     db: { hasPendingCraft: () => true },
     taskPool: { hasInFlightCraft: () => true, waitForCraftDrain: async () => { entered(); await gate }, dispatch: () => {} },
     craftController: { cancel: () => { cancelled = true }, isBusy: () => false },
-    getCraftController: () => ({ recover: async () => { recovered = true } })
+    getCraftController: () => ({ settleInterrupted: async () => { recovered = true } })
   }
   const respawning = Service.prototype.handleRespawn.call(service)
   await waiting
@@ -164,7 +162,7 @@ test('respawn completion dispatches a queued task after the craft lease has drai
     botId: 'A', ready: true, bot: { username: 'A' }, deathContext: { type: 'craft' },
     db: { hasPendingCraft: () => pendingCraft }, taskPool: pool,
     craftController: { cancel: () => {}, isBusy: () => false },
-    getCraftController: () => ({ recover: async () => { pendingCraft = false } }),
+    getCraftController: () => ({ settleInterrupted: async () => { pendingCraft = false } }),
     runExclusive: async (username, type, fn) => fn(), handleCommandError: () => {}
   }
   pool.register(service)
@@ -218,7 +216,7 @@ test('spawn recovery waits for its old craft promise to drain before recovering'
   pool.unregister(old)
   let recovered = false
   const service = { botId: 'A', db: { hasPendingCraft: () => true }, taskPool: pool,
-    getCraftController: () => ({ recover: async () => { recovered = true } }) }
+    getCraftController: () => ({ settleInterrupted: async () => { recovered = true } }) }
   const recovering = Service.prototype.recoverPersistedTaskOnSpawn.call(service)
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(recovered, false)
@@ -233,7 +231,7 @@ test('another bot craft does not skip this bot spawn recovery', async () => {
   pool.inFlight.set({ botId: 'B' }, { type: 'craft', exclusive: true })
   let recovered = false
   const service = { botId: 'A', db: { hasPendingCraft: () => true }, taskPool: pool,
-    getCraftController: () => ({ recover: async () => { recovered = true } }) }
+    getCraftController: () => ({ settleInterrupted: async () => { recovered = true } }) }
   await Service.prototype.recoverPersistedTaskOnSpawn.call(service)
   assert.equal(recovered, true)
   assert.equal(pool.drainWaiters.size, 0)
@@ -263,7 +261,7 @@ test('a connection invalidated during drain wait cannot start spawn recovery', a
   let recovered = false
   const service = { botId: 'A', db: { hasPendingCraft: () => true },
     taskPool: { hasInFlightCraft: () => true, waitForCraftDrain: async () => { entered(); await gate } },
-    getCraftController: () => ({ recover: async () => { recovered = true } }) }
+    getCraftController: () => ({ settleInterrupted: async () => { recovered = true } }) }
   const recovery = Service.prototype.recoverPersistedTaskOnSpawn.call(service)
   await waiting
   service.connectionInvalidated = true

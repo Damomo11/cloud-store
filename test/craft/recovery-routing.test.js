@@ -56,7 +56,7 @@ test('manual recovery routes every journal to its bot and reports offline owners
   const recovered = []
   receiver.getCraftController = () => { assert.fail('receiving bot must not recover another bot inventory') }
   for (const owner of [first, second]) {
-    owner.getCraftController = () => ({ recover: async () => { recovered.push(owner.botId); return { status: 'recovered', diffRegistered: owner === first } } })
+    owner.getCraftController = () => ({ settleInterrupted: async () => { recovered.push(owner.botId); return { status: 'recovered', diffRegistered: owner === first } } })
   }
   pool.register(receiver); pool.register(first); pool.register(second)
   const messages = []
@@ -82,7 +82,7 @@ test('a new craft first recovers its own pending journal before the upstream glo
       assertNoPendingCraft: () => { if (pending) throw new Error('pending craft recovery owner') },
       runWithCommandContext: (_id, fn) => fn(), runWithBotContext: (_context, fn) => fn()
     },
-    getCraftController: () => ({ recover: async () => {
+    getCraftController: () => ({ settleInterrupted: async () => {
       assert.equal(service.active?.type, 'craft')
       assert.equal(service.active?.cancelled, false)
       recovered++; pending = false

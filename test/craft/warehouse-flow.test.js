@@ -1643,25 +1643,26 @@ test('split order reserves disjoint inputs and releases all products before the 
     config: f.config, forceCraft: true })
   const scheduled = []
   const sent = []
-  const pool = { workers: new Set(Array.from({ length: 4 }, () => ({ ready: true }))), scheduledCraftParts: new Set() }
+  const { BotTaskPool } = require('../../src/taskPool')
+  const pool = new BotTaskPool()
+  for (let i = 0; i < 4; i++) pool.register({ ready: true })
   const s = { ...f, ready: true, botId: 'receiver', taskPool: pool, getCraftController: () => c, craftLedger: () => c.ledger,
     msg: (_user, msg) => sent.push(msg), enqueueTask: (_user, _type, run) => new Promise(resolve => scheduled.push(() => run({
       runCraftCommand: request => c.run({ actor: request.player, owner, item: target.name,
         quantity: request.target.quantity, part: request.part })
     }).then(resolve))) }
   const group = createGroup(s, { owner, target, player: 'Alice' }, original)
-  assert.equal(group.count, 3)
+  assert.equal(group.count, 2)
   assert.equal(c.availableStock('alice').oak_planks || 0, 0)
   dispatchGroups(s)
   dispatchGroups(s)
-  assert.equal(scheduled.length, 3)
+  assert.equal(scheduled.length, 2)
   await scheduled[0]()
   reportGroups(s)
   assert.equal(sent.length, 0)
   assert.equal(c.availableStock('alice').stick || 0, 0)
-  await scheduled[1]()
   s.ready = false
-  await scheduled[2]()
+  await scheduled[1]()
   reportGroups({ ...s, botId: 'worker' })
   assert.equal(c.availableStock('alice').stick, 132)
   assert.equal(sent.length, 0)

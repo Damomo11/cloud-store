@@ -82,81 +82,61 @@ function fixture (quantity, partial = false, failFirstExecution = true) {
     request: { actor: 'Alice', owner: { uuid: 'alice', username: 'Alice', scope: 'personal' }, item: 'stick', quantity } }
 }
 
-test('three proven unchanged result-slot failures return the inputs and retire the original order', async () => {
-  const f = fixture(4)
-  try {
-    let attempts = 0
-    f.controller.executor.execute = async () => {
-      attempts++
-      throw new Error('unexpected or unconfirmed craft result slot')
-    }
-    const first = await f.controller.run(f.request)
-    const id = first.operationId
-    assert.equal(first.status, 'resumable')
-    for (let i = 1; i <= 2; i++) {
-      assert.equal(f.controller.ledger.get(id).data.rejectedResult.count, i)
-      await assert.rejects(f.controller.resume(id), /result slot/)
-      assert.equal((await f.controller.recover()).operationId, id)
-    }
-    await assert.rejects(f.controller.resume(id), err => err.craftSettled && /连续 3 次/.test(err.message))
-    assert.equal(attempts, 3)
-    assert.equal(f.controller.ledger.get(id).state, 'failed')
-    assert.equal(f.stored.get('oak_planks'), 2)
-    assert.deepEqual(f.controller.ledger.listCraftReservations(id), [])
-  } finally { f.db.close() }
-})
-
 for (const stage of ['goHomeIfAway', 'withdrawAllocationsLocked']) {
-  test(`the service automatically completes the original order after transient ${stage} failure`, async () => {
+  test('interrupted ' + stage + ' fails the original order and a new order can run', async () => {
     const f = fixture(4, false, false)
     try {
-      let attempts = 0
       const original = f.warehouse[stage]
+      let attempts = 0
       f.warehouse[stage] = async (...args) => {
         if (++attempts === 1) throw new Error('temporary navigation/withdrawal error')
         return original(...args)
       }
-      const notices = []
       const service = { bot: f.bot, catalog: f.catalog, db: f.db, botId: 'owner',
         debugCraft: () => {}, hasResidueOutsideBackpack: () => false,
-        getCraftController: () => f.controller, msg: (_user, message) => notices.push(message) }
-      const result = await Service.prototype.runCraftCommand.call(service, {
-        player: 'Alice', owner: f.request.owner, target: { name: 'stick', quantity: 4 },
-        notify: message => notices.push(message)
-      })
+        getCraftController: () => f.controller, msg: () => {} }
+      const command = { player: 'Alice', owner: f.request.owner, target: { name: 'stick', quantity: 4 } }
+      await assert.rejects(Service.prototype.runCraftCommand.call(service, command), /temporary navigation/)
+      assert.equal(f.controller.ledger.pending('owner').length, 0)
+      assert.equal(f.executions(), 0)
+      const result = await Service.prototype.runCraftCommand.call(service, command)
       assert.equal(result.status, 'complete')
       assert.equal(f.stored.get('stick'), 4)
       assert.equal(f.executions(), 1)
-      assert.equal(f.controller.ledger.pending('owner').length, 0)
-      assert.equal(f.db.db.prepare('SELECT COUNT(*) n FROM craft_operations').get().n, 1)
-      assert.ok(notices.some(message => /合成完成/.test(message)))
     } finally { f.db.close() }
   })
 }
 
 for (const partial of [false, true]) {
-  test(`live craft ${partial ? 'partial conversion' : 'transient failure'} returns the proven original cursor and resumes without duplicate consumption`, async () => {
+  test((partial ? 'partially completed' : 'unchanged') + ' interrupted craft is reckoned once and fails', async () => {
     const f = fixture(partial ? 8 : 4, partial)
     try {
-      const recovered = await f.controller.run(f.request)
-      assert.equal(recovered.status, 'resumable')
-      const journal = f.controller.ledger.get(recovered.operationId)
-      assert.equal(journal.phase, 'ready')
-      assert.equal(f.controller.ledger.pending('owner').length, 1)
-      assert.equal(journal.data.progress.nextTrigger, partial ? 1 : 0)
-      assert.ok(f.controller.ledger.listCraftReservations(journal.id).length)
-      const service = { catalog: f.catalog, msg: () => {} }
-      const result = await Service.prototype.recoverAndResumeCraft.call(service, f.controller, recovered)
-      assert.equal(result.status, 'complete')
-      assert.equal(result.operationId, journal.id)
-      assert.equal(f.executions(), 2)
-      assert.equal(f.stored.get('oak_planks'), 0)
-      assert.equal(f.stored.get('stick'), f.request.quantity)
-      const key = f.catalog.fromItemIdAmount('minecraft:stick', 1).itemKey
-      assert.equal(f.db.getBalance('alice', key), f.request.quantity)
+      await assert.rejects(f.controller.run(f.request, { settleOnInterruption: true }), /craft window failure/)
+      const order = f.db.db.prepare('SELECT id, state FROM craft_operations').get()
+      assert.equal(order.state, 'failed')
       assert.equal(f.controller.ledger.pending('owner').length, 0)
-      assert.equal(f.db.db.prepare('SELECT COUNT(*) n FROM craft_operations').get().n, 1)
-      assert.equal(f.db.db.prepare('SELECT COUNT(*) n FROM craft_batches').get().n, partial ? 2 : 1)
+      assert.deepEqual(f.controller.ledger.listCraftReservations(order.id), [])
+      assert.equal(f.executions(), 1)
+      assert.equal(f.stored.get('oak_planks'), 2)
+      assert.equal(f.stored.get('stick') || 0, partial ? 4 : 0)
+      const key = f.catalog.fromItemIdAmount('minecraft:stick', 1).itemKey
+      assert.equal(f.db.getBalance('alice', key), partial ? 4 : 0)
+      assert.equal(f.db.db.prepare('SELECT COUNT(*) n FROM craft_batches').get().n, partial ? 1 : 0)
     } finally { f.db.close() }
   })
 }
+
+test('an unconfirmed container snapshot leaves evidence and releases the scheduled bot', async () => {
+  const f = fixture(4)
+  try {
+    f.controller.recover = async () => { throw new Error('missing confirmed container snapshot') }
+    await assert.rejects(f.controller.run(f.request, { settleOnInterruption: true }), /missing confirmed container snapshot/)
+    const row = f.db.db.prepare('SELECT id, state, message FROM craft_operations').get()
+    assert.equal(row.state, 'failed')
+    assert.match(row.message, /missing confirmed container snapshot/)
+    assert.equal(f.controller.ledger.get(row.id).data.held.length, 1)
+    assert.deepEqual(f.controller.ledger.listCraftReservations(row.id), [])
+    assert.equal(f.db.hasPendingCraft('owner'), false)
+    assert.equal(f.executions(), 1)
+  } finally { f.db.close() }
+})
