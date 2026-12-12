@@ -157,6 +157,14 @@ class CloudStoreWebServer {
         if (!this.requireAdminQuiet(session)) return this.sendJson(res, { ok: false, error: '只有管理员可以查看日志文件。' }, 403)
         return this.sendJson(res, this.apiAdminLogFile(session, url))
       }
+      if (req.method === 'GET' && url.pathname === '/api/admin/log-file/download') {
+        if (!this.requireAdminQuiet(session)) return this.sendJson(res, { ok: false, error: '只有管理员可以下载日志文件。' }, 403)
+        return this.downloadAdminLogFile(res, session, url)
+      }
+      if (req.method === 'GET' && url.pathname === '/api/admin/ai-debug-prompt') {
+        if (!this.requireAdminQuiet(session)) return this.sendJson(res, { ok: false, error: '只有管理员可以生成 AI 排查提示词。' }, 403)
+        return this.sendJson(res, this.apiAdminAiDebugPrompt(session, url, res))
+      }
       if (req.method === 'POST' && url.pathname === '/api/login') {
         const body = await this.readBody(req)
         return this.sendJson(res, this.apiLogin(session, body, this.clientIp(req), res))
@@ -1373,17 +1381,30 @@ class CloudStoreWebServer {
   }
 
   // 终端实时日志（环形缓冲，默认 5000 条滚动）。afterSeq 增量轮询。
+  // 条件过滤（level/q/sinceMs/limit）供 AI 排查按需取数，避免一次全量拉回。
   apiAdminConsoleLogs (session, url) {
     this.requireAdmin(session)
     const afterSeq = Number.parseInt(url.searchParams.get('afterSeq'), 10)
     const limit = Number.parseInt(url.searchParams.get('limit'), 10)
+    const filter = {
+      level: url.searchParams.get('level') || '',
+      q: url.searchParams.get('q') || '',
+      sinceMs: url.searchParams.get('sinceMs') || ''
+    }
+    const hasFilter = Boolean(filter.level || filter.q || filter.sinceMs)
     const snapshot = snapshotConsoleLogs({
       afterSeq: Number.isFinite(afterSeq) ? afterSeq : 0,
-      limit: Number.isFinite(limit) ? limit : undefined
+      limit: Number.isFinite(limit) ? limit : (hasFilter ? 500 : undefined),
+      filter
     })
     return {
       ok: true,
       ...snapshot,
+      filter: hasFilter ? {
+        level: filter.level || undefined,
+        q: filter.q || undefined,
+        sinceMs: filter.sinceMs ? Number(filter.sinceMs) : undefined
+      } : undefined,
       rows: snapshot.rows.map(row => ({
         ...row,
         tsLabel: this.formatTimestampMs(row.ts)
@@ -1456,6 +1477,8 @@ class CloudStoreWebServer {
   }
 
   // 查看单个日志文件内容：默认读末尾 256 KB（可调 maxBytes），带 size/offset 元数据。
+  // 带 q 时走 grep 模式：在末尾 maxBytes 里按行匹配，只回命中行（带行号），
+  // 供 AI 排查按需取数，不把整个大文件塞进上下文。
   apiAdminLogFile (session, url) {
     this.requireAdmin(session)
     const name = String(url.searchParams.get('name') || '').trim()
@@ -1484,6 +1507,15 @@ class CloudStoreWebServer {
         text = firstNewline >= 0 ? text.slice(firstNewline + 1) : text
       }
     }
+
+    const query = String(url.searchParams.get('q') || '').trim()
+    const levelFilter = String(url.searchParams.get('level') || '').trim()
+    const sinceFilter = url.searchParams.get('sinceMs')
+    // 传了 q / level / sinceMs 任意一个都走 grep 模式（按行返回），否则全文返回。
+    if (query || levelFilter || sinceFilter) {
+      return this.filterLogFileLines(name, text, query, { url, sizeBytes, stat, start, truncated, maxBytes })
+    }
+
     return {
       ok: true,
       name,
@@ -1497,6 +1529,308 @@ class CloudStoreWebServer {
     }
   }
 
+  // grep 模式：按行匹配 q（大小写不敏感的包含匹配），行号从扫描窗口第 1 行起算；
+  // sinceMs 只对 JSONL（每行 JSON 带 ts ISO 时间戳）生效，按时间窗收窄。
+  // limit/offset 分页（默认 500 行 / 上限 2000），matched 是全部命中数。
+  filterLogFileLines (name, text, query, meta) {
+    const level = String(meta.url.searchParams.get('level') || '').trim()
+    const sinceMsRaw = meta.url.searchParams.get('sinceMs')
+    const sinceMs = Number.isFinite(Number(sinceMsRaw)) && Number(sinceMsRaw) > 0 ? Number(sinceMsRaw) : 0
+    const limitParam = Number.parseInt(meta.url.searchParams.get('limit'), 10)
+    const limit = Number.isFinite(limitParam) && limitParam > 0 ? Math.min(limitParam, 2000) : 500
+    const offsetParam = Number.parseInt(meta.url.searchParams.get('offset'), 10)
+    const offset = Number.isFinite(offsetParam) && offsetParam > 0 ? offsetParam : 0
+    const qLower = query.toLowerCase()
+    const lines = text.split('\n')
+    if (lines.length && lines[lines.length - 1] === '') lines.pop()
+    const matched = []
+    for (let index = 0; index < lines.length; index++) {
+      const raw = lines[index]
+      if (level && !raw.toLowerCase().includes(`"${level}"`)) continue
+      if (sinceMs) {
+        const tsMatch = raw.match(/"ts"\s*:\s*"([^"]+)"/)
+        const tsMs = tsMatch ? Date.parse(tsMatch[1]) : NaN
+        if (!Number.isFinite(tsMs) || tsMs < sinceMs) continue
+      }
+      if (!raw.toLowerCase().includes(qLower)) continue
+      matched.push({ line: index + 1, text: raw })
+    }
+    const page = matched.slice(offset, offset + limit)
+    return {
+      ok: true,
+      name,
+      mode: 'grep',
+      q: query,
+      level: level || undefined,
+      sinceMs: sinceMs || undefined,
+      sizeBytes: meta.sizeBytes,
+      sizeLabel: this.formatFileSize(meta.sizeBytes),
+      modifiedAtMs: meta.stat.mtimeMs,
+      modifiedAtLabel: this.formatTimestampMs(meta.stat.mtimeMs),
+      scannedBytes: meta.maxBytes,
+      truncated: meta.truncated,
+      startByte: meta.start,
+      scannedLines: lines.length,
+      matched: matched.length,
+      offset,
+      limit: page.length,
+      rows: page
+    }
+  }
+
+
+  // 下载接口：与查看同一条路径校验（只允许 logs 目录内的常规文件），
+  // 用流式响应把整个文件回给客户端，浏览器直接存盘。
+  downloadAdminLogFile (res, session, url) {
+    const admin = this.requireAdmin(session)
+    const name = String(url.searchParams.get('name') || '').trim()
+    if (!name) throw new Error('请提供日志文件名。')
+    const { filePath, stat } = this.resolveLogFile(name)
+    const safeName = name.replace(/[^A-Za-z0-9_.-]/g, '_')
+    console.log(`[web] admin ${admin.username} downloaded log file ${name}`)
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Disposition': `attachment; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(name)}`,
+      'Content-Length': stat.size,
+      'Cache-Control': 'no-store'
+    })
+    const stream = fs.createReadStream(filePath)
+    stream.on('error', error => {
+      console.warn(`[web] log download stream failed: ${error.message}`)
+      res.destroy(error)
+    })
+    stream.pipe(res)
+  }
+
+  // 临时会话：给 AI 用的独立管理员会话（1 天有效期）。不复用当前浏览器会话——
+  // 那个是长期 cookie，泄露提示词等于送出永久管理员；这个过期自动作废。
+  // 返回带 Set-Cookie 头时由 handle 调用方写入；这里只生成会话。
+  createAiDebugSession (admin) {
+    const now = Date.now()
+    const ttlMs = 24 * 60 * 60 * 1000
+    // 顶掉上一张 AI 会话（内存 + 持久层一起清），避免同时存在多张有效卡。
+    if (this.aiDebugSession?.sid) {
+      this.deletePersistedWebSession(this.aiDebugSession)
+      this.sessions.delete(this.aiDebugSession.sid)
+    }
+    const session = {
+      sid: crypto.randomBytes(18).toString('hex'),
+      user: { uuid: admin.uuid, username: admin.username },
+      createdAt: now,
+      lastSeenAt: now,
+      expiresAt: now + ttlMs,
+      lastPersistedAt: 0,
+      aiDebug: true
+    }
+    this.sessions.set(session.sid, session)
+    this.persistWebSession(session)
+    console.log(`[web] AI debug session issued to admin ${admin.username} (expires ${this.formatTimestampMs(session.expiresAt)})`)
+    return session
+  }
+
+  // AI 排查提示词：把“日志 + 数据库排查”要用到的所有接口、参数说明、临时
+  // cookie 整合成一段可直接粘给 AI 客户端的提示词，管理员在运行日志页一键复制。
+  apiAdminAiDebugPrompt (session, url, res) {
+    const admin = this.requireAdmin(session)
+    const regenerate = url.searchParams.get('regenerate') === '1'
+    const issue = String(url.searchParams.get('issue') || '').trim()
+    const baseUrl = this.publicUrl().replace(/\/$/, '')
+
+    // 已有未过期的 AI 会话直接复用；regenerate=1 或过期则新发。
+    let aiSession = this.aiDebugSession
+    if (regenerate || !aiSession || aiSession.expiresAt <= Date.now() || aiSession.user.uuid !== admin.uuid) {
+      aiSession = this.createAiDebugSession(admin)
+      this.aiDebugSession = aiSession
+    }
+
+    const prompt = this.buildAiDebugPrompt({ baseUrl, issue, nowLabel: this.formatTimestampMs(Date.now()) })
+    return {
+      ok: true,
+      prompt,
+      cookie: `cs_sid=${aiSession.sid}`,
+      sessionExpiresAt: aiSession.expiresAt,
+      sessionExpiresAtLabel: this.formatTimestampMs(aiSession.expiresAt),
+      issue: issue || undefined,
+      baseUrl
+    }
+  }
+
+  buildAiDebugPrompt ({ baseUrl, issue, nowLabel }) {
+    const problemLine = issue
+      ? `当前要排查的问题：${issue}`
+      : '当前要排查的问题：（由管理员补充，例如：某玩家取货失败 / 某物品数量不对 / 面板打不开）'
+    return `# 云仓库（cloud-store）管理员排查任务
+
+你是一个 Minecraft 云仓库系统的排查助手。管理员授权你通过下述 HTTP 接口只读排查线上问题。
+现在是 ${nowLabel}（北京时间）。
+
+${problemLine}
+
+## 鉴权
+
+下面这个 Cookie 是管理员专属临时会话（1 天有效期，过期后请让管理员重新生成）：
+
+\`\`\`
+Cookie: cs_sid=${this.aiDebugSession?.sid}
+\`\`\`
+
+所有请求都要带这个 Cookie。接口返回 401/403 说明会话过期，此时停止排查并告知管理员。
+
+## 基础约定
+
+- Base URL：${baseUrl}
+- 全部是 GET 请求，返回 JSON，字段 ok: true 表示成功。
+- 排查原则：**先给条件、按需取数，不要一次全量拉取**。列表接口都带 limit 参数，先用小 limit 或过滤条件定位，再深入查详情。
+- 所有时间戳：毫秒级 Unix 时间（ts 字段）；tsLabel 是北京时间可读格式。
+
+## 一、日志排查
+
+### 1. 终端实时日志（机器人控制台输出，环形缓冲约 5000 条）
+
+\`\`\`
+GET /api/admin/console-logs?afterSeq=0&limit=100
+\`\`\`
+
+参数（全部可选）：
+- afterSeq：只返回 seq 大于它的行；0 = 从头；响应里 nextSeq 是下一条的序号，用于增量轮询。
+- limit：最多返回多少条（默认过滤时 500；建议排查时先给 100-200）。
+- q：关键词过滤（对日志文本做包含匹配）。
+- level：按级别过滤：log / info / warn / error / debug。
+- sinceMs：只返回这个毫秒时间戳之后的行（例如只看最近 1 小时）。
+
+### 2. 日志文件清单（logs 目录）
+
+\`\`\`
+GET /api/admin/log-files
+\`\`\`
+
+返回 rows：文件名 name、大小 sizeBytes、修改时间 modifiedAtMs。重点文件：
+- withdraw-trace-YYYY-MM-DD.jsonl：取货/存入/同步全链路日志（每行一个 JSON 事件，带 traceId，可按 traceId 串起一次任务的全部环节）。
+- errors.jsonl：系统错误记录。
+
+### 3. 日志文件内容查看（默认读末尾 256KB）
+
+\`\`\`
+GET /api/admin/log-file?name=withdraw-trace-2026-12-12.jsonl&maxBytes=262144
+\`\`\`
+
+参数：
+- name：文件名（从清单里取，不允许路径分隔符）。
+- maxBytes：从文件末尾读多少字节，上限 4MB（1024x1024x4）。
+- 响应 text 是文件内容（可能截断，truncated=true 表示只显示了末尾部分）。
+
+### 4. 日志文件条件查询（grep 模式，推荐用于大文件）
+
+\`\`\`
+GET /api/admin/log-file?name=withdraw-trace-2026-12-12.jsonl&q=traceId&limit=200
+\`\`\`
+
+传 q 后走 grep 模式：只返回命中的行（带行号 line），响应字段：
+- rows：[{ line, text }] 命中行。
+- matched：总命中数；scannedLines：扫描了多少行。
+- offset：翻页用（下一次传 offset=本次 offset+limit）。
+- level：按事件级别过滤（对 JSONL 行做包含匹配）。
+- sinceMs：只保留行内 ts 晚于它的行（JSONL 时间戳）。
+
+排查建议：先用 errors.jsonl 或 console-logs 的 level=error 找报错时间点，再按时间窗 sinceMs 收窄 withdraw-trace。
+
+### 5. 日志文件下载（整文件，用于深度离线分析）
+
+\`\`\`
+GET /api/admin/log-file/download?name=withdraw-trace-2026-12-12.jsonl
+\`\`\`
+
+返回文件本体（attachment）。只在需要完整文件时用；日常排查用上面的 grep 模式更省。
+
+## 二、数据库排查（哪个木桶有什么物品 / 库存 / 交易）
+
+### 1. 木桶总览（每个桶的槽位数、总量、坐标）
+
+\`\`\`
+GET /api/admin/chests?q=关键词&sort=coords
+\`\`\`
+
+- q：按物品名/ID/短码/全局别名/盒内物品搜——找"哪个桶有某物品"用这个；命中行带 matchedSlots（该桶含此物品的格数）和 matchedAmount（数量）。
+- sort：coords / amount / slots / matched / updated。
+- x/y/z：坐标过滤，格式 120 或范围 120..130。
+- 返回行字段：chestId（"x,y,z"）、x、y、z、slotCount、totalAmount、shulkerAmount（其中潜影盒数）。
+
+### 2. 单个木桶详情（每格是什么物品、归属谁）
+
+\`\`\`
+GET /api/admin/chest?chest=x,y,z
+\`\`\`
+
+返回 items：每格 { slot, itemKey, itemId, displayName, amount, ownerUuid, ownerLabel }；潜影盒另带 shulkerContents（盒内聚合内容）。pending=true 表示有在途任务。
+
+### 3. 某玩家/仓库的账面库存
+
+\`\`\`
+GET /api/admin/inventory?owner=玩家名或UUID&item=关键词&limit=200
+\`\`\`
+
+- owner：按仓库归属过滤（玩家名或 UUID 都行）。
+- item：物品关键词。
+- 返回 rows：{ ownerUuid, ownerLabel, itemKey, itemId, displayName, amount, slotCount, locatedAmount（已定位到格的数量）, unlocatedAmount（无着账数量）, globalAliases, shulkerContents }。
+- 先用 /api/admin/owners 找归属，再查库存。
+
+### 4. 所有仓库归属清单
+
+\`\`\`
+GET /api/admin/owners
+\`\`\`
+
+### 5. 交易记录（存取流水）
+
+\`\`\`
+GET /api/admin/transactions?page=1&pageSize=30&q=关键词&type=withdraw
+\`\`\`
+
+- type：withdraw / deposit / sync / craft 等（transactionTypeLabel 有全部口径）。
+- view=summary：按物品聚合的汇总视图。
+- dateFrom/dateTo：日期过滤（YYYY-MM-DD，东八区）。
+- 每行 items 是当时的物品明细；message 里有 actor/owner/scope 等上下文。
+
+### 6. 命令记录（玩家对机器人发过的命令）
+
+\`\`\`
+GET /api/admin/commands?q=玩家名或命令&page=1&pageSize=30&channel=private
+\`\`\`
+
+channel：private / public；replies 是机器人当时的回复。
+
+### 7. 库存异常（账实不符记录）
+
+\`\`\`
+GET /api/admin/mismatches?status=open&kind=missing&item=关键词&owner=关键词
+\`\`\`
+
+- kind：extra（实物多于账面）/ missing（实物少于账面）。
+- status：open / resolved。
+
+### 8. 潜影盒盒内内容（某盒子装了什么）
+
+\`/api/admin/chest\` 的 shulkerContents、\`/api/admin/inventory\` 的 shulkerContents 字段都是盒内聚合清单；物品详情可用：
+
+\`\`\`
+GET /api/admin/inventory/slots?ownerUuid=归属UUID&itemKey=物品key
+\`\`\`
+
+返回这个归属对该物品的格子级分布（slots：每格在哪个桶哪个槽、数量）。
+
+## 三、典型排查路径
+
+1. **取货失败**：console-logs?level=error 找报错 → 按时间窗 grep withdraw-trace 文件（q=玩家名）→ 找 traceId → grep q=traceId 看全链路 → 用 /api/admin/chest 看相关桶现状。
+2. **数量不对**：/api/admin/inventory?owner=xxx 看账面 → /api/admin/mismatches 看有没有异常记录 → /api/admin/transactions 看最近流水。
+3. **找物品在哪**：/api/admin/chests?q=物品名 → matchedAmount>0 的桶 → /api/admin/chest?chest=x,y,z 看每格。
+4. **机器人卡死**：console-logs 尾部（afterSeq=0&limit=200）看最后输出 → /api/admin/bots 看机器人状态。
+
+## 四、行动边界
+
+- 全部接口都是只读查询，不会改任何数据；但请勿高频轮询或全量拉取大文件（用 limit/q/offset 分页）。
+- 发现问题后输出：问题结论、证据（引用具体日志行 traceId / 桶坐标 / 数量）、建议处理方式。
+- 需要管理员执行写操作（改库存、重开机器人等）时，列出具体命令让管理员确认，不要尝试调用写接口。`
+  }
 
   apiAdminSubscriptionPayments (session, url) {
     this.requireAdmin(session)
@@ -4668,6 +5002,20 @@ const HTML = `<!doctype html>
                 <pre id="adminLogFileView" class="log-console"></pre>
               </div>
             </div>
+            <div class="panel" style="padding:14px">
+              <h3>AI 排查提示词</h3>
+              <p class="muted">生成一段可直接粘给 AI 的排查提示词：包含全部日志/数据库查询接口的用法、默认条件优先的取数原则，以及一个 1 天有效期的临时管理员 Cookie（只读查询用）。</p>
+              <div class="alias-add">
+                <input id="adminAiPromptIssue" placeholder="要排查的问题（可留空，例如：momo 取货失败 / 某玩家库存不对）">
+                <button id="adminAiPromptGenerate" class="primary">生成提示词</button>
+              </div>
+              <div class="alias-add">
+                <button id="adminAiPromptCopy" class="primary" disabled>复制提示词</button>
+                <button id="adminAiPromptRegenerate" class="primary hidden">重新生成 Cookie</button>
+                <span id="adminAiPromptStatus" class="muted" role="status" aria-live="polite"></span>
+              </div>
+              <pre id="adminAiPromptView" class="log-console" style="max-height:30vh"></pre>
+            </div>
           </div>
         </section>
       </section>
@@ -7132,6 +7480,20 @@ const HTML = `<!doctype html>
       state.adminLogFileMaxBytes = maxBytes || state.adminLogFileMaxBytes;
     }
 
+    // AI 排查提示词：后端生成完整提示词（含接口清单 + 临时 cookie），这里只负责
+    // 展示/复制/状态。cookie 会话 1 天有效，过期后端会自动重发新的。
+    async function loadAdminAiPrompt(regenerate) {
+      const issue = $('adminAiPromptIssue').value.trim();
+      const data = await api('/api/admin/ai-debug-prompt', regenerate ? { regenerate: 1, issue } : { issue });
+      state.adminAiPromptText = data.prompt;
+      state.adminAiPromptExpiresAt = data.sessionExpiresAt;
+      $('adminAiPromptView').textContent = data.prompt;
+      $('adminAiPromptCopy').disabled = false;
+      $('adminAiPromptRegenerate').classList.remove('hidden');
+      $('adminAiPromptStatus').textContent = '临时 Cookie 有效期至 ' + data.sessionExpiresAtLabel + '（1 天）';
+      return data;
+    }
+
     async function loadAdminBots() {
       const data = await api('/api/admin/bots');
       const rows = data.rows || [];
@@ -7300,7 +7662,7 @@ const HTML = `<!doctype html>
       if (state.adminTab === 'transactions') return loadAdminTransactions();
       if (state.adminTab === 'commands') return loadAdminCommands();
       if (state.adminTab === 'aliases') return loadAdminAliases();
-      if (state.adminTab === 'logs') { await loadAdminConsoleLogs(true); await loadAdminLogFiles(); }
+      if (state.adminTab === 'logs') { await loadAdminConsoleLogs(true); await loadAdminLogFiles(); loadAdminAiPrompt(false).catch(() => {}); }
     }
 
     function setAdminTab(tab) {
@@ -7499,6 +7861,18 @@ const HTML = `<!doctype html>
     });
     $('adminLogFileTail').addEventListener('click', () => {
       if (state.adminLogFileName) openAdminLogFile(state.adminLogFileName, 1024 * 1024).catch(error => toast(error.message));
+    });
+    $('adminAiPromptGenerate').addEventListener('click', () => loadAdminAiPrompt(false).catch(error => toast(error.message)));
+    $('adminAiPromptIssue').addEventListener('keydown', event => {
+      if (event.key === 'Enter') loadAdminAiPrompt(false).catch(error => toast(error.message));
+    });
+    $('adminAiPromptRegenerate').addEventListener('click', () => loadAdminAiPrompt(true).catch(error => toast(error.message)));
+    $('adminAiPromptCopy').addEventListener('click', async () => {
+      if (!state.adminAiPromptText) return;
+      try {
+        await copyText(state.adminAiPromptText);
+        toast('已复制 AI 排查提示词。');
+      } catch { toast('复制失败，请允许浏览器访问剪贴板后重试。'); }
     });
     document.addEventListener('click', event => {
       const logFileItem = event.target.closest('[data-admin-log-file]');
