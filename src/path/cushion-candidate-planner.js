@@ -2,8 +2,17 @@
 
 const { cushionLeaseKey } = require('./cushion-lease-registry')
 
+const ENTITY_ID_MIN = -2147483648
+const ENTITY_ID_MAX = 2147483647
+
 function normalizeCushionName (name) {
   return String(name || '').trim().replace(/^minecraft:/i, '').toLowerCase()
+}
+
+function isValidEntityId (value) {
+  if (value === null || value === undefined || value === '') return false
+  const id = Number(value)
+  return Number.isInteger(id) && id >= ENTITY_ID_MIN && id <= ENTITY_ID_MAX
 }
 
 function distanceBetween (a, b) {
@@ -46,8 +55,7 @@ function planCushionHop ({
 
   for (const entity of Object.values(entities || {})) {
     if (!entity || normalizeCushionName(entity.name) !== 'cushion') continue
-    const entityId = Number(entity.id)
-    if (!Number.isInteger(entityId) || entityId < 0 || !isFinitePosition(entity.position)) continue
+    if (!isValidEntityId(entity.id) || !isFinitePosition(entity.position)) continue
 
     const entityDimension = entity.dimension ?? entity.dimensionName
     if (entityDimension && entityDimension !== dimension) continue
@@ -84,6 +92,7 @@ function planCushionHop ({
 
 module.exports = {
   distanceBetween,
+  isValidEntityId,
   normalizeCushionName,
   planCushionHop
 }

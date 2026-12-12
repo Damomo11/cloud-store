@@ -183,3 +183,19 @@ test('refreshed duplicate local entities select one stable coordinate candidate'
   assert.equal(chosen.entity.id, 7)
   assert.equal(chosen.key, 'overworld|4.00|64.00|0.00')
 })
+
+test('signed negative server entity ids are valid cushion candidates', () => {
+  const id = -1055888145
+  const chosen = planCushionHop({
+    entities: {
+      [id]: { id, name: 'cushion', position: { x: 4, y: 64, z: 0 } }
+    },
+    current: { x: 0, y: 64, z: 0 },
+    target: { x: 20, y: 64, z: 0 },
+    dimension: 'overworld'
+  })
+
+  assert.equal(chosen.entity.id, id)
+  assert.equal(chosen.distance, 4)
+  assert.equal(chosen.targetDistance, 16)
+})
