@@ -4260,6 +4260,25 @@ class CloudStoreService {
     }
   }
 
+  // 配方里的物品名 → minecraft id：优先 catalog 中文别名（zh_cn 语言文件），
+  // 「金萝卜/金胡萝卜」能解析成 minecraft:golden_carrot；catalog 不认识时
+  // 回落 botActions.normalizeItemId（命名空间补全，英文名/id 直通用）。
+  // botActions 自身不带别名表（见其头部注释）——中文步骤必须在这里过桥。
+  // 常用别名内置（zh_cn 正名之外的口语/简称）：金萝卜=金胡萝卜（golden_carrot）。
+  resolveQuestItemId (itemId) {
+    const raw = String(itemId || '').trim()
+    if (!raw) return ''
+    const builtin = { 金萝卜: 'minecraft:golden_carrot' }
+    if (builtin[raw]) return builtin[raw]
+    if (this.catalog?.aliases instanceof Map) {
+      try {
+        const resolved = this.catalog.aliases.get(raw) || this.catalog.aliases.get(raw.toLowerCase())
+        if (resolved) return resolved
+      } catch {}
+    }
+    return botActions.normalizeItemId(raw)
+  }
+
   // 步骤执行器：把配方步骤逐条映射到 botActions（与基础动作命令同一套
   // 实现——同一套准星几何/背包操作/窗口守卫）。失败不抛出，压进 failures
   // 由 dailyQuest 汇总成一条（平台 #70 防刷屏口径）。
@@ -4279,10 +4298,12 @@ class CloudStoreService {
               await bot.chat(text)
               break
             }
-            case '拿出': await botActions.collectItemToHand(bot, args[0]); break
-            case '使用': await botActions.useItemOnce(bot, args[0]); break
+            // 物品步骤统一过 resolveQuestItemId（中文别名→id，与预检同一套）：
+            // 「金萝卜/金胡萝卜」在 botActions 裸查会 minecraft:金萝卜 对不上。
+            case '拿出': await botActions.collectItemToHand(bot, this.resolveQuestItemId(args[0])); break
+            case '使用': await botActions.useItemOnce(bot, this.resolveQuestItemId(args[0])); break
             case '副手': await botActions.moveHeldItemToOffhand(bot); break
-            case '丢弃': await botActions.discardInventoryItems(bot, args[0]); break
+            case '丢弃': await botActions.discardInventoryItems(bot, this.resolveQuestItemId(args[0])); break
             case '切换': bot.setQuickBarSlot?.(Number(args[0]) - 1); break
             case '攻击': await botActions.attackAtCursor(bot); break
             case '挖掘': await botActions.digBlockTarget(bot, args); break
@@ -4356,7 +4377,12 @@ class CloudStoreService {
       const options = {
         ...context.dailyTaskOptions,
         dailyTaskRecipes: this.loadDailyQuestRecipes(context),
-        hasItem: (bot, itemId) => Boolean(botActions.findInventoryItem(bot, itemId)),
+        // 物品判定与执行器同一套解析（2026-12-12 实锤「给了金萝卜还报缺」）：
+        // botActions.normalizeItemId 只做命名空间补全、不认中文——「金胡萝卜」
+        // 会补成 minecraft:金胡萝卜 对不上背包的 golden_carrot。统一走
+        // this.resolveQuestItemId：优先 catalog 中文别名（zh_cn 语言文件，
+        // 金萝卜/金胡萝卜→golden_carrot），查不到回落 botActions 补全。
+        hasItem: (bot, itemId) => Boolean(botActions.findInventoryItem(bot, this.resolveQuestItemId(itemId))),
         executeSteps: (bot, task) => this.executeDailyQuestSteps(bot, task),
         log: message => console.log(`[daily-quest:${name}] ${message}`)
       }
