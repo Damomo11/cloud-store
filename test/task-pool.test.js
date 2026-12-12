@@ -46,27 +46,36 @@ test('crafts serialize while deposits and withdrawals run on other bots', async 
 })
 
 for (const online of [1, 2, 3, 4, 5]) {
-  test(`dispatch shares ${online} online bots between craft and storage`, async t => {
+  test(`dispatch caps craft but allows storage to use all ${online} online bots`, async t => {
     const pool = new BotTaskPool()
     const workers = Array.from({ length: online }, (_, i) => ({ ...createWorker(`bot-${i}`), ready: false }))
     for (const worker of workers) pool.register(worker)
     pool.register({ ...createWorker('offline'), ready: false })
-    let release
-    const gate = new Promise(resolve => { release = resolve })
-    t.after(release)
+    let releaseCraft, releaseStorage
+    const craftGate = new Promise(resolve => { releaseCraft = resolve })
+    const storageGate = new Promise(resolve => { releaseStorage = resolve })
+    t.after(() => { releaseCraft(); releaseStorage() })
     const started = []
-    const enqueue = type => pool.enqueue({ type, run: () => { started.push(type); return gate } })
-    const tasks = Array.from({ length: online }, () => enqueue('craft'))
-    for (let i = 0; i < online; i++) tasks.push(enqueue(i % 2 ? 'withdraw' : 'deposit'))
+    const enqueue = (type, gate) => pool.enqueue({ type, run: () => { started.push(type); return gate } })
+    const crafts = Array.from({ length: online }, () => enqueue('craft', craftGate))
+    const storageTypes = Array.from({ length: online }, (_, i) => i % 2 ? 'withdraw' : 'deposit')
+    const storage = storageTypes.map(type => enqueue(type, storageGate))
     for (const worker of workers) worker.ready = true
     pool.dispatch()
-    const crafts = online === 1 ? 1 : Math.floor(online / 2)
-    const storage = online - crafts
-    assert.equal(started.length, online)
-    assert.ok(started.slice(0, storage).every(type => type !== 'craft'))
-    assert.deepEqual(started.slice(storage), Array(crafts).fill('craft'))
-    release()
-    await Promise.all(tasks)
+    if (online === 1) {
+      assert.deepEqual(started, ['craft'])
+      releaseCraft()
+      await Promise.all(crafts)
+      assert.deepEqual(started, ['craft', 'deposit'])
+      releaseStorage()
+    } else {
+      assert.deepEqual(started, storageTypes)
+      releaseStorage()
+      await Promise.all(storage)
+      assert.deepEqual(started.slice(online), Array(Math.floor(online / 2)).fill('craft'))
+      releaseCraft()
+    }
+    await Promise.all([...crafts, ...storage])
   })
 }
 
