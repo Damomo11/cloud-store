@@ -372,6 +372,97 @@ async function placeAtCursor (bot, maxDistance = 4.5) {
   return { placed: true }
 }
 
+// ---------- 坐标放置 / 使用食物（平台 placePeriodicRightClick/useItemOnce 同源） ----------
+
+const PLACEMENT_FACES = Object.freeze({
+  'x+': new Vec3(1, 0, 0),
+  'x-': new Vec3(-1, 0, 0),
+  'y+': new Vec3(0, 1, 0),
+  'y-': new Vec3(0, -1, 0),
+  'z+': new Vec3(0, 0, 1),
+  'z-': new Vec3(0, 0, -1)
+})
+
+function usablePlacementReference (block) {
+  return Boolean(block && block.name !== 'air' && block.boundingBox !== 'empty')
+}
+
+// 坐标放置：在目标位置的六个邻面里找可参考的实心方块，朝它放（平台
+// placePeriodicRightClick 同款几何）。主手要有可放置物品。
+async function placeAtCoordinates (bot, x, y, z) {
+  if (!bot.entity || typeof bot.blockAt !== 'function' || typeof bot.placeBlock !== 'function') throw new Error('机器人尚未进入服务器。')
+  if (!bot.heldItem) throw new Error('机器人主手没有可放置物品。')
+  const position = new Vec3(Number(x), Number(y), Number(z))
+  const candidates = [
+    { offset: new Vec3(0, -1, 0), face: PLACEMENT_FACES['y+'] },
+    { offset: new Vec3(0, 1, 0), face: PLACEMENT_FACES['y-'] },
+    { offset: new Vec3(-1, 0, 0), face: PLACEMENT_FACES['x+'] },
+    { offset: new Vec3(1, 0, 0), face: PLACEMENT_FACES['x-'] },
+    { offset: new Vec3(0, 0, -1), face: PLACEMENT_FACES['z+'] },
+    { offset: new Vec3(0, 0, 1), face: PLACEMENT_FACES['z-'] }
+  ]
+  const selected = candidates.map(candidate => ({ ...candidate, block: bot.blockAt(position.plus(candidate.offset)) })).find(candidate => usablePlacementReference(candidate.block))
+  if (!selected) throw new Error('目标位置周围没有可用于放置的方块。')
+  await bot.placeBlock(selected.block, selected.face)
+  return { placed: true }
+}
+
+// 放置的“实际结果”复核（平台 blockPlacedActually 同源）：blockUpdate 事件
+// 偶发丢失时 placeBlock 报超时，但方块可能已经放下。按目标坐标查实况——
+// 目标位已是非空气即视为放置成功，避免无谓重试与报错。
+function blockPlacedActually (bot, args) {
+  if (!Array.isArray(args) || args.length !== 3) return false
+  const point = parseCoordinates(args)
+  if (!point) return false
+  try {
+    const block = typeof bot.blockAt === 'function' ? bot.blockAt(new Vec3(point.x, point.y, point.z)) : null
+    return Boolean(block && block.name !== 'air' && block.boundingBox !== 'empty')
+  } catch { return false }
+}
+
+// 使用物品一次（平台 useItemOnce 同源）：食物/饮品（registry.foodsByName 命中）
+// 拿主手吃/喝一口即返回；不命中的拒绝使用（避免掏出桶当食物啃）。
+// 满食 mineflayer consume() 同步抛 Food is full——转 FOOD_FULL 可读错误。
+async function useItemOnce (bot, itemId) {
+  if (!bot.entity || !bot.inventory || typeof bot.equip !== 'function' || typeof bot.consume !== 'function') throw new Error('机器人尚未进入服务器。')
+  const target = displayItemId(itemId)
+  const item = findInventoryItem(bot, itemId)
+  if (!item) {
+    const error = new Error(target)
+    error.code = 'ITEM_MISSING'
+    throw error
+  }
+  const name = normalizeItemId(item.name).replace('minecraft:', '')
+  const info = bot.registry?.foodsByName?.[name]
+  if (!info || !Number(info.foodPoints)) {
+    const error = new Error(`${target} 不是可以吃或喝的物品。`)
+    error.code = 'NOT_CONSUMABLE'
+    throw error
+  }
+  const before = Number(item.count) || 1
+  // 有窗口开着时 equip 会点错窗口（见 closeBlockingWindow 注释）：先关。
+  await closeBlockingWindow(bot)
+  await bot.equip(item, 'hand')
+  try {
+    await bot.consume()
+  } catch (error) {
+    if (!/Food is full/i.test(String(error?.message || error))) throw error
+    const full = new Error('饱食度已满，吃不下更多了。')
+    full.code = 'FOOD_FULL'
+    throw full
+  }
+  const consumed = await waitUntil(() => {
+    const current = findInventoryItem(bot, itemId)
+    return !current || Number(current.count) < before
+  }, 5000, 250)
+  if (!consumed) {
+    const error = new Error('服务器未确认物品已被使用。')
+    error.code = 'NOT_CONFIRMED'
+    throw error
+  }
+  return { item: item.name || target }
+}
+
 // 原版服务端 1.20.5+ 对攻击做服务端校验：眼睛到目标碰撞箱最近点超出实体交互范围
 // （默认 3 格），或攻击包引用的实体已不存在，都会直接踢出。按服务端同样的几何
 // 复核后再发攻击包，超范围或已失效的目标按未命中处理只挥手。
@@ -565,7 +656,7 @@ async function moveTowardsTarget (bot, plan) {
 
 function validateActionArgs (command, args) {
   if (['上车', '下车', '副手', '攻击'].includes(command) && args.length) throw new Error(`${command} 命令不需要参数。`)
-  if (['拿出', '丢弃'].includes(command) && (args.length !== 1 || !normalizeItemId(args[0]) || /\s/.test(args[0]))) throw new Error(`${command}命令需要一个物品中文名或 id。`)
+  if (['拿出', '丢弃', '使用'].includes(command) && (args.length !== 1 || !normalizeItemId(args[0]) || /\s/.test(args[0]))) throw new Error(`${command}命令需要一个物品中文名或 id。`)
   if (command === '切换' && (args.length !== 1 || !/^[1-9]$/.test(args[0]))) throw new Error('切换命令参数必须为 1-9。')
   if (command === '放置' && !(args.length === 1 && args[0] === '准星') && !parseCoordinates(args)) throw new Error('放置命令需要“准星”或三个有效整数坐标。')
   if (command === '挖掘' && !(args.length === 1 && args[0] === '准星') && !parseCoordinates(args)) throw new Error('挖掘命令需要“准星”或三个有效整数坐标。')
@@ -582,6 +673,9 @@ module.exports = {
   findInventoryItem,
   closeBlockingWindow,
   collectItemToHand,
+  useItemOnce,
+  placeAtCoordinates,
+  blockPlacedActually,
   moveHeldItemToOffhand,
   discardInventoryItems,
   findPlayerEntity,
