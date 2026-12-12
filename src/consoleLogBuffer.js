@@ -96,13 +96,25 @@ function pushPanelLog (level, text) {
 }
 
 // afterSeq 为 0/undefined 时返回全量（供面板首次进入）；否则只返回更新的行。
-function snapshotConsoleLogs ({ afterSeq = 0, limit } = {}) {
-  const rows = state.buffer.filter(row => row.seq > Number(afterSeq || 0))
+// filter.level：只要这个级别的行；filter.q：文本包含匹配（大小写不敏感）；
+// filter.sinceMs：只返回这条时间戳之后的行。过滤在缓冲内完成，避免把大响应
+// 整个塞给 AI 客户端——“多给条件，别一次全量返回”。
+function snapshotConsoleLogs ({ afterSeq = 0, limit, filter = {} } = {}) {
+  const level = String(filter.level || '').trim().toLowerCase()
+  const query = String(filter.q || '').trim().toLowerCase()
+  const sinceMs = Number(filter.sinceMs)
+  let rows = state.buffer.filter(row => row.seq > Number(afterSeq || 0))
+  let matched = rows.length
+  if (level) rows = rows.filter(row => String(row.level || '') === level)
+  if (query) rows = rows.filter(row => String(row.text || '').toLowerCase().includes(query))
+  if (Number.isFinite(sinceMs) && sinceMs > 0) rows = rows.filter(row => Number(row.ts || 0) >= sinceMs)
+  matched = rows.length
   const requested = Number(limit)
   const sliced = Number.isFinite(requested) && requested > 0 ? rows.slice(-Math.floor(requested)) : rows
   return {
     rows: sliced,
     total: state.buffer.length,
+    matched,
     limit: state.limit,
     nextSeq: state.nextSeq,
     startedAt: state.startedAt
