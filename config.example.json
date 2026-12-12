@@ -34,7 +34,12 @@
     "version": "1.21.11",
 
     // Client language sent to the server.
-    "locale": "zh_CN"
+    "locale": "zh_CN",
+
+    // Client view distance in chunks. 6 keeps the world data of several bots
+    // small on low-RAM hosts (25% of mineflayer's default 'far'/12). Raise to 8
+    // if edge-of-range scans ever report unloaded chunks.
+    "viewDistance": 6
   },
 
   // Player names with admin permission.
@@ -188,6 +193,10 @@
     "pathNoProgressMs": 4000,
     "commandDedupeMs": 1500,
     "publicCommandDedupeMs": 10000,
+
+    // Interval of the process-level [mem] memory watermark log line
+    // (rss/heap/external + loaded chunk columns per bot). 0 disables.
+    "memStatsLogMs": 600000,
     "teleportRequestTimeoutMs": 15000,
     "teleportDetectRadius": 8,
     "reconnectDelayMs": 10000,

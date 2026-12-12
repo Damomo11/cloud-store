@@ -1288,20 +1288,29 @@ class CloudStoreService {
     }
   }
 
+  // seenMessages 存「过期时间戳」而非「上次出现时间」，写入时顺带清扫过期项：
+  // 表大小只跟窗口内活跃指令数走，不随连接时长无限累积（2026-12 之前只进不出，
+  // 是指令链路里唯一的无界结构；模式对齐 taskPool.acceptIncoming 的内联清扫）。
+  pruneSeenMessages (now) {
+    for (const [entry, expiresAt] of this.seenMessages) {
+      if (now >= expiresAt) this.seenMessages.delete(entry)
+    }
+  }
+
   isDuplicateCommand (username, message, source) {
     const text = this.normalizeCommandText(message)
     if (!text.startsWith('!')) return false
 
     const key = `${username.toLowerCase()}|${text}`
     const now = Date.now()
-    const last = this.seenMessages.get(key) || 0
     const dedupeMs = this.config.timing.commandDedupeMs || 1500
-    if (now - last < dedupeMs) {
+    if (now < (this.seenMessages.get(key) || 0)) {
       if (this.config.debugChat) console.log(`[command:dedupe] ignored duplicate from ${source}: ${username} -> ${this.redactSensitiveText(text)}`)
       return true
     }
 
-    this.seenMessages.set(key, now)
+    this.seenMessages.set(key, now + dedupeMs)
+    this.pruneSeenMessages(now)
     return false
   }
 
@@ -1371,9 +1380,9 @@ class CloudStoreService {
 
     const key = `${username}|${command}|${message}`
     const now = Date.now()
-    const last = this.seenMessages.get(key) || 0
-    if (now - last < 1000) return null
-    this.seenMessages.set(key, now)
+    if (now < (this.seenMessages.get(key) || 0)) return null
+    this.seenMessages.set(key, now + 1000)
+    this.pruneSeenMessages(now)
 
     return { username, command }
   }
@@ -4311,6 +4320,7 @@ class CloudStoreService {
               break
             }
             case '拿出': await botActions.collectItemToHand(bot, args[0]); break
+            case '使用': await botActions.useItemOnce(bot, args[0]); break
             case '副手': await botActions.moveHeldItemToOffhand(bot); break
             case '丢弃': await botActions.discardInventoryItems(bot, args[0]); break
             case '切换': bot.setQuickBarSlot?.(Number(args[0]) - 1); break
@@ -4326,13 +4336,23 @@ class CloudStoreService {
               break
             }
             case '放置': {
-              // 放置前清主手为空/窗口挡路等失败静默重试一次（平台 #70 口径）。
+              // 准星=对着准星放；三坐标=placeAtCoordinates（找邻面参考放）。
+              // 放置偶发 blockUpdate 超时（服务端已放下但事件没回来）：
+              // 复核已放下（blockPlacedActually）当成功，再重试一次；
+              // 仍失败静默进 failures（平台 #70 口径）。
+              const placeOnce = async () => {
+                if (args.length === 1 && args[0] === '准星') await botActions.placeAtCursor(bot)
+                else await botActions.placeAtCoordinates(bot, args[0], args[1], args[2])
+              }
               try {
-                await botActions.placeAtCursor(bot)
+                await placeOnce()
               } catch {
-                await botActions.closeBlockingWindow(bot)
-                try { await botActions.placeAtCursor(bot) } catch (secondError) {
-                  failures.push({ commandIndex: index, command: step.command, message: String(secondError?.message || secondError) })
+                if (botActions.blockPlacedActually(bot, args)) { /* 已放下：当成功 */ }
+                else {
+                  await botActions.closeBlockingWindow(bot)
+                  try { await placeOnce() } catch (secondError) {
+                    failures.push({ commandIndex: index, command: step.command, message: String(secondError?.message || secondError) })
+                  }
                 }
               }
               break
