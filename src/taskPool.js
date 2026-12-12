@@ -393,22 +393,16 @@ class BotTaskPool {
     // A queued exclusive request may be bypassed, but a running one owns the
     // pool until its original promise drains (including disconnect cleanup).
     if ([...this.inFlight.values()].some(task => task.exclusive)) return
-    let craftCapacity, preferStorage, keepCraftSlot
+    let craftCapacity, preferStorage
     for (let index = 0; index < this.queue.length; index++) {
       if (index === 0) {
         const online = this.onlineWorkers()
         craftCapacity = this.queue.some(task => task.type === 'craft') ? this.craftCapacity(online) : 0
-        const bothWaiting = online.length > 1 && craftCapacity > 0 &&
-          this.queue.some(task => task.type === 'craft' && !task.exclusive) &&
+        preferStorage = online.length > 1 && craftCapacity > 0 &&
           this.queue.some(task => isStorageTask(task) && !task.exclusive)
-        // Fill the storage share first, then give any remaining craft slot to craft.
-        const storageRunning = [...this.inFlight.values()].filter(isStorageTask).length
-        preferStorage = bothWaiting && storageRunning < online.length - this.craftLimit(online)
-        keepCraftSlot = bothWaiting && !preferStorage
       }
       const task = this.queue[index]
       if (task.type === 'craft' && (craftCapacity === 0 || (preferStorage && !task.exclusive))) continue
-      if (keepCraftSlot && isStorageTask(task) && !task.exclusive) continue
       const worker = this.eligibleWorkerForTask(task)
       // Pending exclusive requests do not starve ordinary tasks while waiting
       // for the pool to become idle. Once started, the guard above protects it.
