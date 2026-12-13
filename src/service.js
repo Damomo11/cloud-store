@@ -1931,6 +1931,7 @@ class CloudStoreService {
       }
       throw error
     } finally {
+      this.warehouse?.withdrawSourceReservations?.release(this.warehouse.leaseOwner)
       if (active.reservationId) this.db.releaseInventoryReservation(active.reservationId)
       if (active.packingInventoryClean && !this.db.getRecoveryTask?.(this.botId)) {
         try {
@@ -2652,8 +2653,9 @@ class CloudStoreService {
     await this.flushResidual()
     if (this.isActiveCancelled()) return { status: 'cancelled', delivered: [], missing: [] }
 
-    const plan = await this.refineWithdrawPlanForRequest(player, storageOwner, requests, trace)
-    if (this.isActiveCancelled()) return { status: 'cancelled', delivered: [], missing: [] }
+    const reservationId = `${this.botId}:${this.active?.taskId || Date.now()}`
+    const plan = await this.planAndReserveWithdraw(player, storageOwner, requests, reservationId, trace)
+    if (!plan || this.isActiveCancelled()) return { status: 'cancelled', delivered: [], missing: [] }
     traceEvent(trace, 'plan', 'plan_result', {
       notices: plan.notices,
       allocations: plan.allocations.map(item => ({
@@ -2693,10 +2695,6 @@ class CloudStoreService {
       return withShortagePlan({ status: 'empty_plan', delivered: [], missing: [] })
     }
 
-    const reservationId = `${this.botId}:${this.active?.taskId || Date.now()}`
-    this.assertWithdrawSourceAvailability(plan, player, storageOwner, requests)
-    this.db.reserveInventory(reservationId, plan.allocations)
-    if (this.active) this.active.reservationId = reservationId
     traceEvent(trace, 'plan', 'reserve_inventory', { reservationId })
 
     // Reservations are already reflected by CraftLedger's available-item
@@ -2753,6 +2751,7 @@ class CloudStoreService {
       if (!replacements.size) throw error
       const updatedRequests = requests.map(request => replacements.has(request.itemKey)
         ? { ...request, itemKey: replacements.get(request.itemKey) } : request)
+      this.warehouse.withdrawSourceReservations?.release(this.warehouse.leaseOwner)
       this.db.releaseInventoryReservation(reservationId)
       if (this.active) this.active.reservationId = ''
       this.db.clearRecoveryTask(this.botId)
@@ -2936,6 +2935,9 @@ class CloudStoreService {
         }
         throw error
       }
+      const sourceReservations = this.warehouse.withdrawSourceReservations
+      sourceReservations?.release(this.warehouse.leaseOwner, batch)
+      if (physical.replacementSources?.length) sourceReservations?.release(this.warehouse.leaseOwner, physical.replacementSources)
       traceEvent(trace, 'batch', 'batch_physical_result', {
         batchId,
         withdrawn: (physical.withdrawn || []).map(item => ({ name: item.displayName || item.itemId, amount: item.amount })),
@@ -3125,7 +3127,10 @@ class CloudStoreService {
       let physical
       let transferError = null
       try {
-        physical = await this.warehouse.withdrawAllocations(batch, { multiItemWithdraw: context.multiItemWithdraw === true })
+        physical = await this.warehouse.withdrawAllocations(batch, {
+          multiItemWithdraw: context.multiItemWithdraw === true,
+          canReplaceWithdrawSources: () => !this.isActiveCancelled()
+        })
       } catch (error) {
         if (!error?.uncertainTransfer || error?.recoveryRequired || error?.withdrawalUnresolved) throw error
         if (error.windowConfirmation) await this.warehouse.reconcilePendingSlotLedger()
@@ -5159,7 +5164,11 @@ class CloudStoreService {
         this.warehouse.resolveContainerApproach(chest, { fromPosition, budget: approachBudget, geometryCache, trace: false }))
       return directedApproaches.get(key)
     }
-    const slotsFor = (ownerUuid, key) => read('slots', `${ownerUuid}|${key}`, () => this.db.listSlotsForItemKey(key, ownerUuid))
+    const slotsFor = (ownerUuid, key) => read('slots', `${ownerUuid}|${key}`, () => {
+      const rows = this.db.listSlotsForItemKey(key, ownerUuid)
+      const unclaimed = this.warehouse.withdrawSourceReservations?.unclaimedRows(rows) || rows
+      return unclaimed.filter(row => !this.warehouse.isSlotLeasedByOther?.(row.chestId, row.slot))
+    })
     const add = (job, row, kind, key, capacity, perBox = 1) => {
       const resource = `${job.owner.uuid}\u0000${key}`
       budgets.set(resource, Math.max(budgets.get(resource) || 0, capacity))
@@ -5477,7 +5486,11 @@ class CloudStoreService {
       }
       if (changed) {
         traceEvent(trace, 'plan', 'source_snapshot_changed', { attempt: attempt + 1, decision: '开桶落脚点探测期间库存变化，重新收集所有指纹再规划' })
-        if (attempt === 1) throw new Error('货源规划期间库存持续变化，已停止，未取出任何物品。')
+        if (attempt === 1) {
+          const error = new Error('货源规划期间库存持续变化，已停止，未取出任何物品。')
+          error.code = 'WITHDRAW_SOURCE_CHANGED'
+          throw error
+        }
         continue
       }
       // Geometry failures are NOT stock shortages. Refuse before reservation
@@ -5516,12 +5529,37 @@ class CloudStoreService {
     throw new Error('无法确认取货货源，已停止，未取出任何物品。')
   }
 
+  async planAndReserveWithdraw (player, storageOwner, requests, reservationId, trace) {
+    const maxAttempts = Math.max(2, this.taskPool?.workers?.size || 4)
+    for (let attempt = 1; ; attempt++) {
+      let plan
+      try {
+        plan = await this.refineWithdrawPlanForRequest(player, storageOwner, requests, trace)
+        if (this.isActiveCancelled()) return null
+        if (!plan.allocations.length) return plan
+        this.assertWithdrawSourceAvailability(plan, player, storageOwner, requests)
+      } catch (error) {
+        if (error.code !== 'WITHDRAW_SOURCE_CHANGED' || attempt >= maxAttempts) throw error
+        continue
+      }
+      // Publish stock and slot claims in the same turn, before another order can plan.
+      this.db.reserveInventory(reservationId, plan.allocations)
+      if (this.active) this.active.reservationId = reservationId
+      this.warehouse.withdrawSourceReservations?.reserve(this.warehouse.leaseOwner, plan.allocations)
+      return plan
+    }
+  }
+
   assertWithdrawSourceAvailability (plan, player, storageOwner, requests) {
     if (!plan.sourceSnapshot) return
     // Called synchronously immediately before reserveInventory. The caller
     // must not insert an await between this check and the DB reservation.
     const current = this.collectWithdrawSourceContext(player, storageOwner, requests, { snapshotOnly: true })
-    if (current.signature !== plan.sourceSnapshot) throw new Error('取货固定货源已变化，已停止，未取出任何物品。')
+    if (current.signature !== plan.sourceSnapshot) {
+      const error = new Error('取货固定货源已变化，已停止，未取出任何物品。')
+      error.code = 'WITHDRAW_SOURCE_CHANGED'
+      throw error
+    }
   }
 
   buildWithdrawPlan (ownerUuid, requests, ownerLabel = '你当前') {

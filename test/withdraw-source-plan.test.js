@@ -588,3 +588,85 @@ test('coverage gap still distinguishes unknown geometry from unreachable sources
     { itemKey: 'dirt', itemId: 'minecraft:dirt', amount: 8 }
   ]), /没有可达的固定货源/)
 })
+
+test('four concurrent 64-box orders reserve distinct slots across both delivery batches', async () => {
+  const { WithdrawSourceReservations } = require('../src/withdrawSourceReservations')
+  const reservations = new WithdrawSourceReservations()
+  const item = { itemKey: 'empty-box', itemId: 'minecraft:shulker_box', displayName: '潜影盒' }
+  const rows = Array.from({ length: 256 }, (_, i) => slot(item.itemKey, `barrel-${Math.floor(i / 27)}`, Math.floor(i / 27) + 1, 1, i % 27))
+  const bots = Array.from({ length: 4 }, (_, i) => {
+    const data = fixture({ loose: [{ ...item, amount: 256 }], slots: rows })
+    const warehouse = data.service.warehouse
+    warehouse.withdrawSourceReservations = reservations
+    warehouse.leaseOwner = { id: i }
+    warehouse.prepareContainerApproach = async (_source, { approach }) => approach
+    return data
+  })
+  const plans = await Promise.all(bots.map(({ service, player, owner }, i) =>
+    service.planAndReserveWithdraw(player, owner, [{ ...item, amount: 64 }], `order-${i}`)))
+  const claimed = new Set()
+  for (const [i, plan] of plans.entries()) {
+    const batches = bots[i].service.splitAllocationsIntoInventoryBatches(plan.allocations)
+    assert.deepEqual(batches.map(batch => batch.reduce((sum, item) => sum + item.amount, 0)), [36, 28])
+    for (const part of batches.flat()) {
+      for (const source of part.sourcePlan.sources) {
+        for (const row of source.slots) {
+          const key = `${source.chestId}:${row.slot}`
+          assert.equal(claimed.has(key), false, `slot assigned twice: ${key}`)
+          claimed.add(key)
+        }
+      }
+    }
+  }
+  assert.equal(claimed.size, 256)
+
+  const firstWarehouse = bots[0].service.warehouse
+  const [firstBatch] = bots[0].service.splitAllocationsIntoInventoryBatches(plans[0].allocations)
+  reservations.release(firstWarehouse.leaseOwner, firstBatch)
+  assert.equal(reservations.unclaimedRows(rows).length, 36)
+  reservations.release(firstWarehouse.leaseOwner)
+  assert.equal(reservations.unclaimedRows(rows).length, 64)
+})
+
+test('slot claims share stack capacity and a rejected inventory reservation leaves no claim', async () => {
+  const { WithdrawSourceReservations } = require('../src/withdrawSourceReservations')
+  const reservations = new WithdrawSourceReservations()
+  const data = fixture({ loose: [{ itemKey: 'stone', itemId: 'minecraft:stone', amount: 64 }],
+    slots: [slot('stone', 'shared', 1, 64)] })
+  data.service.warehouse.withdrawSourceReservations = reservations
+  data.service.warehouse.leaseOwner = { id: 'primary' }
+  const request = [{ ...data.item, amount: 20 }]
+  data.service.db.reserveInventory = () => { throw new Error('stock reserved by another task') }
+  await assert.rejects(data.service.planAndReserveWithdraw(data.player, data.owner, request, 'first'), /stock reserved/)
+  assert.equal(reservations.unclaimedRows(data.slots)[0].amount, 64)
+  data.service.db.reserveInventory = () => {}
+  await data.service.planAndReserveWithdraw(data.player, data.owner, request, 'second')
+  assert.equal(reservations.unclaimedRows(data.slots)[0].amount, 44)
+  assert.equal(reservations.reservedByOther('shared', 0, data.service.warehouse.leaseOwner), 0)
+  assert.equal(reservations.reservedByOther('shared', 0, {}), 20)
+})
+
+test('confirmed shortfalls reserve only alternate unclaimed slots for the same item owner', () => {
+  const Warehouse = require('../src/warehouse')
+  const { WithdrawSourceReservations } = require('../src/withdrawSourceReservations')
+  const warehouse = Object.create(Warehouse.prototype)
+  warehouse.bot = { entity: { position: { x: 0, y: 0, z: 0 } } }
+  warehouse.warehouseState = {}
+  warehouse.withdrawSourceReservations = new WithdrawSourceReservations()
+  const rows = [slot('stone', 'old', 1, 20), slot('stone', 'new', 2, 6), slot('stone', 'new', 2, 2, 1)]
+  warehouse.db = { listSlotsForItemKey: (key, owner) => {
+    assert.equal(key, 'stone')
+    assert.equal(owner, 'owner')
+    return rows
+  } }
+  warehouse.isSlotLeasedByOther = () => false
+  warehouse.orderChestGroupsForWithdrawal = groups => groups.map(group => ({ ...group, approach: { status: 'ready' } }))
+  warehouse.withdrawSourceReservations.reserve({}, [{ sourcePlan: { sources: [{ chestId: 'new', slots: [{ slot: 0, count: 4 }] }] } }])
+  const job = { remaining: 4, confirmedSourceShortfall: true, exhausted: true,
+    allocation: { ownerUuid: 'owner', itemKey: 'stone', sourcePlan: { sources: [{ chestId: 'old' }] } } }
+  const replacements = warehouse.reserveReplacementWithdrawSources([job, { remaining: 9 }], new Set(['old']))
+  assert.equal(replacements.length, 1)
+  assert.deepEqual(replacements[0].sourcePlan.sources[0].slots, [{ slot: 0, count: 2 }, { slot: 1, count: 2 }])
+  assert.equal(job.exhausted, false)
+  assert.equal(warehouse.withdrawSourceReservations.reservedByOther('new', 0, warehouse.leaseOwner), 4)
+})
