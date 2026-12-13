@@ -2,6 +2,7 @@
 
 const { randomUUID } = require('node:crypto')
 const { craftReconciliationKeys } = require('./snapshots')
+const { itemLabel, stationName } = require('./messages')
 const CraftLedger = require('./ledger')
 const { isPlainCraftInput } = require('./ingredients')
 const { planToCraftCommand } = require('./index')
@@ -272,19 +273,19 @@ class CraftController {
     const parts = []
     const backpack = this.inventory()
     if (backpack.length) {
-      parts.push(`背包 ${backpack.map(item => `${item.displayName || item.itemId}×${item.amount}`).join('、')}`)
+      parts.push(`背包 ${backpack.map(item => `${itemLabel(this.catalog, item)}×${item.amount}`).join('、')}`)
     }
-    if (this.bot.currentWindow) parts.push(`窗口 type=${this.bot.currentWindow.type || 'unknown'}`)
+    if (this.bot.currentWindow) parts.push(`窗口 ${stationName(this.bot.currentWindow.type)}`)
     if (this.bot.inventory.selectedItem) {
       const cursor = this.catalog.fromPrismarineItem(this.bot.inventory.selectedItem)
-      parts.push(`光标 ${cursor.displayName || cursor.itemId}`)
+      parts.push(`光标 ${itemLabel(this.catalog, cursor)}`)
     }
     const grid = this.bot.inventory.slots?.slice(0, 5)
     if (Array.isArray(grid)) {
       for (const [slot, value] of grid.entries()) {
         if (!value) continue
         const item = this.catalog.fromPrismarineItem(value)
-        parts.push(`合成格${slot} ${item.displayName || item.itemId}×${value.count}`)
+        parts.push(`合成格${slot} ${itemLabel(this.catalog, item)}×${value.count}`)
       }
     }
     return parts.join('；') || '未知残留'
@@ -306,7 +307,7 @@ class CraftController {
     if (!selectedItem) return
     const cursor = this.catalog.fromPrismarineItem(selectedItem)
     const slots = this.bot.inventory.slots
-    if (!Array.isArray(slots)) throw new Error(`无法自愈光标残留：${cursor.displayName || cursor.itemId}（背包槽位数据不可用）。`)
+    if (!Array.isArray(slots)) throw new Error(`无法自愈光标残留：${itemLabel(this.catalog, cursor)}（背包槽位数据不可用）。`)
     let target = -1
     for (let slot = 9; slot < 45; slot++) {
       const value = slots[slot]
@@ -318,7 +319,7 @@ class CraftController {
       }
     }
     if (target < 0) {
-      const error = new Error(`无法自愈光标残留：${cursor.displayName || cursor.itemId}（背包没有可合并或空置的槽位）。`)
+      const error = new Error(`无法自愈光标残留：${itemLabel(this.catalog, cursor)}（背包没有可合并或空置的槽位）。`)
       error.cursorParkingBlocked = true
       throw error
     }
@@ -410,12 +411,12 @@ class CraftController {
         if (row.withdrawMode === 'shulker_extract') {
           const perBox = Number(row.sourceContainedAmountPerBox)
           if (!Number.isSafeInteger(perBox) || perBox <= 0) {
-            throw new Error(`潜影盒内容数量无效：${row.sourceShulkerItemKey || row.itemKey}`)
+            throw new Error(`潜影盒内容数量无效：${itemLabel(this.catalog, row.sourceShulkerItemId || row.sourceShulkerItemKey || row.itemId || row.itemKey)}`)
           }
           const sourceBoxCount = Math.ceil(amount / perBox)
           if (Number.isSafeInteger(row.sourceBoxesAvailable) &&
               sourceBoxCount > Number(row.sourceBoxesAvailable)) {
-            throw new Error(`潜影盒源盒数量不足：${row.sourceShulkerItemKey || row.itemKey}`)
+            throw new Error(`潜影盒源盒数量不足：${itemLabel(this.catalog, row.sourceShulkerItemId || row.sourceShulkerItemKey || row.itemId || row.itemKey)}`)
           }
           allocation.sourceBoxCount = sourceBoxCount
           allocation.reservationItemKey = row.sourceShulkerItemKey
@@ -425,7 +426,7 @@ class CraftController {
         row.amount -= amount
         remaining -= amount
       }
-      if (remaining) throw new Error(`仓库原料不足或已被预留：${use.name} ×${remaining}`)
+      if (remaining) throw new Error(`仓库原料不足或已被预留：${itemLabel(this.catalog, use.name)} ×${remaining}`)
     }
     return mergeAllocations(allocations)
   }
@@ -477,7 +478,7 @@ class CraftController {
     const available = this.availableItems(operation.owner.uuid)
     for (const use of needs) {
       const shortage = use.quantity - available.reduce((sum, row) => sum + (row.itemId === 'minecraft:' + use.name ? row.amount : 0), 0)
-      if (shortage > 0) this.stopReturnedCraft(operation, `已核实回仓，排除自定义物品后缺普通原料 ${use.name} ×${shortage}，请补货。`)
+      if (shortage > 0) this.stopReturnedCraft(operation, `已核实回仓，排除自定义物品后缺普通原料 ${itemLabel(this.catalog, use.name)} ×${shortage}，请补货。`)
     }
     const replacements = this.allocate(needs, available)
     operation = this.ledger.replaceCraftInputs(operation.id, released, replacements)
@@ -547,7 +548,7 @@ class CraftController {
             [{ name: use.name, quantity: remaining }],
             this.unusedReservedRows(current)
           )[0]
-          if (!allocation) throw new Error(`仓库原料不足或已被预留：${use.name} ×${remaining}`)
+          if (!allocation) throw new Error(`仓库原料不足或已被预留：${itemLabel(this.catalog, use.name)} ×${remaining}`)
           const result = await withdraw([allocation])
           remaining -= allocation.amount
           blocked = (result.missing || []).some(item => Number(item.amount || 0) > 0)
@@ -813,11 +814,11 @@ class CraftController {
           const available = sourceRows.reduce((sum, row) =>
             row.itemId === 'minecraft:' + input.name && isPlainCraftInput(row) ? sum + row.amount : sum, 0)
           if (available < input.quantity) {
-            throw new Error(`合成 ${step.result.name} 原料不足：本步至少需要 ${input.name} ×${input.quantity}，当前可用 ${available}。`)
+            throw new Error(`合成 ${itemLabel(this.catalog, step.result.name)} 原料不足：本步至少需要 ${itemLabel(this.catalog, input.name)} ×${input.quantity}，当前可用 ${available}。`)
           }
         }
       }
-      throw new Error('无法在保留 1 个保险槽位时装入单次合成材料和产物。')
+    throw new Error('无法在保留 1 个保险槽位时装入单次合成材料和产物。')
     }
     return budget.triggers
   }
@@ -1068,7 +1069,7 @@ class CraftController {
     } catch (error) {
       if (settleOnInterruption) {
         this.active = null
-        const settlement = await this.settleInterrupted({ reason: error.message, cancelled: abort.signal.aborted })
+        const settlement = await this.settleInterrupted({ reason: error.playerMessage || error.message, cancelled: abort.signal.aborted })
         if (settlement.status === 'aborted') {
           error.message += `；合成已判失败并释放预留，实物待核对：${settlement.message}`
         }
@@ -1156,7 +1157,7 @@ class CraftController {
         })
         this.assertCleanInventory()
         if (operation.data.rejectedResult?.count >= 3) {
-          this.stopReturnedCraft(operation, `配方 ${plan.craftSteps[start.stepIndex]?.result.name} 连续 3 次未得到预期产物，已核实原料未消耗并回仓，停止重试。`)
+          this.stopReturnedCraft(operation, `配方 ${itemLabel(this.catalog, plan.craftSteps[start.stepIndex]?.result?.name)} 连续 3 次未得到预期产物，已核实原料未消耗并回仓，停止重试。`)
         }
         await this.measurePhase('home', { operationId: id, resumed: true }, () => this.warehouse.goHomeIfAway())
         for (let index = start.stepIndex; index < plan.craftSteps.length; index++) {
@@ -1477,7 +1478,7 @@ class CraftController {
       const physical = physicalByKey.get(itemKey)
       const amount = Number(physical?.amount || 0) + Number(current?.amount || 0) - Number(baselineLedgerItem?.amount || 0)
       if (!Number.isSafeInteger(amount) || amount < 0) {
-        throw new Error(`恢复差异结算无法安全校正起始账本：${itemKey}；恢复记录仍保留。`)
+        throw new Error(`恢复差异结算无法安全校正起始账本：${itemLabel(this.catalog, itemKey)}；恢复记录仍保留。`)
       }
       if (amount > 0) adjusted.push({ ...(physical || current || baselineLedgerItem), amount })
     }
@@ -1833,7 +1834,7 @@ class CraftController {
         })
       }
       operation = this.ledger.checkpoint(operation.id, 'ready', { ...operation.data, held: [], pending: null, physicalTotals: actual })
-      this.ledger.finish(operation.id, 'failed', 'interrupted craft safely returned; request may be submitted again')
+      this.ledger.finish(operation.id, 'failed', '中断的合成已安全回仓，可以重新提交。')
     })
     this.debug('controller.recovery_reconciled', {
       operationId: operation.id,

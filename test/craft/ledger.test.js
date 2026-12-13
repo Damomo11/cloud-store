@@ -6,11 +6,13 @@ const path = require('node:path')
 const StoreDb = require('../../src/db')
 const CraftLedger = require('../../src/craft/ledger')
 const { CraftController } = require('../../src/craft/controller')
+const ItemCatalog = require('../../src/itemCatalog')
 const { isPlainCraftInput } = require('../../src/craft/ingredients')
 const Service = require('../../src/service')
 const { DEFAULT_CONFIG } = require('../../src/config')
 
 const owner = { uuid: 'alice', username: 'Alice', scope: 'personal', vaultName: '' }
+const catalog = new ItemCatalog(DEFAULT_CONFIG.server.version, {}, DEFAULT_CONFIG.language)
 const plank = { itemKey: 'oak|plain', itemId: 'minecraft:oak_planks', displayName: '橡木木板', nbtJson: '', metaJson: '' }
 const named = { ...plank, itemKey: 'oak|named', nbtJson: '{"name":"souvenir"}' }
 const stick = { itemKey: 'stick|plain', itemId: 'minecraft:stick', displayName: '木棍', nbtJson: '', metaJson: '' }
@@ -87,7 +89,7 @@ test('held-only checkpoints retain the ledger paired with the physical baseline 
 })
 
 function controllerFor (ledger) {
-  return Object.assign(Object.create(CraftController.prototype), { ledger, assertCleanInventory () {} })
+  return Object.assign(Object.create(CraftController.prototype), { ledger, catalog, assertCleanInventory () {} })
 }
 
 test('vanilla ID aliases never supply a recipe in service previews, split planning or mixed source boxes', () => {
@@ -131,7 +133,7 @@ test('lack of ordinary equivalents after return closes only the original reserva
     f.ledger.begin(input({ id: 'craft:other', botId: 'busy', allocations: [qty(plank, 8)] }))
     const op = f.ledger.begin(input({ allocations: [qty(named, 3)] }))
     const step = { inputs: [{ names: ['oak_planks'], count: 1 }] }
-    assert.throws(() => controllerFor(f.ledger).inputsForStep(op, step, 3), /缺普通原料 oak_planks ×3/)
+    assert.throws(() => controllerFor(f.ledger).inputsForStep(op, step, 3), /缺普通原料 橡木木板 ×3/)
     assert.equal(f.ledger.get(op.id).state, 'failed')
     assert.deepEqual(f.ledger.listCraftReservations(op.id), [])
     assert.equal(f.ledger.listCraftReservations('craft:other')[0].amount, 8)

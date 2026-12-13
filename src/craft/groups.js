@@ -1,6 +1,7 @@
 'use strict'
 
 const { randomUUID } = require('node:crypto')
+const { itemLabel, localizeCraftMessage } = require('./messages')
 
 function splitQuantities (quantity, yieldCount, workers, threshold) {
   if (quantity < threshold || workers < 2) return []
@@ -82,9 +83,10 @@ function reportGroups (service) {
     MAX(p.message) AS message FROM craft_groups g JOIN craft_parts p ON p.group_id=g.id
     WHERE g.settled=1 AND g.announced=0 AND g.receiver=? GROUP BY g.id`).all(service.botId)
   for (const group of groups) {
-    const label = service.catalog.getDisplayName(group.item) + ' ×' + group.quantity
+    const label = itemLabel(service.catalog, group.item) + ' ×' + group.quantity
+    const detail = group.message ? localizeCraftMessage(service.catalog, group.message) : ''
     const notice = group.failed || group.deliverable < group.quantity
-      ? '合成失败：' + label + '，分单已结束，已核实可交付 ' + group.deliverable + '。' + group.message
+      ? '合成失败：' + label + '，分单已结束，已核实可交付 ' + group.deliverable + '。' + detail
       : '合成完成：' + label + '，所有分单均已回原云仓并记账。本单实际新增 ' + group.produced + '。'
     service.msg(group.actor, notice)
     sql.prepare('UPDATE craft_groups SET announced=1 WHERE id=?').run(group.id)
@@ -109,7 +111,7 @@ function dispatchGroups (service) {
       onCancelled: reason => { if (reason !== 'hot-reload') failQueuedPart(service.db, row.id, String(reason)) }
     }).catch(error => {
       // The controller settles started parts. An interruption before the journal exists must settle the queued part here.
-      if (!pool.reloadStopping) failQueuedPart(service.db, row.id, error.message)
+      if (!pool.reloadStopping) failQueuedPart(service.db, row.id, localizeCraftMessage(service.catalog, error))
     }).finally(() => {
       pool.scheduledCraftParts.delete(row.id)
       if (service.ready && !service.connectionInvalidated) reportGroups(service)

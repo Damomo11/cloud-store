@@ -205,10 +205,12 @@ test('craft rejection explains the exact stock-only gaps', () => {
           name: 'slime_ball', quantity: 1,
           reason: '硬排除：怪物掉落/水生生物产物（slime_ball）一期不获取'
         }],
-        collectGaps: []
+        collectGaps: [{ name: 'minecraft:oak_planks', qty: 4 }]
       }
-    }, { itemName: '粘性活塞' })
-    assert.match(message, /slime_ball/)
+    }, '粘性活塞')
+    assert.match(message, /黏液球 ×1/)
+    assert.match(message, /橡木木板 ×4/)
+    assert.doesNotMatch(message, /slime_ball|oak_planks|minecraft:/)
     assert.match(message, /云仓/)
     assert.match(message, /不会自动采集/)
   } finally {
@@ -277,6 +279,19 @@ test('runCraftCommand reports success only after the warehouse controller settle
   }
 })
 
+test('runCraftCommand localizes a raw target id in the completion reply', async () => {
+  const fixture = createFixture()
+  try {
+    fixture.service.craftController = { run: async () => ({ status: 'complete', target: { name: 'minecraft:oak_planks', quantity: 4 } }) }
+    await fixture.service.runCraftCommand({ player: 'Alice', owner: { uuid: 'uuid-alice' }, target: { name: 'minecraft:oak_planks', quantity: 4 } })
+    const last = fixture.sent[fixture.sent.length - 1].text
+    assert.equal(last, '合成完成：橡木木板 ×4，产物与余料已回云仓并记账。')
+    assert.doesNotMatch(last, /minecraft:/)
+  } finally {
+    fixture.close()
+  }
+})
+
 test('runCraftCommand writes detailed craft lifecycle events through the gated service logger', async () => {
   const fixture = createFixture()
   try {
@@ -319,7 +334,7 @@ test('craft failure replies through the receiving bot after dispatch to another 
   try { await sender.tasks[0].run(worker.service) } catch (error) { failure = error }
   assert.ok(failure)
   worker.service.handleCommandError('Alice', failure)
-  assert.equal(sender.sent.at(-1).text, '操作失败：crafting table window did not open')
+  assert.equal(sender.sent.at(-1).text, '操作失败：工作台窗口未能打开。')
   assert.equal(worker.sent.length, 0)
   assert.equal(worker.service.active, null)
 })

@@ -5,6 +5,7 @@ const assert = require('node:assert/strict')
 const { RecipeGraph } = require('../../src/craft/preparation/RecipeGraph')
 const { CraftPlanner } = require('../../src/craft/preparation/CraftPlanner')
 const { planToCraftCommand } = require('../../src/craft/index')
+const { DEFAULT_CONFIG } = require('../../src/config')
 
 const config = { server: { version: '1.21.11' } }
 const plan = (item, quantity, available, options = {}) =>
@@ -36,7 +37,7 @@ test('Trier bookshelf order keeps intermediate slab crafts ahead of the consumer
   assert.equal(stock.chiseled_bookshelf, 1270)
   const { CraftController } = require('../../src/craft/controller')
   const ItemCatalog = require('../../src/itemCatalog')
-  const catalog = new ItemCatalog(require('../../src/config').DEFAULT_CONFIG.server.version, {}, {})
+  const catalog = new ItemCatalog(DEFAULT_CONFIG.server.version, {}, DEFAULT_CONFIG.language)
   const rows = Object.entries(available).map(([name, amount]) => ({ ...catalog.fromItemIdAmount('minecraft:' + name, amount), amount }))
   const controller = Object.assign(Object.create(CraftController.prototype), {
     catalog, db: { getOwnerBalances: () => rows }, ledger: { getCraftAvailableRows: () => rows }
@@ -44,7 +45,7 @@ test('Trier bookshelf order keeps intermediate slab crafts ahead of the consumer
   controller.checkQuota({ uuid: 'alice' }, result.plan)
   const bookshelf = result.plan.craftSteps.find(step => step.inputs.some(input => input.names[0] === 'warped_slab'))
   const missingSlabs = rows.filter(row => row.itemId !== 'minecraft:warped_slab')
-  assert.throws(() => controller.maxTriggersPerBatch(bookshelf, missingSlabs, 1), /原料不足.*warped_slab ×3.*当前可用 0/)
+  assert.throws(() => controller.maxTriggersPerBatch(bookshelf, missingSlabs, 1), /原料不足.*诡异木台阶 ×3.*当前可用 0/)
 })
 
 test('a chest is planned from 4 oak and 4 spruce planks', () => {

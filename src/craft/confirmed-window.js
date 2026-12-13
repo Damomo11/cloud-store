@@ -47,6 +47,7 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
     barrel_withdraw: '木桶取货', shulker_take: '取源潜影盒', quick_shulker: '潜影盒取货'
   }[contextLabel]
   const failure = (message, detail) => Object.assign(new Error(contextName ? `${contextName}：${detail}` : message),
+    { playerMessage: detail, originalMessage: message },
     options.markRecoveryRequired === false ? { uncertainTransfer: true } : { recoveryRequired: true })
   const debug = (event, details) => {
     try { emitDebug(event, typeof details === 'function' ? details() : details) } catch { /* Logging cannot affect window confirmation. */ }
@@ -383,7 +384,7 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
         // sent click through its response/timeout before a recovery close.
         if (!options.allowPacking) check()
         if (resyncError) throw failure(`cannot request a fresh craft window snapshot: ${resyncError.message}`, '无法请求新的服务端窗口快照。')
-        if (decodeError) throw failure(`cannot decode confirmed craft window: ${decodeError.message}`, '无法读取服务端窗口快照。')
+        if (decodeError) throw failure(`cannot decode confirmed craft window: ${decodeError.message}`, '无法读取服务端窗口快照；服务端返回的数据格式不完整。')
         if (contextName && closedByServer && !confirmed) throw failure('craft window closed before server confirmation', '服务端在确认转移前关闭了窗口。')
         if (Date.now() >= expires) {
           debug('executor.window_confirmation_timeout', diagnostics)
