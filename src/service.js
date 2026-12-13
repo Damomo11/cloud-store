@@ -5,6 +5,7 @@ const { startTrace, traceEvent, traceSummary, traceStandalone, shortKey } = requ
 const { runHotReload } = require('./hotReload')
 const { planShortages, normalizeItemId } = require('./shortagePlanner')
 const { isPlainCraftInput } = require('./craft/ingredients')
+const { itemLabel, localizeCraftMessage, formatPlanGap } = require('./craft/messages')
 const { findWithdrawPinyinItems } = require('./withdrawPinyin')
 const { planWithdrawSources, takeSourcePlan } = require('./withdrawSourcePlan')
 const { ServuxClient, getEarlyPayloadLog, buildRegisterPacket } = require('./servux')
@@ -70,9 +71,9 @@ function craftDeliveryNote (result) {
     : ''
 }
 
-function craftSettlementNotice (result) {
+function craftSettlementNotice (result, catalog) {
   if (result.status === 'empty') return '没有待结算的合成任务。'
-  if (result.status === 'aborted') return `中断的合成已判失败并释放预留，实物待核对：${result.message}`
+  if (result.status === 'aborted') return `中断的合成已判失败并释放预留，实物待核对：${localizeCraftMessage(catalog, result.message)}`
   return `中断的合成已判失败，物品已核对并回仓。${result.diffRegistered ? '差异已登记库存异常，请在 Web 管理页复核。' : ''}`
 }
 
@@ -1510,7 +1511,7 @@ class CloudStoreService {
         ? `给 ${context.targetUsername} 修装备失败：${error.message}`
         : `给 ${context.targetUsername} 的取货失败：${error.message}`)
     } else if (typeof error?.craftNotify === 'function') {
-      error.craftNotify(`操作失败：${error.message}`)
+      error.craftNotify(`操作失败：${localizeCraftMessage(this.catalog, error)}`)
     } else {
       this.msg(username, `操作失败：${error.message}`)
     }
@@ -3340,6 +3341,7 @@ class CloudStoreService {
     const alias = this.resolveByAliasChain(parsed.itemName, player.uuid)
     if (alias.layer === 'disabled') throw new Error('该物品别名已停用。')
     const resolved = this.catalog.resolveName(alias.item?.itemId || parsed.itemName)
+    const targetLabel = itemLabel(this.catalog, resolved.itemId || resolved.name || parsed.itemName)
     const planned = require('./craft').planToCraftCommand({
       item: resolved.name, quantity: parsed.quantity,
       available: this.availableCraftStock(owner.uuid), config: this.config, forceCraft: true, allowMixedPlanks: true, bot: this.bot
@@ -3350,7 +3352,7 @@ class CloudStoreService {
         reason: planned.reason || 'unknown',
         ...this.summarizeCraftPlanRejection(planned.plan)
       })
-      this.msg(username, this.describeCraftRejection(planned, parsed))
+      this.msg(username, this.describeCraftRejection(planned, targetLabel))
       return
     }
     this.debugCraft('service.plan_ready', {
@@ -3373,11 +3375,11 @@ class CloudStoreService {
     }
     const group = require('./craft/groups').createGroup(this, request, planned)
     if (group) {
-      this.msg(username, '合成请求已提交：' + parsed.itemName + ' ×' + parsed.quantity + '，已拆为 ' + group.count + ' 个分单并预留原料，全部回仓后统一通知。')
+      this.msg(username, '合成请求已提交：' + targetLabel + ' ×' + parsed.quantity + '，已拆为 ' + group.count + ' 个分单并预留原料，全部回仓后统一通知。')
       require('./craft/groups').dispatchGroups(this)
       return
     }
-    this.msg(username, '合成请求已提交：' + parsed.itemName + ' ×' + parsed.quantity + '；开工时重新核对库存。')
+    this.msg(username, '合成请求已提交：' + targetLabel + ' ×' + parsed.quantity + '；开工时重新核对库存。')
     if (this.taskPool?.craftCapacity?.() === 0) this.msg(username, '合成正在排队，等待可用的合成机器人。')
     await this.enqueueTask(username, 'craft', worker => worker.runCraftCommand(request))
   }
@@ -3417,13 +3419,13 @@ class CloudStoreService {
     return available
   }
 
-  describeCraftRejection (planned, parsed) {
+  describeCraftRejection (planned, targetLabel) {
     const details = this.formatCraftPlanRejection(planned.plan)
     if (planned.reason === 'needs_collection') {
-      return '仓库内原料不足，无法合成 ' + parsed.itemName + details + '（只使用已登记的散装库存和可定位潜影盒内容，不会自动采集）。'
+      return '仓库内原料不足，无法合成 ' + targetLabel + details + '（只使用已登记的散装库存和可定位潜影盒内容，不会自动采集）。'
     }
-    if (planned.reason === 'already_in_warehouse') return '仓库里已有足够 ' + parsed.itemName + '，无需合成。'
-    return '无法合成 ' + parsed.itemName + '：配方不可达、原料不足或合成配置无效' + details + '（只使用已登记的散装库存和可定位潜影盒内容，不会自动采集）。'
+    if (planned.reason === 'already_in_warehouse') return '仓库里已有足够 ' + targetLabel + '，无需合成。'
+    return '无法合成 ' + targetLabel + '：配方不可达、原料不足或合成配置无效' + details + '（只使用已登记的散装库存和可定位潜影盒内容，不会自动采集）。'
   }
 
   summarizeCraftPlanRejection (plan) {
@@ -3449,10 +3451,10 @@ class CloudStoreService {
     const { unreachable, collectGaps } = this.summarizeCraftPlanRejection(plan)
     const parts = []
     if (unreachable.length) {
-      parts.push('；云仓不可达材料：' + unreachable.map(row => `${row.name}×${row.quantity}`).join('、'))
+      parts.push('；云仓不可达材料：' + unreachable.map(row => formatPlanGap(this.catalog, row)).join('、'))
     }
     if (collectGaps.length) {
-      parts.push('；云仓缺少：' + collectGaps.map(row => `${row.name}×${row.quantity}`).join('、'))
+      parts.push('；云仓缺少：' + collectGaps.map(row => formatPlanGap(this.catalog, row)).join('、'))
     }
     return parts.join('')
   }
@@ -3533,7 +3535,7 @@ class CloudStoreService {
         operationId: result.operationId || null,
         target: result.target || command.target
       })
-      if (result.status === 'complete') notify('合成完成：' + this.catalog.getDisplayName(command.target.name) + ' ×' + command.target.quantity + '，产物与余料已回云仓并记账。' + craftDeliveryNote(result))
+      if (result.status === 'complete') notify('合成完成：' + itemLabel(this.catalog, command.target.name) + ' ×' + command.target.quantity + '，产物与余料已回云仓并记账。' + craftDeliveryNote(result))
       else if (result.status === 'already_sufficient') notify('仓库里已有足够目标物品，无需继续合成。')
       return result
     } catch (error) {
@@ -3568,7 +3570,7 @@ class CloudStoreService {
       const canStart = !this.taskPool || Boolean(this.taskPool.eligibleWorkerForTask({ type: 'craft_recovery', stickyWorker }))
       const task = Promise.resolve(this.enqueueTask(username, 'craft_recovery', async worker => {
         const result = await worker.getCraftController().settleInterrupted()
-        this.msg(username, `机器人 ${botId}：${craftSettlementNotice(result)}`)
+        this.msg(username, `机器人 ${botId}：${craftSettlementNotice(result, this.catalog)}`)
         return result
       }, { stickyWorker }))
       if (canStart) outcomes.push(await task)
@@ -3663,7 +3665,7 @@ class CloudStoreService {
         this.taskPool?.dispatch()
         const target = recipient || admin
         if (result && result.status !== 'empty' && target && !pendingOp?.data?.groupPart) {
-          this.msg(target, `机器人 ${this.bot.username}：${craftSettlementNotice(result)}`)
+          this.msg(target, `机器人 ${this.bot.username}：${craftSettlementNotice(result, this.catalog)}`)
         }
       }
       return result
@@ -3674,7 +3676,7 @@ class CloudStoreService {
       const target = recipient || admin
       if (!error?.silent && target && this.craftAutoRecoveryLastError !== message && !this.getCraftController().ledger?.pending?.(this.botId)?.[0]?.data?.groupPart) {
         this.craftAutoRecoveryLastError = message
-        this.msg(target, `机器人 ${this.bot.username} 自动合成恢复暂未完成，将退避重试：${message}`)
+        this.msg(target, `机器人 ${this.bot.username} 自动合成恢复暂未完成，将退避重试：${localizeCraftMessage(this.catalog, message)}`)
       }
       return { status: 'retrying' }
     } finally {

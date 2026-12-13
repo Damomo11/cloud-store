@@ -46,9 +46,10 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
   })
   const snapshot = () => catalog.aggregatePrismarineItems(bot.inventory.items())
 
-  function error (message, recoveryRequired = false, cause) {
+  function error (message, recoveryRequired = false, cause, playerMessage = message) {
     const result = new Error(message, cause ? { cause } : undefined)
     result.recoveryRequired = recoveryRequired
+    result.playerMessage = playerMessage
     return result
   }
 
@@ -349,7 +350,8 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
       inventory: amountSummary(items.map(item => ({ ...catalog.fromPrismarineItem(item), count: item.count }))),
       candidates
     })
-    throw error('no standard recipe matches the concrete input ids, counts, result and table requirement')
+    throw error('no standard recipe matches the concrete input ids, counts, result and table requirement', false, undefined,
+      '没有匹配当前原料、数量和产物要求的原版配方。')
   }
 
   function proportionalCells (recipe) {
