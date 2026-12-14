@@ -15,43 +15,111 @@ function notifyTaskCancelled (task, reason) {
   }
 }
 
+async function waitForTurn (turn, signal) {
+  if (!signal) return turn
+  signal.throwIfAborted()
+  let detach
+  try {
+    return await new Promise((resolve, reject) => {
+      const onAbort = () => reject(signal.reason)
+      detach = () => signal.removeEventListener('abort', onAbort)
+      signal.addEventListener('abort', onAbort, { once: true })
+      turn.then(resolve, reject)
+    })
+  } finally {
+    detach?.()
+  }
+}
+
 class AsyncMutex {
   constructor () {
     this.tail = Promise.resolve()
   }
 
-  async run (fn, { signal } = {}) {
+  async acquire ({ signal } = {}) {
     signal?.throwIfAborted()
     const previous = this.tail
     let release
     this.tail = new Promise(resolve => { release = resolve })
-    let detach
     try {
-      if (signal) {
-        await new Promise((resolve, reject) => {
-          const onAbort = () => reject(signal.reason)
-          detach = () => signal.removeEventListener('abort', onAbort)
-          signal.addEventListener('abort', onAbort, { once: true })
-          previous.then(resolve, reject)
-          if (signal.aborted) onAbort()
-        })
-      } else await previous
+      await waitForTurn(previous, signal)
     } catch (error) {
       // Skip this waiter only after its predecessor drains. Releasing now
       // would let later callers run concurrently with the current lock owner.
       previous.then(release, release)
       throw error
-    } finally {
-      detach?.()
     }
+    if (!signal?.aborted) return release
+    release()
+    signal.throwIfAborted()
+  }
+
+  async run (fn, options) {
+    const release = await this.acquire(options)
     try {
-      signal?.throwIfAborted()
+      options?.signal?.throwIfAborted()
       return await fn()
     } finally {
       release()
     }
   }
 
+}
+
+class KeyedMutex {
+  constructor () {
+    this.keys = new Map()
+    this.sharedKeys = new Map()
+  }
+
+  async acquire (key, options) {
+    if (!this.keys.has(key)) this.keys.set(key, { mutex: new AsyncMutex(), users: 0 })
+    const entry = this.keys.get(key)
+    entry.users++
+    const leave = () => {
+      if (--entry.users === 0) this.keys.delete(key)
+    }
+    try {
+      const release = await entry.mutex.acquire(options)
+      return () => {
+        release()
+        leave()
+      }
+    } catch (error) {
+      leave()
+      throw error
+    }
+  }
+
+  async run (key, fn) {
+    const release = await this.acquire(key)
+    try { return await fn() } finally { release() }
+  }
+
+  // Several deposits can collect at the same player, while a withdrawal
+  // waits until every collector there has left.
+  async acquireShared (key, { signal } = {}) {
+    if (!this.sharedKeys.has(key)) {
+      const controller = new AbortController()
+      this.sharedKeys.set(key, { controller, ready: this.acquire(key, { signal: controller.signal }), users: 0 })
+    }
+    const entry = this.sharedKeys.get(key)
+    entry.users++
+    const leave = () => {
+      if (--entry.users > 0) return
+      this.sharedKeys.delete(key)
+      entry.controller.abort()
+      entry.ready.then(release => release(), () => {})
+    }
+    try {
+      await waitForTurn(entry.ready, signal)
+      signal?.throwIfAborted()
+      return leave
+    } catch (error) {
+      leave()
+      throw error
+    }
+  }
 }
 
 class BotTaskPool {
@@ -67,6 +135,10 @@ class BotTaskPool {
     // Retain the execution lease even when death/reconnect changes worker.active
     // or unregisters a disconnected worker. Its network calls may still drain.
     this.inFlight = new Map()
+    this.activeStoragePlayers = new Set()
+    this.playerDeliveries = new KeyedMutex()
+    this.ownerDeposits = new KeyedMutex()
+    this.depositSlotReservations = new Map()
     this.drainWaiters = new Set()
     this.packingDrainWaiters = new Set()
     this.packingRecoveryLeases = new Set()
@@ -77,6 +149,21 @@ class BotTaskPool {
     // barrelSlotLeases：chestId -> Map<任务, Set<槽位号>>，散装取货登记的
     // 任务占用：精确到桶内槽位，归登记的 bot 专用，任务结束即解除。
     this.warehouseState = { taskContext: new AsyncLocalStorage(), revision: 0, chestRevisions: new Map(), barrelSlotLeases: new Map() }
+  }
+
+  reserveDepositSlots (owner, available, limit) {
+    const reserved = this.depositSlotReservations.get(owner) || 0
+    const slots = Math.max(0, Math.min(available - reserved, limit))
+    if (!slots) return null
+    this.depositSlotReservations.set(owner, reserved + slots)
+    return {
+      slots,
+      release: () => {
+        const remaining = this.depositSlotReservations.get(owner) - slots
+        if (remaining > 0) this.depositSlotReservations.set(owner, remaining)
+        else this.depositSlotReservations.delete(owner)
+      }
+    }
   }
 
   register (service) {
@@ -157,6 +244,7 @@ class BotTaskPool {
       }
       const queued = {
         ...task,
+        storagePlayer: isStorageTask(task) ? String(task.username || '').trim().toLowerCase() : '',
         id: ++this.sequence,
         resolve,
         reject,
@@ -399,9 +487,10 @@ class BotTaskPool {
         const online = this.onlineWorkers()
         craftCapacity = this.queue.some(task => task.type === 'craft') ? this.craftCapacity(online) : 0
         preferStorage = online.length > 1 && craftCapacity > 0 &&
-          this.queue.some(task => isStorageTask(task) && !task.exclusive)
+          this.queue.some(task => isStorageTask(task) && !task.exclusive && !this.activeStoragePlayers.has(task.storagePlayer))
       }
       const task = this.queue[index]
+      if (task.storagePlayer && this.activeStoragePlayers.has(task.storagePlayer)) continue
       if (task.type === 'craft' && (craftCapacity === 0 || (preferStorage && !task.exclusive))) continue
       const worker = this.eligibleWorkerForTask(task)
       // Pending exclusive requests do not starve ordinary tasks while waiting
@@ -415,12 +504,64 @@ class BotTaskPool {
       if (!worker) continue
       this.queue.splice(index, 1)
       index = -1
-      this.run(worker, task)
+      if (task.createParallelBatch && task.maxBots > 1) this.runStorageBatch(worker, task)
+      else this.run(worker, task)
+    }
+  }
+
+  async runStorageBatch (first, task) {
+    if (task.storagePlayer) this.activeStoragePlayers.add(task.storagePlayer)
+    try {
+      const workers = [first]
+      for (const candidate of this.workers) {
+        if (workers.length >= task.maxBots) break
+        if (this.availableWorker(candidate) &&
+          !workers.some(worker => worker === candidate || (candidate.botId && candidate.botId === worker.botId))) {
+          workers.push(candidate)
+        }
+      }
+      const batch = workers.length > 1 ? task.createParallelBatch(workers.length) : null
+      if (!batch || batch.runs.length < 2) {
+        await this.run(first, { ...task, storagePlayer: null })
+        return
+      }
+      if (batch.begin?.() === false) {
+        task.resolve(null)
+        return
+      }
+      const jobs = batch.runs.map((run, index) => ({
+        worker: workers[index],
+        part: {
+          ...task,
+          id: index === 0 ? task.id : ++this.sequence,
+          storagePlayer: null,
+          rejectOnError: true,
+          run,
+          onSettled: () => batch.partFinished?.(index)
+        }
+      }))
+      // Reserve all workers before starting any run. A part may trigger dispatch
+      // again while entering runExclusive, before its first await.
+      const promises = jobs.map(({ worker, part }) => new Promise((resolve, reject) => {
+        part.resolve = resolve
+        part.reject = reject
+        this.inFlight.set(worker, part)
+      }))
+      const settled = Promise.allSettled(promises)
+      for (const { worker, part } of jobs) this.run(worker, part)
+      task.resolve({ parts: await settled })
+    } catch (error) {
+      task.reject(error)
+    } finally {
+      if (task.storagePlayer) this.activeStoragePlayers.delete(task.storagePlayer)
+      this.dispatch()
     }
   }
 
   async run (worker, task) {
     task.botId = worker.botId
+    const serializedPlayer = task.serializeStorage && task.storagePlayer
+    if (serializedPlayer) this.activeStoragePlayers.add(serializedPlayer)
     this.inFlight.set(worker, task)
     try {
       const result = await this.warehouseState.taskContext.run(task, () => worker.runExclusive(task.username, task.type, () => task.run(worker), {
@@ -439,7 +580,8 @@ class BotTaskPool {
         task.resolve(null)
       }
     } finally {
-      this.finishRun(worker, task)
+      if (serializedPlayer) this.activeStoragePlayers.delete(serializedPlayer)
+      try { task.onSettled?.() } finally { this.finishRun(worker, task) }
     }
   }
 
