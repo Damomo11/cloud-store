@@ -1,16 +1,14 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const { randomUUID } = require('node:crypto')
-const { EventEmitter } = require('node:events')
 const { setImmediate: nextTurn } = require('node:timers/promises')
 const { BotTaskPool } = require('../src/taskPool')
-const { splitWithdrawRequests, makeWithdrawBatch, parallelReceipt } = require('../src/parallelStorage')
+const { splitWithdrawRequests } = require('../src/parallelStorage')
 const CloudStoreWebServer = require('../src/webServer')
 const Service = require('../src/service')
 const StoreDb = require('../src/db')
 const Warehouse = require('../src/warehouse')
 const { DEFAULT_CONFIG } = require('../src/config')
-const { confirmDropPickup } = require('../src/withdrawHandoff')
 
 function worker (name) {
   return {
@@ -273,66 +271,12 @@ test('a failed batch cannot clear a reused Bot or overwrite its receipt when not
   await bobOrder
 })
 
-test('disconnecting a Bot that is waiting for collection releases its slot before its sibling finishes', async () => {
+test('parallel withdrawal Bots deliver in order without waiting for recipient pickup', async () => {
   const pool = new BotTaskPool()
-  const abort = new AbortController()
-  const first = { ...worker('First'), taskAbortSignal: abort.signal }
-  const last = worker('Last')
-  pool.register(first)
-  pool.register(last)
-  const delay = deferred()
-  const order = pool.enqueue({
-    username: 'Alice', type: 'withdraw', maxBots: 2, serializeStorage: true,
-    createParallelBatch: () => makeWithdrawBatch([[1], [2]], async bot => {
-      if (bot === last) await delay.promise
-      return { status: 'delivered', delivered: [] }
-    }, async () => ({ deposited: [] }))
-  })
-  await nextTurn()
-  assert.equal(first.active.phase, 'await_parallel_delivery')
-  first.connectionInvalidated = true
-  abort.abort()
-  pool.unregister(first)
-  const replacement = worker('First')
-  pool.register(replacement)
-  await nextTurn()
-  assert.equal(pool.availableWorker(replacement), true)
-  assert.equal(pool.activeStoragePlayers.has('alice'), true)
-  delay.resolve()
-  const result = await order
-  assert.equal(result.parts[0].value.status, 'interrupted')
-})
-
-test('only server pickup by the intended recipient counts as delivered', async () => {
-  for (const collectorEntityId of [31, 33]) {
-    const bot = Object.assign(new EventEmitter(), { _client: new EventEmitter() })
-    const origin = { clone: () => origin, distanceTo: () => 1 }
-    bot.entity = { position: origin }
-    const item = { name: 'item', id: 41, position: origin, getDroppedItem: () => ({ count: 64, key: 'stone' }) }
-    const result = await confirmDropPickup({
-      bot, identify: item => item.key, itemKey: 'stone', amount: 64, recipientId: 31, timeoutMs: 100,
-      drop: async () => {
-        bot.emit('entitySpawn', item)
-        bot.emit('itemDrop', item)
-        bot._client.emit('collect', { collectedEntityId: 99, collectorEntityId: 31, pickupItemCount: 64 })
-        bot._client.emit('collect', { collectedEntityId: item.id, collectorEntityId, pickupItemCount: 64 })
-      }
-    })
-    assert.deepEqual(result, collectorEntityId === 31
-      ? { pickedUp: 64, confirmed: true }
-      : { pickedUp: 0, confirmed: false })
-    assert.equal(bot._client.listenerCount('collect'), 0)
-  }
-})
-
-test('a sibling holds its withdrawal at the warehouse when the first handoff is uncertain', async () => {
-  const pool = new BotTaskPool()
-  const handoff = deferred()
+  const firstDrop = deferred()
   const visits = []
-  const returned = []
   const owner = { uuid: 'alice', username: 'Alice' }
   const row = { itemId: 'stone', itemKey: 'stone', amount: 64 }
-  const shared = { uncertain: false }
   function bot (name) {
     return Object.assign(Object.create(Service.prototype), {
       botId: name,
@@ -346,28 +290,23 @@ test('a sibling holds its withdrawal at the warehouse when the first handoff is 
       recordWithdrawDeduction () {},
       msg () {},
       teleportToPlayer: async () => { visits.push(name); return true },
+      dropWithdrawItemsToPlayer: async () => name === 'First' ? firstDrop.promise : [row],
       warehouse: {
-        dropItemsWithPickupConfirmation: () => handoff.promise,
         goHome: async () => {},
-        depositInventoryForOwner: async () => ({ deposited: [], leftover: [] }),
-        depositInventoryWithoutBalance: async () => {
-          returned.push(name)
-          return { deposited: [row], leftover: [] }
-        }
+        depositInventoryForOwner: async () => ({ deposited: [], leftover: [] })
       }
     })
   }
-  const options = { username: 'Alice', storageOwner: owner, deliveryTarget: 'Alice', deliveryMode: 'drop', batches: [[row]], parallelDelivery: shared }
+  const options = { username: 'Alice', storageOwner: owner, deliveryTarget: 'Alice', deliveryMode: 'drop', batches: [[row]], parallelDelivery: true }
   const first = bot('First').runWithdrawBatches(options)
   const sibling = bot('Sibling').runWithdrawBatches(options)
   await nextTurn()
   assert.deepEqual(visits, ['First'])
-  handoff.resolve({ confirmed: false, delivered: [{ ...row, amount: 32 }] })
+  firstDrop.resolve([{ ...row, amount: 32 }])
   const finished = await Promise.all([first, sibling])
-  assert.deepEqual(visits, ['First'])
-  assert.deepEqual(returned, ['Sibling'])
+  assert.deepEqual(visits, ['First', 'Sibling'])
   assert.deepEqual(finished[0].allDeducted, [{ ...row, amount: 32 }])
-  assert.ok(finished.every(result => result.handoffUnconfirmed))
+  assert.deepEqual(finished[1].allDeducted, [row])
 })
 
 test('collection permits several deposit Bots but blocks a delivery to the same player until they leave', async () => {
@@ -483,39 +422,49 @@ test('withdrawal keeps shared box contents together and packs intact boxes into 
   assert.deepEqual(unpacked.map(part => part[0].amount), [1728, 1728])
 })
 
-test('combined task waits for deliveries before starting collection, including worker preflight failure', async () => {
+test('a combined Web order uses the original single-Bot flow even with maxBots set', async t => {
   const pool = new BotTaskPool()
-  const first = worker('First')
-  const failed = { ...worker('Failed'), async runExclusive () { throw new Error('disconnected before start') } }
-  const last = worker('Last')
-  for (const bot of [first, failed, last]) pool.register(bot)
-  const lastDelivery = deferred()
-  const collections = []
-  const stone = { itemId: 'stone', itemKey: 'stone|fast', amount: 64 }
-  const order = pool.enqueue({
-    username: 'Alice',
-    type: 'withdraw',
-    maxBots: 3,
-    run: () => assert.fail('expected multiple workers'),
-    createParallelBatch: () => makeWithdrawBatch([[stone], [stone], [stone]], async (bot, items) => {
-      if (bot === last) await lastDelivery.promise
-      return { status: 'delivered', delivered: items }
-    }, async bot => {
-      collections.push(bot.botId)
-      if (bot === first) throw new Error('collection failed')
-      return { deposited: [] }
-    })
+  const db = new StoreDb(':memory:', DEFAULT_CONFIG)
+  t.after(() => db.db.close())
+  const user = { uuid: 'alice', username: 'Alice' }
+  const owner = { uuid: 'owner' }
+  const requestId = randomUUID()
+  const items = [{ itemId: 'minecraft:stone', itemKey: 'stone', amount: 37 * 64 }]
+  const deposited = [{ itemId: 'minecraft:dirt', itemKey: 'dirt', amount: 4 }]
+  const withdrawals = []
+  const service = Object.assign(Object.create(Service.prototype), {
+    taskPool: pool, db,
+    resolveWebStorageOwner: () => owner,
+    ownerScopeName: () => '仓库',
+    normalizeWebWithdrawRequests: (_, requests) => requests,
+    msg () {}
   })
+  for (const name of ['First', 'Second']) {
+    pool.register({
+      ...worker(name),
+      async handleWithdraw (_username, _text, _owner, requested, _target, options) {
+        withdrawals.push({ name, requested, options })
+        return { status: 'delivered_then_deposit', delivered: requested, deposit: { deposited } }
+      }
+    })
+  }
+  const web = Object.assign(Object.create(CloudStoreWebServer.prototype), {
+    requireUser: () => user,
+    requireOwnerAccess () {},
+    requireService: () => service,
+    activeSnapshot () {}
+  })
+  const body = { ownerUuid: owner.uuid, requestId, items, maxBots: 3 }
+  assert.match(web.apiWithdrawDeposit({}, body).message, /留在原地继续帮你收存/)
   await nextTurn()
-  assert.deepEqual(collections, [])
-  lastDelivery.resolve()
-  const result = await order
-  assert.deepEqual(collections, ['First', 'Last'])
-  const receipt = parallelReceipt('withdraw', result.parts)
-  assert.equal(receipt.status, 'needs_review')
-  assert.deepEqual(receipt.receipt.delivered, [{ ...stone, amount: 128 }])
-  assert.deepEqual(receipt.errors.map(error => error.message), ['disconnected before start', 'collection failed'])
-  assert.equal(pool.activeStoragePlayers.size, 0)
+  assert.match(web.apiWithdrawDeposit({}, body).message, /原取货单/)
+  assert.deepEqual(withdrawals, [{
+    name: 'First', requested: items, options: { continueWithDeposit: true, requestId, maxBots: 3 }
+  }])
+  const receipt = db.withdrawRequest(user.uuid, owner.uuid, requestId)
+  assert.equal(receipt.status, 'delivered')
+  assert.deepEqual(receipt.receipt.delivered, items)
+  assert.deepEqual(receipt.receipt.deposited, deposited)
 })
 
 test('Web withdraw endpoints forward the Bot cap and keep the old options when omitted', () => {

@@ -8,7 +8,7 @@ const { isPlainCraftInput } = require('./craft/ingredients')
 const { itemLabel, localizeCraftMessage, formatPlanGap } = require('./craft/messages')
 const { findWithdrawPinyinItems } = require('./withdrawPinyin')
 const { planWithdrawSources, takeSourcePlan } = require('./withdrawSourcePlan')
-const { WITHDRAW_BACKPACK_SLOTS, splitWithdrawRequests, makeWithdrawBatch, parallelReceipt } = require('./parallelStorage')
+const { WITHDRAW_BACKPACK_SLOTS, splitWithdrawRequests, parallelReceipt } = require('./parallelStorage')
 const { ServuxClient, getEarlyPayloadLog, buildRegisterPacket } = require('./servux')
 const { nearestEntitySnapshot } = require('./entityDiagnostics')
 // 每日任务（/daily 菜单查询+自动领取）与基础动作命令：与 bot 托管平台
@@ -2143,13 +2143,15 @@ class CloudStoreService {
       this.notifyStorageUser(() => this.reportCommandError(user.username, error, error?.commandContext, true))
     }
     try {
+      // A combined order keeps the same Bot for delivery and collection.
+      const withdrawBotLimit = thenDeposit ? 1 : maxBots
       this.enqueueTask(user.username, 'withdraw', run, {
-        ...this.webStorageTaskOptions(user, ownerUuid, id, maxBots, count => {
+        ...this.webStorageTaskOptions(user, ownerUuid, id, withdrawBotLimit, count => {
           const parts = this.splitParallelWithdraw(user, owner, requests, count)
-          return makeWithdrawBatch(parts,
-            (worker, part, parallelDelivery) => worker.handleWithdraw(user.username, '', owner, part, target,
-              { ...options, requestId: undefined, continueWithDeposit: false, parallelDelivery }),
-            thenDeposit ? worker => worker.handleDeposit(user.username, owner, { requestId: id, depositWorkers: parts.length }) : null)
+          return {
+            runs: parts.map(part => worker => worker.handleWithdraw(user.username, '', owner, part, target,
+              { ...options, requestId: undefined, parallelDelivery: true }))
+          }
         }),
         rejectOnError: id !== undefined,
         onCancelled: () => record('no_delivery', { outcome: 'cancelled', delivered: [], deposited: [] })
@@ -2158,9 +2160,9 @@ class CloudStoreService {
       record('needs_review', { message: String(error.message || error).slice(0, 1024) })
       throw error
     }
-    const depositMessage = maxBots > 1 ? '，全部交付后再开始收存' : '，交付后机器人会留在原地继续帮你收存'
+    const depositMessage = thenDeposit ? '，交付后机器人会留在原地继续帮你收存' : ''
     return target === user.username
-      ? `取货任务已提交，将从${this.ownerScopeName(owner)}取出 ${requests.length} 种物品${thenDeposit ? depositMessage : ''}。`
+      ? `取货任务已提交，将从${this.ownerScopeName(owner)}取出 ${requests.length} 种物品${depositMessage}。`
       : `取货任务已提交，将从${this.ownerScopeName(owner)}取出 ${requests.length} 种物品并交给 ${target}。`
   }
 
@@ -2906,10 +2908,6 @@ class CloudStoreService {
       })
       return this.runWithdrawFlow({ ...flow, requests: updatedRequests, identityRetries: identityRetries + 1 })
     }
-    if (attempt.handoffUnconfirmed) {
-      msgActor('并行取货有物品未确认由领取人拾取，已停止后续交付和自动收存，请核对现场和订单回执。')
-      return withShortagePlan({ status: 'interrupted', delivered: this.mergeItems(attempt.allDeducted), missing: attempt.allMissing || [] })
-    }
     if (attempt.cancelled || attempt.aborted) {
       return withShortagePlan({ status: attempt.aborted ? 'aborted' : 'cancelled', delivered: this.mergeItems(attempt.allDeducted), missing: [] })
     }
@@ -2953,9 +2951,9 @@ class CloudStoreService {
       if (!returned.leftover.length) {
         msgActor('账本有库存但没有取出任何物品，已逐个木桶核对实际库存，正在按最新记录重试……')
         attempt = await runBatches()
-        if (attempt.handoffUnconfirmed || attempt.cancelled || attempt.aborted) {
+        if (attempt.cancelled || attempt.aborted) {
           return withShortagePlan({
-            status: attempt.handoffUnconfirmed ? 'interrupted' : attempt.aborted ? 'aborted' : 'cancelled',
+            status: attempt.aborted ? 'aborted' : 'cancelled',
             delivered: this.mergeItems(attempt.allDeducted),
             missing: []
           })
@@ -3053,13 +3051,8 @@ class CloudStoreService {
     let stayedWithPlayerForDeposit = false
     let cancelled = false
     let aborted = false
-    let handoffUnconfirmed = false
     let ownersByKey = new Map()
     for (let index = 0; index < batches.length; index++) {
-      if (parallelDelivery?.uncertain) {
-        handoffUnconfirmed = true
-        break
-      }
       const batch = batches[index]
       ownersByKey = this.withdrawOwnersByKey(batch, storageOwner)
       if (this.active) this.active.withdrawOwnersByKey = [...ownersByKey]
@@ -3135,14 +3128,6 @@ class CloudStoreService {
         }
       }
       try {
-        if (parallelDelivery?.uncertain) {
-          const result = await this.warehouse.depositInventoryWithoutBalance(
-            'withdraw_residual_return', `actor=${username}, parallel_delivery_unconfirmed`, { ownerUuid: storageOwner.uuid, ownersByKey })
-          if (result.leftover.length) throw new Error('同单交付未确认，已保留未交付物品等待回库。')
-          this.db.clearRecoveryTask(this.botId)
-          handoffUnconfirmed = true
-          break
-        }
         if (this.isActiveCancelled()) {
           cancelled = true
           break
@@ -3195,24 +3180,10 @@ class CloudStoreService {
           })
           await sleep(1000)
         }
-        const deliveryPhase = parallelDelivery ? 'withdraw_confirming_pickup'
-          : deliveryMode === 'repair' ? 'withdraw_repairing' : 'withdraw_dropping'
+        const deliveryPhase = deliveryMode === 'repair' ? 'withdraw_repairing' : 'withdraw_dropping'
         this.setWithdrawBatchProgress(index + 1, batches.length, deliveryPhase)
         this.saveRecoveryTask('withdraw', username, storageOwner, deliveryTarget, deliveryPhase, delivered, batchId, ownersByKey)
-        let handoff
-        if (parallelDelivery) {
-          try {
-            handoff = await this.warehouse.dropItemsWithPickupConfirmation(deliveryTarget, delivered, this.taskAbortSignal)
-          } catch (error) {
-            parallelDelivery.uncertain = true
-            throw error
-          }
-        }
-        if (handoff && !handoff.confirmed) {
-          parallelDelivery.uncertain = true
-          handoffUnconfirmed = true
-        }
-        const dropped = handoff ? handoff.delivered : deliveryMode === 'repair'
+        const dropped = deliveryMode === 'repair'
           ? await this.warehouse.repairPlayerWithExperienceBottles(deliveryTarget, {
               itemId: REPAIR_BOTTLE_ITEM_ID,
               maxDistance: REPAIR_MAX_DISTANCE
@@ -3224,7 +3195,7 @@ class CloudStoreService {
           mode: deliveryMode,
           dropped: (dropped || []).map(item => ({ name: item.displayName || item.itemId, amount: item.amount }))
         })
-        if (!handoff && this.isActiveCancelled()) {
+        if (!parallelDelivery && this.isActiveCancelled()) {
           cancelled = true
           break
         }
@@ -3244,6 +3215,10 @@ class CloudStoreService {
           this.saveRecoveryTask('withdraw', username, storageOwner, deliveryTarget, 'withdraw_return_home', [], batchId, ownersByKey)
         }
 
+        if (this.isActiveCancelled()) {
+          cancelled = true
+          break
+        }
         const finalBatch = index === batches.length - 1
         if (continueWithDeposit && finalBatch && !this.bot.inventory.items().length) {
           stayedWithPlayerForDeposit = true
@@ -3264,10 +3239,6 @@ class CloudStoreService {
         if (residual.deposited.length) {
           msgActor(`背包剩余物品已按取货归属回收入库，其他物品存入${this.ownerScopeName(storageOwner)}：${this.formatDepositSummary(residual.deposited)}。`)
         }
-        if (handoffUnconfirmed) {
-          this.db.clearRecoveryTask(this.botId)
-          break
-        }
       } catch (error) {
         if (parallelDelivery && allDeducted.length && error && typeof error === 'object') {
           error.confirmedDelivery = this.mergeItems(allDeducted)
@@ -3278,7 +3249,7 @@ class CloudStoreService {
       }
     }
 
-    return { allWithdrawn, allDeducted, allMissing, allUnlocated, searchedUnlocatedBarrels, stayedWithPlayerForDeposit, cancelled, aborted, handoffUnconfirmed, ownersByKey }
+    return { allWithdrawn, allDeducted, allMissing, allUnlocated, searchedUnlocatedBarrels, stayedWithPlayerForDeposit, cancelled, aborted, ownersByKey }
   }
 
   async dropWithdrawItemsToPlayer (username, requestedItems) {

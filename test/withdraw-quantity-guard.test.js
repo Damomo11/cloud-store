@@ -351,6 +351,28 @@ test('ambiguous same-key owner batches fail before moving physical items', async
   ]), /多个取货归属/)
 })
 
+test('combined deposit starts with the same Bot still at the player after the last drop', async () => {
+  const fixture = createFixture([10])
+  const owner = { uuid: 'vault-1', username: 'Vault', scope: 'custom', vaultName: '测试仓库' }
+  const requestId = 'combined-order'
+  let collection
+  fixture.service.warehouse.goHome = async () => assert.fail('the Bot should still be with the player')
+  fixture.service.handleDeposit = async function (username, storageOwner, options) {
+    assert.equal(this, fixture.service)
+    collection = { username, storageOwner, options }
+    return { deposited: [] }
+  }
+
+  const result = await fixture.service.handleWithdraw('Alice', '', owner, [fixture.allocation], 'Alice', {
+    continueWithDeposit: true,
+    requestId
+  })
+
+  assert.equal(fixture.getTeleportCalls(), 1)
+  assert.equal(result.status, 'delivered_then_deposit')
+  assert.deepEqual(collection, { username: 'Alice', storageOwner: owner, options: { alreadyAtPlayer: true, requestId } })
+})
+
 test('post-delivery leftovers return to source owners before combined deposit overwrites recovery', async () => {
   const f = createFixture([10])
   const owner = { uuid: 'uuid-alice', username: 'Alice', scope: 'personal' }

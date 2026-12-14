@@ -3763,13 +3763,11 @@ GET /api/admin/inventory/slots?ownerUuid=归属UUID&itemKey=物品key
       deposit_return_home: '返回仓库中',
       deposit_storing: '入库中',
       prepare_withdraw: '准备取货',
-      await_parallel_delivery: '等待其他 Bot 完成交付',
       withdraw_from_chests: '正在从木桶取货',
       withdraw_wait_handoff: '等待同一玩家的上一批交付结束',
       withdraw_teleport_to_player: `已发送 tpa，等待 ${target} 接受`,
       withdraw_tpa_timeout_return_home: '对方未接受，正在回仓库',
       withdraw_dropping: `${target} 已接受，正在丢物品`,
-      withdraw_confirming_pickup: `${target} 已接受，正在核对拾取`,
       withdraw_return_home: '取货完成，正在回仓库',
       quota_check: '检查额度中'
     }
