@@ -8,7 +8,7 @@ const { isPlainCraftInput } = require('./craft/ingredients')
 const { itemLabel, localizeCraftMessage, formatPlanGap } = require('./craft/messages')
 const { findWithdrawPinyinItems } = require('./withdrawPinyin')
 const { planWithdrawSources, takeSourcePlan } = require('./withdrawSourcePlan')
-const { splitWithdrawRequests, makeWithdrawBatch, parallelReceipt } = require('./parallelStorage')
+const { WITHDRAW_BACKPACK_SLOTS, splitWithdrawRequests, makeWithdrawBatch, parallelReceipt } = require('./parallelStorage')
 const { ServuxClient, getEarlyPayloadLog, buildRegisterPacket } = require('./servux')
 const { nearestEntitySnapshot } = require('./entityDiagnostics')
 // 每日任务（/daily 菜单查询+自动领取）与基础动作命令：与 bot 托管平台
@@ -2048,6 +2048,7 @@ class CloudStoreService {
       .filter(row => row.shulkerAmount > 0 && row.containedAmount > 0)
       .map(row => ({
         key: row.shulkerItemKey,
+        count: Number(row.shulkerAmount),
         full: Number(row.containedAmount) === WHOLE_SHULKER_WITHDRAW_THRESHOLD && this.isFullSingleItemShulkerRow(row)
       }))
     return splitWithdrawRequests(requests, count, itemId => this.catalog.getStackSize(itemId), boxesFor, WHOLE_SHULKER_WITHDRAW_THRESHOLD)
@@ -2842,7 +2843,7 @@ class CloudStoreService {
       '取货预留已建立，按当前散装库存重新计算缺口合成候选（仅记录，不执行合成）'
     )
 
-    const batches = this.splitAllocationsIntoInventoryBatches(plan.allocations, 36)
+    const batches = this.splitAllocationsIntoInventoryBatches(plan.allocations)
     const multiItemWithdraw = deliveryMode === 'drop' && !continueWithDeposit &&
       new Set(plan.allocations.map(item => item.itemKey)).size >= 2
     traceEvent(trace, 'plan', 'batches_split', {
@@ -6177,12 +6178,12 @@ class CloudStoreService {
     return [...byKey.values()]
   }
 
-  splitAllocationsIntoInventoryBatches (allocations, maxSlots = 36) {
+  splitAllocationsIntoInventoryBatches (allocations, maxSlots = WITHDRAW_BACKPACK_SLOTS) {
     const batches = []
     let current = []
     let usedSlots = 0
     let workspaceSlots = 0
-    const limit = Math.max(1, Number.parseInt(maxSlots, 10) || 36)
+    const limit = Math.max(1, Number.parseInt(maxSlots, 10) || WITHDRAW_BACKPACK_SLOTS)
 
     const pushCurrent = () => {
       if (!current.length) return
