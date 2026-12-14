@@ -536,8 +536,7 @@ class BotTaskPool {
           id: index === 0 ? task.id : ++this.sequence,
           storagePlayer: null,
           rejectOnError: true,
-          run,
-          onSettled: () => batch.partFinished?.(index)
+          run
         }
       }))
       // Reserve all workers before starting any run. A part may trigger dispatch
@@ -581,7 +580,7 @@ class BotTaskPool {
       }
     } finally {
       if (serializedPlayer) this.activeStoragePlayers.delete(serializedPlayer)
-      try { task.onSettled?.() } finally { this.finishRun(worker, task) }
+      this.finishRun(worker, task)
     }
   }
 

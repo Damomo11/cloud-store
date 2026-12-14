@@ -147,55 +147,6 @@ function splitWithdrawRequests (requests, limit, stackSizeFor, boxesFor = () => 
     .map(([, request], requestIndex) => ({ ...request, requestIndex })))
 }
 
-function waitForDeliveries (deliveriesDone, signal) {
-  if (!signal) return deliveriesDone.then(() => true)
-  if (signal.aborted) return Promise.resolve(false)
-  return new Promise(resolve => {
-    const onAbort = () => finish(false)
-    const finish = ready => {
-      signal.removeEventListener('abort', onAbort)
-      resolve(ready)
-    }
-    signal.addEventListener('abort', onAbort, { once: true })
-    deliveriesDone.then(() => finish(true))
-  })
-}
-
-function makeWithdrawBatch (parts, withdraw, deposit) {
-  const delivery = { uncertain: false }
-  if (!deposit) return { runs: parts.map(items => worker => withdraw(worker, items, delivery)) }
-
-  // Complete deliveries and return to the warehouse before collecting.
-  // Otherwise a Bot could pick up another Bot's outbound drop as a deposit.
-  const finished = new Set()
-  let open
-  const deliveriesDone = new Promise(resolve => { open = resolve })
-  const partFinished = index => {
-    finished.add(index)
-    if (finished.size === parts.length) open()
-  }
-  return {
-    partFinished,
-    runs: parts.map((items, index) => async worker => {
-      const result = await withdraw(worker, items, delivery)
-      if (result?.status !== 'delivered') return result
-      if (worker.active) worker.active.phase = 'await_parallel_delivery'
-      partFinished(index)
-      const ready = await waitForDeliveries(deliveriesDone, worker.taskAbortSignal || worker.warehouse?.connectionAbortController?.signal)
-      if (!ready || delivery.uncertain || worker.connectionInvalidated || worker.isActiveCancelled?.()) {
-        return { ...result, status: 'interrupted' }
-      }
-      try {
-        const collected = await deposit(worker)
-        return { ...result, status: collected && !collected.reason ? 'delivered_then_deposit' : 'interrupted', deposit: collected }
-      } catch (error) {
-        // Preserve the already delivered items even if the second phase fails.
-        return { ...result, status: 'interrupted', error }
-      }
-    })
-  }
-}
-
 function mergeReceiptItems (rows) {
   const items = new Map()
   for (const { itemId, itemKey, amount } of rows) {
@@ -208,9 +159,10 @@ function parallelReceipt (type, parts) {
   const receipts = parts.filter(part => part.status === 'fulfilled').map(part => part.value)
   const errors = parts.filter(part => part.status === 'rejected').map(part => part.reason)
   for (const receipt of receipts) if (receipt?.error) errors.push(receipt.error)
-  const complete = errors.length === 0 && receipts.every(result => type === 'deposit'
+  const deposit = type === 'deposit'
+  const complete = errors.length === 0 && receipts.every(result => deposit
     ? result && !result.reason
-    : result?.status === 'delivered' || result?.status === 'delivered_then_deposit')
+    : result?.status === 'delivered')
   const empty = errors.length === 0 && receipts.every(result =>
     ['empty_plan', 'failed_no_location', 'failed_no_withdraw'].includes(result?.status))
   const status = complete ? 'delivered' : empty ? 'no_delivery' : 'needs_review'
@@ -218,12 +170,12 @@ function parallelReceipt (type, parts) {
     status,
     errors,
     receipt: {
-      outcome: complete ? (type === 'deposit' ? 'deposit' : 'delivered') : empty ? 'no_delivery' : 'partial',
+      outcome: complete ? (deposit ? 'deposit' : 'delivered') : empty ? 'no_delivery' : 'partial',
       delivered: mergeReceiptItems(receipts.flatMap(result => result?.delivered || [])),
-      deposited: mergeReceiptItems(receipts.flatMap(result => (type === 'deposit' ? result?.deposited : result?.deposit?.deposited) || [])),
+      deposited: deposit ? mergeReceiptItems(receipts.flatMap(result => result?.deposited || [])) : [],
       bots: parts.length
     }
   }
 }
 
-module.exports = { WITHDRAW_BACKPACK_SLOTS, splitWithdrawRequests, makeWithdrawBatch, parallelReceipt }
+module.exports = { WITHDRAW_BACKPACK_SLOTS, splitWithdrawRequests, parallelReceipt }

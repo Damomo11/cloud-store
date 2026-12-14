@@ -19,7 +19,6 @@ const { planTransfer } = require('./craft/transfer-plan')
 const { planCraftChestRoute } = require('./craft/withdraw-route')
 const { orderWithdrawCandidates } = require('./withdrawRoute')
 const { ServuxClient } = require('./servux')
-const { confirmDropPickup } = require('./withdrawHandoff')
 
 function foreignPendingBarrels (db, botId) {
   return new Set((db.listSlotLedgerPending?.() || []).filter(row => row.botId !== botId).map(row => row.chestId))
@@ -6990,42 +6989,6 @@ class Warehouse {
       await this.waitDropCooldown(startedAt)
     }
     return this.mergeItems(dropped)
-  }
-
-  async dropItemsWithPickupConfirmation (username, requestedItems, signal) {
-    const delivered = []
-    const requested = this.mergeItems(requestedItems || [])
-    if (this.bot.currentWindow) {
-      this.bot.closeWindow(this.bot.currentWindow)
-      await sleep(150)
-    }
-    const timeoutMs = Math.max(500, Number(this.config.timing?.dropConfirmTimeoutMs || 5000))
-    const identify = item => this.catalog.fromPrismarineItem(item).itemKey
-    for (const request of requested) {
-      let remaining = request.amount
-      while (remaining > 0) {
-        if (signal?.aborted) return { delivered: this.mergeItems(delivered), confirmed: false }
-        const item = this.bot.inventory.items().find(entry => identify(entry) === request.itemKey)
-        const recipient = this.resolvePlayerEntity(username)
-        if (!item || !Number.isInteger(recipient?.id)) return { delivered: this.mergeItems(delivered), confirmed: false }
-        try {
-          await this.lookAtPlayer(username)
-        } catch (error) {
-          this.debug(`verified handoff: unable to aim: ${error?.message || error}`)
-          return { delivered: this.mergeItems(delivered), confirmed: false }
-        }
-        const amount = Math.min(remaining, item.count)
-        const result = await confirmDropPickup({
-          bot: this.bot, identify, itemKey: request.itemKey, amount, recipientId: recipient.id, timeoutMs, signal,
-          drop: () => this.dropSlotAmountFast(item, amount)
-        })
-        if (result.pickedUp > 0) delivered.push({ ...request, amount: result.pickedUp })
-        if (!result.confirmed) return { delivered: this.mergeItems(delivered), confirmed: false }
-        remaining -= amount
-        if (remaining > 0 && !signal?.aborted) await this.waitForInventoryIdle([request.itemKey])
-      }
-    }
-    return { delivered: this.mergeItems(delivered), confirmed: true }
   }
 
   async dropItemsToPlayer (username, requestedItems) {
