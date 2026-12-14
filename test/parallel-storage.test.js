@@ -3,7 +3,7 @@ const assert = require('node:assert/strict')
 const { randomUUID } = require('node:crypto')
 const { setImmediate: nextTurn } = require('node:timers/promises')
 const { BotTaskPool } = require('../src/taskPool')
-const { splitWithdrawRequests } = require('../src/parallelStorage')
+const { WithdrawSourceReservations } = require('../src/withdrawSourceReservations')
 const CloudStoreWebServer = require('../src/webServer')
 const Service = require('../src/service')
 const StoreDb = require('../src/db')
@@ -123,59 +123,53 @@ test('retrying a parallel order preserves one execution and records a receipt on
   assert.equal(parts.length, 2)
 })
 
-test('withdrawal that fits in one backpack retains one Bot and preserves item identity and delivery options', () => {
-  const stone = { itemId: 'stone', itemKey: 'stone|fast', amount: 193, looseOnly: true }
-  const buckets = { itemId: 'bucket', itemKey: 'bucket|lava', amount: 3 }
-  const stackSize = item => item === 'stone' ? 64 : 1
-  const parts = splitWithdrawRequests([stone, buckets], 3, stackSize)
-  assert.equal(parts.length, 1)
-  for (const expected of [stone, buckets]) {
-    const rows = parts.flat().filter(row => row.itemKey === expected.itemKey)
-    assert.equal(rows.reduce((sum, row) => sum + row.amount, 0), expected.amount)
-    for (const { requestIndex, ...row } of rows) {
-      assert.ok(Number.isInteger(requestIndex))
-      assert.deepEqual(row, { ...expected, amount: row.amount })
-    }
-  }
-  assert.equal(splitWithdrawRequests([{ ...stone, amount: 64 }], 4, stackSize).length, 1)
-  const large = splitWithdrawRequests([{ ...stone, amount: Number.MAX_SAFE_INTEGER }, { ...buckets, amount: Number.MAX_SAFE_INTEGER }], 3, () => 1)
-  assert.equal(large.flat().reduce((sum, part) => sum + BigInt(part.amount), 0n), 2n * BigInt(Number.MAX_SAFE_INTEGER))
-})
-
-test('withdrawal fills backpacks before assigning the remainder and balances whole trips', () => {
-  const stone = amount => ({ itemKey: 'stone', itemId: 'minecraft:stone', amount })
-  const split = (stacks, maxBots) => splitWithdrawRequests([stone(stacks * 64)], maxBots, () => 64)
-    .map(part => part[0].amount / 64)
-  assert.deepEqual(split(36, 4), [36])
-  assert.deepEqual(split(37, 4), [36, 1])
-  assert.deepEqual(split(72, 4), [36, 36])
-  assert.deepEqual(split(64 * 36, 4), [16 * 36, 16 * 36, 16 * 36, 16 * 36])
-  assert.deepEqual(split(5 * 36 + 13, 4), [72, 49, 36, 36])
-})
-
-test('Web withdrawal dispatches by native backpack trips even when four Bots are available', async () => {
+test('Web withdrawal dispatches the actual backpack batches after planning once', async () => {
   const pool = new BotTaskPool()
+  const sourceReservations = new WithdrawSourceReservations()
+  const stockReservations = new Map()
   const trips = []
   const owner = { uuid: 'alice', username: 'Alice', scope: 'personal' }
+  let plans = 0
+  const db = {
+    currentCommandLogId: () => 0,
+    transaction: run => run(),
+    reserveInventory: (id, allocations) => stockReservations.set(id, allocations),
+    releaseInventoryReservation: id => stockReservations.delete(id)
+  }
   const service = Object.assign(Object.create(Service.prototype), {
-    taskPool: pool,
-    db: { currentCommandLogId: () => 0 },
+    taskPool: pool, db,
     catalog: { getStackSize: () => 64 },
-    normalizeWebWithdrawRequests: (_user, items) => items,
+    normalizeWebWithdrawRequests: (_user, items) => items.map((item, requestIndex) => ({ ...item, requestIndex })),
     resolveWebStorageOwner: () => owner,
-    withdrawSourceOwners: () => [owner],
-    resolveShulkerRowsForWithdraw: () => [],
     ownerScopeName: () => '测试仓库',
     msg () {}
   })
   for (const name of ['One', 'Two', 'Three', 'Four']) {
-    pool.register({
-      ...worker(name),
-      async handleWithdraw (_username, _text, _owner, items) {
-        trips.push([name, service.splitAllocationsIntoInventoryBatches(items).length])
-        return { status: 'delivered', delivered: items }
+    pool.register(Object.assign(Object.create(service), worker(name), {
+      warehouse: { withdrawSourceReservations: sourceReservations },
+      getPlayer: () => owner,
+      prepareWithdrawInventory: async () => true,
+      async refineWithdrawPlanForRequest (_player, _owner, items) {
+        plans++
+        return { notices: [], allocations: items.map(item => ({
+          ...item,
+          ...(item.box ? {
+            withdrawMode: 'shulker_extract',
+            sourceContainedAmountPerBox: item.amount,
+            sourcePlan: { sources: [{ chestId: item.itemKey, slots: [{ slot: 5, count: 1 }] }] }
+          } : {})
+        })) }
+      },
+      async handleWithdraw (_username, _text, _owner, items, _target, { prepared }) {
+        assert.deepEqual(stockReservations.get(prepared.reservationId), prepared.plan.allocations)
+        assert.deepEqual(items.map(item => item.requestIndex), items.map((_, index) => index))
+        for (const allocation of prepared.plan.allocations.filter(row => row.box)) {
+          assert.equal(sourceReservations.reservedByOther(allocation.itemKey, 5, pool.warehouseState.taskContext.getStore()), 0)
+        }
+        trips.push([name, prepared.batches.map(batch => batch.reduce((total, row) => total + row.amount, 0))])
+        return { status: 'delivered', delivered: prepared.plan.allocations }
       }
-    })
+    }))
   }
   const web = Object.assign(Object.create(CloudStoreWebServer.prototype), {
     requireUser: () => owner,
@@ -183,54 +177,74 @@ test('Web withdrawal dispatches by native backpack trips even when four Bots are
     requireService: () => service,
     activeSnapshot () {}
   })
-  const withdraw = stacks => web.apiWithdraw({}, {
-    ownerUuid: owner.uuid,
-    maxBots: 4,
-    items: [{ itemKey: 'stone', itemId: 'minecraft:stone', amount: stacks * 64 }]
-  })
+  const item = (name, amount, box = false) => ({ itemKey: name, itemId: 'minecraft:' + name, amount, box })
+  const withdraw = (items, maxBots = 4) => web.apiWithdraw({}, { ownerUuid: owner.uuid, maxBots, items })
 
-  withdraw(36)
+  withdraw([item('stone', 36 * 64)])
   await nextTurn()
-  assert.deepEqual(trips.splice(0), [['One', 1]])
-  withdraw(64 * 36)
+  assert.deepEqual(trips.splice(0), [['One', [36 * 64]]])
+  withdraw([item('stone', 64 * 36 * 64)])
   await nextTurn()
-  assert.deepEqual(trips, [['One', 16], ['Two', 16], ['Three', 16], ['Four', 16]])
+  assert.deepEqual(trips.splice(0), ['One', 'Two', 'Three', 'Four'].map(name => [name, Array(16).fill(36 * 64)]))
+
+  // Three source boxes do not fit back-to-back in two backpacks in this order,
+  // even though their combined contents fit two backpacks by stack count alone.
+  const boxedItems = [item('stone', 15 * 64, true), item('hopper', 23 * 64, true), item('glass', 15 * 64, true)]
+  withdraw(boxedItems)
+  await nextTurn()
+  assert.deepEqual(trips.splice(0), [['One', [15 * 64]], ['Two', [23 * 64]], ['Three', [15 * 64]]])
+  withdraw(boxedItems, 2)
+  await nextTurn()
+  assert.deepEqual(trips, [['One', [15 * 64, 23 * 64]], ['Two', [15 * 64]]])
+  assert.equal(plans, 4)
+  assert.equal(stockReservations.size, 0)
+  assert.equal(sourceReservations.byOrder.size, 0)
+  assert.equal(pool.inFlight.size, 0)
 })
 
-test('different item types share an open backpack before another Bot is assigned', () => {
-  const stone = { itemKey: 'stone', itemId: 'minecraft:stone', amount: 35 * 64 }
-  const bucket = { itemKey: 'bucket', itemId: 'minecraft:bucket', amount: 3 }
-  const stackSize = id => id === stone.itemId ? 64 : 1
-  const parts = splitWithdrawRequests([stone, bucket], 4, stackSize)
-  assert.deepEqual(parts.map(part => part.map(row => [row.itemKey, row.amount])), [
-    [['stone', 35 * 64], ['bucket', 1]],
-    [['bucket', 2]]
-  ])
-})
-
-test('personal warehouse plans use local child indices even when a fallback chest is unknown', async () => {
-  const requests = [
-    { itemKey: 'glass', itemId: 'minecraft:glass', requestIndex: 0, amount: 36 * 64 },
-    { itemKey: 'stone', itemId: 'minecraft:stone', requestIndex: 1, amount: 1 },
-    { itemKey: 'dirt', itemId: 'minecraft:dirt', requestIndex: 2, amount: 10 }
-  ]
-  const part = splitWithdrawRequests(requests, 2, () => 64,
-    row => row.requestIndex > 0 ? [{ key: 'shared-mixed-box', full: false }] : []).find(group => group.length === 2)
-  assert.deepEqual(part.map(row => row.requestIndex), [0, 1])
-  const owner = { uuid: 'alice', scope: 'personal' }
-  const service = Object.assign(Object.create(Service.prototype), {
-    warehouse: { resolveContainerApproach () {} },
-    db: { listSlotsForItemKey () {} },
-    withdrawSourceOwners: () => [owner],
-    buildWithdrawPlan: (_, rows) => ({ allocations: rows, notices: [] }),
-    collectWithdrawSourceContext: (_player, _owner, rows) => ({
-      requests: rows,
-      actions: [{ job: { request: rows[0] }, source: { chestId: 'fallback', approach: { status: 'unknown' } } }]
-    }),
-    buildWithdrawSourcePlan: context => ({ allocations: context.requests, notices: [] })
+test('planning leaves other Bots available and releases claims even if a child cannot start', async () => {
+  const pool = new BotTaskPool()
+  const first = worker('First')
+  const second = worker('Second')
+  const third = { ...worker('Third'), async runExclusive () { throw new Error('worker disconnected') } }
+  for (const bot of [first, second, third]) pool.register(bot)
+  const planning = deferred()
+  const otherJob = deferred()
+  const released = []
+  let attempts = 0
+  const order = pool.enqueue({
+    type: 'withdraw', username: 'Alice', maxBots: 3,
+    async prepareParallelBatch () {
+      attempts++
+      await planning.promise
+      return { attempt: attempts }
+    },
+    createParallelBatch (count, prepared) {
+      assert.equal(count, 2)
+      return {
+        runs: [bot => bot.botId, () => assert.fail('disconnected Bot should fail preflight')],
+        validate () {
+          assert.equal(pool.warehouseState.taskContext.getStore().username, 'Alice')
+          if (prepared.attempt === 1) throw Object.assign(new Error('slot changed'), { code: 'WITHDRAW_SOURCE_CHANGED' })
+        },
+        reserve (jobs) {
+          for (const job of jobs) job.part.releaseReservation = () => released.push(job.worker.botId)
+        }
+      }
+    }
   })
-  const result = await service.refineWithdrawPlanForRequest({ uuid: 'alice' }, owner, part)
-  assert.deepEqual(result.allocations.map(row => row.amount), [1, 10])
+  const unrelated = pool.enqueue({ type: 'deposit', username: 'Bob', run: () => otherJob.promise })
+  assert.equal(second.active.username, 'Bob')
+  planning.resolve()
+  const result = await order
+  assert.equal(attempts, 2)
+  assert.equal(result.parts[0].value, 'First')
+  assert.match(result.parts[1].reason.message, /worker disconnected/)
+  assert.deepEqual(released.sort(), ['First', 'Third'])
+  assert.equal(second.active.username, 'Bob')
+  otherJob.resolve()
+  await unrelated
+  assert.equal(pool.inFlight.size, 0)
 })
 
 test('a failed batch cannot clear a reused Bot or overwrite its receipt when notification fails', async t => {
@@ -395,31 +409,6 @@ test('private status aggregates the live collection capacity for the same order'
   assert.equal(active.returnRequestId, 'request')
   assert.equal(active.returnSlots, 5)
   assert.ok(active.collectMs > 0 && active.collectMs <= 2000)
-})
-
-test('withdrawal keeps shared box contents together and packs intact boxes into backpacks', () => {
-  const requests = [
-    { itemId: 'stone', itemKey: 'stone', amount: 128 },
-    { itemId: 'dirt', itemKey: 'dirt', amount: 64 },
-    { itemId: 'shulker_box', itemKey: 'mixed-box', amount: 1 },
-    { itemId: 'glass', itemKey: 'glass', amount: 3456 }
-  ]
-  const boxes = new Map([
-    ['stone', [{ key: 'mixed-box', full: false }]],
-    ['dirt', [{ key: 'mixed-box', full: false }]],
-    ['glass', [{ key: 'glass-box', full: true }]]
-  ])
-  const parts = splitWithdrawRequests(requests, 4, () => 64, request => boxes.get(request.itemKey) || [])
-  assert.deepEqual(parts.map(part => part.map(row => [row.itemKey, row.amount])), [
-    [['stone', 128], ['dirt', 64], ['mixed-box', 1], ['glass', 3456]]
-  ])
-  const glass = requests.at(-1)
-  const boxesToTake = splitWithdrawRequests([{ ...glass, amount: 37 * 1728 }], 4, () => 64,
-    () => [{ key: 'glass-box', full: true, count: 37 }])
-  assert.deepEqual(boxesToTake.map(part => part[0].amount), [36 * 1728, 1728])
-  const unpacked = splitWithdrawRequests([{ ...glass, looseOnly: true }], 4, () => 64,
-    () => [{ key: 'glass-box', full: true, count: 2 }])
-  assert.deepEqual(unpacked.map(part => part[0].amount), [1728, 1728])
 })
 
 test('a combined Web order uses the original single-Bot flow even with maxBots set', async t => {

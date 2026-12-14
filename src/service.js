@@ -8,7 +8,7 @@ const { isPlainCraftInput } = require('./craft/ingredients')
 const { itemLabel, localizeCraftMessage, formatPlanGap } = require('./craft/messages')
 const { findWithdrawPinyinItems } = require('./withdrawPinyin')
 const { planWithdrawSources, takeSourcePlan } = require('./withdrawSourcePlan')
-const { WITHDRAW_BACKPACK_SLOTS, splitWithdrawRequests, parallelReceipt } = require('./parallelStorage')
+const { WITHDRAW_BACKPACK_SLOTS, distributeWithdrawBatches, parallelReceipt } = require('./parallelStorage')
 const { ServuxClient, getEarlyPayloadLog, buildRegisterPacket } = require('./servux')
 const { nearestEntitySnapshot } = require('./entityDiagnostics')
 // 每日任务（/daily 菜单查询+自动领取）与基础动作命令：与 bot 托管平台
@@ -1985,6 +1985,7 @@ class CloudStoreService {
       rejectOnError: Boolean(options.rejectOnError),
       serializeStorage: options.serializeStorage,
       maxBots: options.maxBots,
+      prepareParallelBatch: options.prepareParallelBatch,
       createParallelBatch: options.createParallelBatch,
       onQueued: position => {
         if (options.silent) return
@@ -2009,13 +2010,13 @@ class CloudStoreService {
     return {
       serializeStorage: true,
       maxBots,
-      createParallelBatch: count => {
-        const batch = createBatch(count)
+      createParallelBatch: (count, prepared) => {
+        const batch = createBatch(count, prepared)
         return {
           ...batch,
           begin: () => requestId === undefined || this.db.beginWithdrawRequest(user.uuid, ownerUuid, requestId),
           runs: batch.runs.map((run, index) => worker => {
-            if (index === 0) {
+            if (index === 0 && batch.runs.length > 1) {
               this.notifyStorageUser(() => this.msg(user.username, `本单由 ${batch.runs.length} 台机器人分工，全部结束后再处理你的下一单。`, { detached: true }))
             }
             return run(worker)
@@ -2042,16 +2043,64 @@ class CloudStoreService {
     }
   }
 
-  splitParallelWithdraw (user, owner, requests, count) {
-    const owners = this.withdrawSourceOwners(user, owner)
-    const boxesFor = request => owners.flatMap(source => this.resolveShulkerRowsForWithdraw(source.uuid, request))
-      .filter(row => row.shulkerAmount > 0 && row.containedAmount > 0)
-      .map(row => ({
-        key: row.shulkerItemKey,
-        count: Number(row.shulkerAmount),
-        full: Number(row.containedAmount) === WHOLE_SHULKER_WITHDRAW_THRESHOLD && this.isFullSingleItemShulkerRow(row)
-      }))
-    return splitWithdrawRequests(requests, count, itemId => this.catalog.getStackSize(itemId), boxesFor, WHOLE_SHULKER_WITHDRAW_THRESHOLD)
+  async prepareParallelWithdraw (username, owner, requests) {
+    const player = this.getPlayer(username)
+    if (this.active) Object.assign(this.active, { player, owner, phase: 'prepare_withdraw' })
+    if (!await this.prepareWithdrawInventory()) return null
+    const plan = await this.refineWithdrawPlanForRequest(player, owner, requests)
+    if (this.isActiveCancelled()) return null
+    return { worker: this, player, plan, batches: this.splitAllocationsIntoInventoryBatches(plan.allocations) }
+  }
+
+  createParallelWithdrawBatch (prepared, owner, requests, limit, deliver) {
+    const { worker, player, plan, batches } = prepared
+    // The unlocated-owner fallback has no concrete slots to assign to different Bots.
+    const groups = distributeWithdrawBatches(batches, plan.sourceSelection?.reason === 'legacy_unlocated_owner_claim' ? 1 : limit)
+    const parts = groups.map((group, index) => {
+      if (groups.length === 1) return { worker, plan, batches, requests }
+      const coverage = this.sumWithdrawCoverageByKey(group.flat())
+      const indices = new Map()
+      const childRequests = []
+      for (const request of requests) {
+        const amount = coverage.get(this.withdrawCoverageKey(request))
+        if (!amount) continue
+        const requestIndex = childRequests.length
+        indices.set(request.requestIndex, requestIndex)
+        childRequests.push({ ...request, amount, requestIndex })
+      }
+      const childBatches = group.map(batch => batch.map(item => ({ ...item, requestIndex: indices.get(item.requestIndex) })))
+      return {
+        worker,
+        plan: { ...plan, notices: index === 0 ? plan.notices : [], allocations: childBatches.flat() },
+        batches: childBatches,
+        requests: childRequests
+      }
+    })
+    const reservations = worker.warehouse.withdrawSourceReservations
+    return {
+      runs: parts.map(part => bot => deliver(bot, part)),
+      validate: () => worker.assertWithdrawSourceAvailability(plan, player, owner, requests),
+      reserve: jobs => {
+        if (!plan.allocations.length) return
+        this.db.transaction(() => {
+          for (const [index, job] of jobs.entries()) {
+            const part = parts[index]
+            part.reservationId = `${job.worker.botId}:${job.part.id}`
+            this.db.reserveInventory(part.reservationId, part.plan.allocations)
+          }
+        })
+        for (const [index, job] of jobs.entries()) {
+          const part = parts[index]
+          reservations?.reserve(job.part, part.plan.allocations)
+          part.releaseReservation = job.part.releaseReservation = () => {
+            if (!part.reservationId) return
+            reservations?.release(job.part)
+            this.db.releaseInventoryReservation(part.reservationId)
+            part.reservationId = undefined
+          }
+        }
+      }
+    }
   }
 
   startWebDeposit (user, ownerUuid, requestId, maxBots = 1) {
@@ -2146,13 +2195,11 @@ class CloudStoreService {
       // A combined order keeps the same Bot for delivery and collection.
       const withdrawBotLimit = thenDeposit ? 1 : maxBots
       this.enqueueTask(user.username, 'withdraw', run, {
-        ...this.webStorageTaskOptions(user, ownerUuid, id, withdrawBotLimit, count => {
-          const parts = this.splitParallelWithdraw(user, owner, requests, count)
-          return {
-            runs: parts.map(part => worker => worker.handleWithdraw(user.username, '', owner, part, target,
-              { ...options, requestId: undefined, parallelDelivery: true }))
-          }
-        }),
+        prepareParallelBatch: worker => worker.prepareParallelWithdraw(user.username, owner, requests),
+        ...this.webStorageTaskOptions(user, ownerUuid, id, withdrawBotLimit, (count, prepared) =>
+          this.createParallelWithdrawBatch(prepared, owner, requests, count,
+            (worker, part) => worker.handleWithdraw(user.username, '', owner, part.requests, target,
+              { ...options, requestId: undefined, parallelDelivery: true, prepared: part }))),
         rejectOnError: id !== undefined,
         onCancelled: () => record('no_delivery', { outcome: 'cancelled', delivered: [], deposited: [] })
       }).then(result => this.completeParallelStorage(user.username, 'withdraw', result, record)).catch(failed)
@@ -2736,6 +2783,7 @@ class CloudStoreService {
         continueWithDeposit,
         returnRequestId: options.requestId,
         parallelDelivery: options.parallelDelivery,
+        prepared: options.prepared,
         trace
       }) || summary
       return summary
@@ -2757,8 +2805,15 @@ class CloudStoreService {
     }
   }
 
+  async prepareWithdrawInventory () {
+    await this.warehouse.goHomeIfAway()
+    if (this.isActiveCancelled()) return false
+    await this.flushResidual()
+    return !this.isActiveCancelled()
+  }
+
   async runWithdrawFlow (flow) {
-    const { username, player, storageOwner, requests, deliveryTarget, deliveryToOther, deliveryMode, continueWithDeposit, trace, identityRetries = 0 } = flow
+    const { username, player, storageOwner, requests, deliveryTarget, deliveryToOther, deliveryMode, continueWithDeposit, trace, prepared, identityRetries = 0 } = flow
     const msgActor = message => {
       this.msg(username, message)
     }
@@ -2788,13 +2843,11 @@ class CloudStoreService {
       })
       return shortagePlan
     }
-    await this.warehouse.goHomeIfAway()
-    if (this.isActiveCancelled()) return { status: 'cancelled', delivered: [], missing: [] }
-    await this.flushResidual()
+    if (prepared?.worker !== this && !await this.prepareWithdrawInventory()) return { status: 'cancelled', delivered: [], missing: [] }
     if (this.isActiveCancelled()) return { status: 'cancelled', delivered: [], missing: [] }
 
-    const reservationId = `${this.botId}:${this.active?.taskId || Date.now()}`
-    const plan = await this.planAndReserveWithdraw(player, storageOwner, requests, reservationId, trace)
+    const reservationId = prepared?.reservationId || `${this.botId}:${this.active?.taskId || Date.now()}`
+    const plan = prepared ? prepared.plan : await this.planAndReserveWithdraw(player, storageOwner, requests, reservationId, trace)
     if (!plan || this.isActiveCancelled()) return { status: 'cancelled', delivered: [], missing: [] }
     traceEvent(trace, 'plan', 'plan_result', {
       notices: plan.notices,
@@ -2845,7 +2898,7 @@ class CloudStoreService {
       '取货预留已建立，按当前散装库存重新计算缺口合成候选（仅记录，不执行合成）'
     )
 
-    const batches = this.splitAllocationsIntoInventoryBatches(plan.allocations)
+    const batches = prepared ? prepared.batches : this.splitAllocationsIntoInventoryBatches(plan.allocations)
     const multiItemWithdraw = deliveryMode === 'drop' && !continueWithDeposit &&
       new Set(plan.allocations.map(item => item.itemKey)).size >= 2
     traceEvent(trace, 'plan', 'batches_split', {
@@ -2897,16 +2950,20 @@ class CloudStoreService {
       if (!replacements.size) throw error
       const updatedRequests = requests.map(request => replacements.has(request.itemKey)
         ? { ...request, itemKey: replacements.get(request.itemKey) } : request)
-      this.warehouse.withdrawSourceReservations?.release(this.warehouse.leaseOwner)
-      this.db.releaseInventoryReservation(reservationId)
-      if (this.active) this.active.reservationId = ''
+      if (prepared) {
+        prepared.releaseReservation?.()
+      } else {
+        this.warehouse.withdrawSourceReservations?.release(this.warehouse.leaseOwner)
+        this.db.releaseInventoryReservation(reservationId)
+        if (this.active) this.active.reservationId = ''
+      }
       this.db.clearRecoveryTask(this.botId)
       traceEvent(trace, 'plan', 'item_identity_replan', {
         changes: error.keyUpdates,
         attempt: identityRetries + 1,
         decision: '同格同名物品更新，数量和归属已保留；未搬运或交付，释放旧预留并重新规划'
       })
-      return this.runWithdrawFlow({ ...flow, requests: updatedRequests, identityRetries: identityRetries + 1 })
+      return this.runWithdrawFlow({ ...flow, requests: updatedRequests, prepared: undefined, identityRetries: identityRetries + 1 })
     }
     if (attempt.cancelled || attempt.aborted) {
       return withShortagePlan({ status: attempt.aborted ? 'aborted' : 'cancelled', delivered: this.mergeItems(attempt.allDeducted), missing: [] })

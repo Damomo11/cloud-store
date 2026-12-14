@@ -351,6 +351,28 @@ test('ambiguous same-key owner batches fail before moving physical items', async
   ]), /多个取货归属/)
 })
 
+test('parallel withdrawal executes the assigned batches without planning or splitting again', async () => {
+  const fixture = createFixture([10, 10])
+  const owner = { uuid: 'vault-1', username: 'Vault', scope: 'custom', vaultName: '测试仓库' }
+  fixture.service.planAndReserveWithdraw = async () => assert.fail('the order is already planned and reserved')
+  fixture.service.splitAllocationsIntoInventoryBatches = () => assert.fail('the worker must keep the assigned batch boundaries')
+  fixture.service.taskPool = { playerDeliveries: { acquire: async () => () => {} } }
+  const request = { ...fixture.allocation, amount: 20 }
+  const prepared = {
+    worker: fixture.service,
+    reservationId: 'existing-reservation',
+    plan: { notices: [], allocations: [request] },
+    batches: [[fixture.allocation], [fixture.allocation]]
+  }
+
+  const result = await fixture.service.handleWithdraw('Alice', '', owner, [request], 'Alice', { parallelDelivery: true, prepared })
+
+  assert.equal(result.status, 'delivered')
+  assert.equal(fixture.getWithdrawCalls(), 2)
+  assert.equal(fixture.getTeleportCalls(), 2)
+  assert.equal(result.delivered[0].amount, 20)
+})
+
 test('combined deposit starts with the same Bot still at the player after the last drop', async () => {
   const fixture = createFixture([10])
   const owner = { uuid: 'vault-1', username: 'Vault', scope: 'custom', vaultName: '测试仓库' }

@@ -509,19 +509,54 @@ class BotTaskPool {
     }
   }
 
+  storageBatchWorkers (first, limit) {
+    const workers = [first]
+    for (const candidate of this.workers) {
+      if (workers.length >= limit) break
+      if (this.availableWorker(candidate) &&
+        !workers.some(worker => worker === candidate || (candidate.botId && candidate.botId === worker.botId))) {
+        workers.push(candidate)
+      }
+    }
+    return workers
+  }
+
   async runStorageBatch (first, task) {
     if (task.storagePlayer) this.activeStoragePlayers.add(task.storagePlayer)
     try {
-      const workers = [first]
-      for (const candidate of this.workers) {
-        if (workers.length >= task.maxBots) break
-        if (this.availableWorker(candidate) &&
-          !workers.some(worker => worker === candidate || (candidate.botId && candidate.botId === worker.botId))) {
-          workers.push(candidate)
+      let workers = this.storageBatchWorkers(first, task.maxBots)
+      let batch
+      if (workers.length > 1 && task.prepareParallelBatch) {
+        first = workers.find(worker => worker.warehouse?.isNearKnownWarehouse?.()) || first
+        for (let attempt = 0; ; attempt++) {
+          task.botId = first.botId
+          this.inFlight.set(first, task)
+          let prepared
+          try {
+            prepared = await this.runWorker(first, task, task.prepareParallelBatch)
+          } finally {
+            this.inFlight.delete(first)
+          }
+          if (!prepared || this.fused || this.reloadStopping || !this.workers.has(first) || !this.availableWorker(first)) {
+            notifyTaskCancelled(task, 'worker-unavailable')
+            task.resolve(null)
+            return
+          }
+          // Other Bots can take work while the first Bot plans. Only claim those
+          // still idle when the actual backpack batches are ready.
+          workers = this.storageBatchWorkers(first, task.maxBots)
+          batch = task.createParallelBatch(workers.length, prepared)
+          try {
+            this.warehouseState.taskContext.run(task, () => batch.validate?.())
+            break
+          } catch (error) {
+            if (error.code !== 'WITHDRAW_SOURCE_CHANGED' || attempt > 0) throw error
+          }
         }
+      } else if (workers.length > 1) {
+        batch = task.createParallelBatch(workers.length)
       }
-      const batch = workers.length > 1 ? task.createParallelBatch(workers.length) : null
-      if (!batch || batch.runs.length < 2) {
+      if (!batch || (!task.prepareParallelBatch && batch.runs.length < 2)) {
         await this.run(first, { ...task, storagePlayer: null })
         return
       }
@@ -539,6 +574,7 @@ class BotTaskPool {
           run
         }
       }))
+      batch.reserve?.(jobs)
       // Reserve all workers before starting any run. A part may trigger dispatch
       // again while entering runExclusive, before its first await.
       const promises = jobs.map(({ worker, part }) => new Promise((resolve, reject) => {
@@ -553,8 +589,19 @@ class BotTaskPool {
       task.reject(error)
     } finally {
       if (task.storagePlayer) this.activeStoragePlayers.delete(task.storagePlayer)
+      this.resolveFuseDrain()
       this.dispatch()
     }
+  }
+
+  runWorker (worker, task, run) {
+    return this.warehouseState.taskContext.run(task, () => worker.runExclusive(task.username, task.type, () => run(worker), {
+      taskId: task.id,
+      enqueuedAt: task.enqueuedAt,
+      startedAt: Date.now(),
+      commandLogId: task.commandLogId || 0,
+      exclusive: Boolean(task.exclusive)
+    }))
   }
 
   async run (worker, task) {
@@ -563,13 +610,12 @@ class BotTaskPool {
     if (serializedPlayer) this.activeStoragePlayers.add(serializedPlayer)
     this.inFlight.set(worker, task)
     try {
-      const result = await this.warehouseState.taskContext.run(task, () => worker.runExclusive(task.username, task.type, () => task.run(worker), {
-        taskId: task.id,
-        enqueuedAt: task.enqueuedAt,
-        startedAt: Date.now(),
-        commandLogId: task.commandLogId || 0,
-        exclusive: Boolean(task.exclusive)
-      }))
+      let result
+      try {
+        result = await this.runWorker(worker, task, task.run)
+      } finally {
+        task.releaseReservation?.()
+      }
       task.resolve(result)
     } catch (error) {
       if (task.rejectOnError) {
