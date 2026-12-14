@@ -19,9 +19,26 @@ const { planTransfer } = require('./craft/transfer-plan')
 const { planCraftChestRoute } = require('./craft/withdraw-route')
 const { orderWithdrawCandidates } = require('./withdrawRoute')
 const { ServuxClient } = require('./servux')
+const { confirmDropPickup } = require('./withdrawHandoff')
 
 function foreignPendingBarrels (db, botId) {
   return new Set((db.listSlotLedgerPending?.() || []).filter(row => row.botId !== botId).map(row => row.chestId))
+}
+
+function pickDepositStacks (items, keep, limits, catalog) {
+  if (!keep) return items
+  const rows = items.map(item => ({ item, key: catalog.fromPrismarineItem(item).itemKey }))
+  const remaining = new Map()
+  for (const { item, key } of rows) remaining.set(key, (remaining.get(key) || 0) + item.count)
+  for (const [key, count] of remaining) {
+    remaining.set(key, Math.min(count - (keep.get(key) || 0), limits.get(key) || 0))
+  }
+  return rows.filter(({ item, key }) => {
+    const available = remaining.get(key) || 0
+    if (available < item.count) return false
+    remaining.set(key, available - item.count)
+    return true
+  }).map(row => row.item)
 }
 
 class Warehouse {
@@ -215,7 +232,8 @@ class Warehouse {
     return this.depositInventoryForOwnerLocked(ownerUuid, username, {
       barrelLease: true,
       alreadyCredited: options.alreadyCredited,
-      ownersByKey: options.ownersByKey
+      ownersByKey: options.ownersByKey,
+      depositLimits: options.depositLimits
     })
   }
 
@@ -338,6 +356,15 @@ class Warehouse {
     await this.reconcilePendingSlotLedger()
     options = { ownerUuid: this.config.momoOwner, ...options }
     const creditedRemaining = new Map(options.alreadyCredited || [])
+    const quotaReason = '仓库额度不足，超过本次分配的物品未入该仓。'
+    // Keep a floor in the live inventory instead of trusting accumulated
+    // click counts. Re-opening a window can reveal an earlier transfer.
+    const keep = options.depositLimits && new Map(this.catalog.aggregatePrismarineItems(this.bot.inventory.items())
+      .map(item => [item.itemKey, Math.max(0, item.amount - (options.depositLimits.get(item.itemKey) || 0))]))
+    const limits = keep && new Map(options.depositLimits)
+    if (keep && !pickDepositStacks(this.bot.inventory.items(), keep, limits, this.catalog).length) {
+      return { stopReason: quotaReason, deposited: [] }
+    }
     const chests = this.db.listChests()
     if (!chests.length) {
       this.trace('error', 'deposit_no_registered_chests', {
@@ -397,6 +424,10 @@ class Warehouse {
     }
 
     while (this.bot.inventory.items().length) {
+      if (keep && !pickDepositStacks(this.bot.inventory.items(), keep, limits, this.catalog).length) {
+        stopReason = quotaReason
+        break
+      }
       const skipped = craftVisited
         ? new Set([...skippedNoProgress, ...craftVisited])
         : skippedNoProgress
@@ -497,7 +528,7 @@ class Warehouse {
           // The bot inventory snapshot can lag behind the open window after a
           // shift-click. Use the window's live player-inventory slots so a
           // moved item is not clicked again through its stale slot number.
-          const items = this.currentDepositItemsFromContainer(container)
+          const items = pickDepositStacks(this.currentDepositItemsFromContainer(container), keep, limits, this.catalog)
           if (!items.length) break
           this.markSlotLedgerPending(chest.chestId, depositContext)
           // 普通存入走"定落点两次点击"：落点只挑本 bot 预占的格子（拿起→
@@ -510,6 +541,11 @@ class Warehouse {
               ? await this.tryDepositPlannedInto(container, items, chest.chestId, ownerFor)
               : await this.tryDepositAllInto(container, items)
             if (batch.moved > 0) {
+              if (limits) {
+                for (const item of batch.deposited || []) {
+                  limits.set(item.itemKey, Math.max(0, (limits.get(item.itemKey) || 0) - item.amount))
+                }
+              }
               progress = true
               movedInChest += batch.moved
               deposited.push(...(batch.deposited || []))
@@ -6954,6 +6990,42 @@ class Warehouse {
       await this.waitDropCooldown(startedAt)
     }
     return this.mergeItems(dropped)
+  }
+
+  async dropItemsWithPickupConfirmation (username, requestedItems, signal) {
+    const delivered = []
+    const requested = this.mergeItems(requestedItems || [])
+    if (this.bot.currentWindow) {
+      this.bot.closeWindow(this.bot.currentWindow)
+      await sleep(150)
+    }
+    const timeoutMs = Math.max(500, Number(this.config.timing?.dropConfirmTimeoutMs || 5000))
+    const identify = item => this.catalog.fromPrismarineItem(item).itemKey
+    for (const request of requested) {
+      let remaining = request.amount
+      while (remaining > 0) {
+        if (signal?.aborted) return { delivered: this.mergeItems(delivered), confirmed: false }
+        const item = this.bot.inventory.items().find(entry => identify(entry) === request.itemKey)
+        const recipient = this.resolvePlayerEntity(username)
+        if (!item || !Number.isInteger(recipient?.id)) return { delivered: this.mergeItems(delivered), confirmed: false }
+        try {
+          await this.lookAtPlayer(username)
+        } catch (error) {
+          this.debug(`verified handoff: unable to aim: ${error?.message || error}`)
+          return { delivered: this.mergeItems(delivered), confirmed: false }
+        }
+        const amount = Math.min(remaining, item.count)
+        const result = await confirmDropPickup({
+          bot: this.bot, identify, itemKey: request.itemKey, amount, recipientId: recipient.id, timeoutMs, signal,
+          drop: () => this.dropSlotAmountFast(item, amount)
+        })
+        if (result.pickedUp > 0) delivered.push({ ...request, amount: result.pickedUp })
+        if (!result.confirmed) return { delivered: this.mergeItems(delivered), confirmed: false }
+        remaining -= amount
+        if (remaining > 0 && !signal?.aborted) await this.waitForInventoryIdle([request.itemKey])
+      }
+    }
+    return { delivered: this.mergeItems(delivered), confirmed: true }
   }
 
   async dropItemsToPlayer (username, requestedItems) {

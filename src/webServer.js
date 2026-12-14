@@ -11,6 +11,17 @@ const { logLocalError } = require('./localErrorLog')
 const { compactInventory, detailVersion } = require('./inventorySummary')
 const { snapshotConsoleLogs, pushPanelLog, isConsoleLogBufferInstalled } = require('./consoleLogBuffer')
 
+function webStorageOptions (body) {
+  const { requestId, maxBots } = body
+  if (maxBots !== undefined && (!Number.isSafeInteger(maxBots) || maxBots < 1)) {
+    throw new Error('最大机器人数量必须是大于 0 的整数。')
+  }
+  return {
+    ...(requestId !== undefined ? { requestId } : {}),
+    ...(maxBots > 1 ? { maxBots } : {})
+  }
+}
+
 const beijingFormatter = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai',
   year: 'numeric',
@@ -842,7 +853,8 @@ class CloudStoreWebServer {
     const ownerUuid = String(body.ownerUuid || user.uuid)
     this.requireOwnerAccess(user, ownerUuid)
     const service = this.requireService()
-    const message = service.startWebDeposit(user, ownerUuid, body.requestId)
+    const { requestId, maxBots } = webStorageOptions(body)
+    const message = service.startWebDeposit(user, ownerUuid, requestId, maxBots)
     return { ok: true, message, active: this.activeSnapshot(), ownActive: this.activeSnapshot(user) }
   }
 
@@ -851,7 +863,7 @@ class CloudStoreWebServer {
     const ownerUuid = String(body.ownerUuid || user.uuid)
     this.requireOwnerAccess(user, ownerUuid)
     const service = this.requireService()
-    const options = body.requestId === undefined ? {} : { requestId: body.requestId }
+    const options = webStorageOptions(body)
     const message = Array.isArray(body.items)
       ? service.startWebWithdrawMany(user, ownerUuid, body.items, body.targetUsername, options)
       : service.startWebWithdraw(user, ownerUuid, body.item, body.amount, body.targetUsername, options)
@@ -869,8 +881,7 @@ class CloudStoreWebServer {
     if (!this.isSameUsername(targetUsername, user.username)) {
       throw new Error('存取组合只能由本人接收物品，不能指定其他目标玩家。')
     }
-    const options = { continueWithDeposit: true }
-    if (body.requestId !== undefined) options.requestId = body.requestId
+    const options = { continueWithDeposit: true, ...webStorageOptions(body) }
     const message = Array.isArray(body.items)
       ? service.startWebWithdrawMany(user, ownerUuid, body.items, targetUsername, options)
       : service.startWebWithdraw(user, ownerUuid, body.item, body.amount, targetUsername, options)
@@ -3681,7 +3692,12 @@ GET /api/admin/inventory/slots?ownerUuid=归属UUID&itemKey=物品key
     const service = this.serviceProvider()
     const pool = service?.taskPool?.snapshot()
     const matches = task => Boolean(task) && (!user || this.isSameUsername(task.username, user.username) || this.isSameUsername(task.targetUsername, user.username))
-    const active = pool?.active?.find(matches) || (matches(service?.active) ? service.active : null)
+    const activeTasks = pool?.active?.length ? pool.active : service?.active ? [service.active] : []
+    const now = Date.now()
+    const collecting = user ? activeTasks.filter(task =>
+      this.isSameUsername(task.username, user.username) && task.phase === 'deposit_collecting' &&
+      task.returnRequestId && !task.cancelled && !task.depositStopReason && task.returnUntil > now && task.returnSlots > 0) : []
+    const active = collecting[0] || activeTasks.find(matches) || (matches(service?.active) ? service.active : null)
     const queuedTasks = (pool?.queued || []).filter(matches)
     const ownCraft = user && (!active || (['craft', 'craft_recovery'].includes(active.type) && this.isSameUsername(active.username, user.username)))
     const botName = active?.botName || service?.bot?.username || ''
@@ -3709,6 +3725,12 @@ GET /api/admin/inventory/slots?ownerUuid=归属UUID&itemKey=物品key
         message: `任务排队中（共 ${queuedTasks.length} 个）`
       }
     }
+    const windows = collecting.filter(task => task.returnRequestId === active.returnRequestId)
+    let returnSlots = windows.reduce((sum, task) => sum + task.returnSlots, 0)
+    if (returnSlots && active.owner?.uuid && service?.getStorageQuota) {
+      const quota = service.getStorageQuota(active.owner.uuid, active.owner.scope)
+      returnSlots = Math.max(0, Math.min(returnSlots, quota.quotaSlots - quota.usedSlots))
+    }
     return {
       type: active.type,
       username: active.username,
@@ -3718,9 +3740,12 @@ GET /api/admin/inventory/slots?ownerUuid=归属UUID&itemKey=物品key
       totalBatches: active.totalBatches || 0,
       botName,
       ...progress,
-      ...(user && this.isSameUsername(active.username, user.username) && active.phase === 'deposit_collecting' &&
-        active.returnRequestId && !active.cancelled && !active.depositStopReason && active.returnUntil > Date.now()
-        ? { returnRequestId: active.returnRequestId, collectMs: active.returnUntil - Date.now(), returnSlots: active.returnSlots }
+      ...(windows.length
+        ? {
+            returnRequestId: active.returnRequestId,
+            collectMs: Math.min(...windows.map(task => task.returnUntil)) - now,
+            returnSlots
+          }
         : {}),
       queuedCount: queuedTasks.length,
       message: this.activePhaseMessage(active)
@@ -3738,10 +3763,13 @@ GET /api/admin/inventory/slots?ownerUuid=归属UUID&itemKey=物品key
       deposit_return_home: '返回仓库中',
       deposit_storing: '入库中',
       prepare_withdraw: '准备取货',
+      await_parallel_delivery: '等待其他 Bot 完成交付',
       withdraw_from_chests: '正在从木桶取货',
+      withdraw_wait_handoff: '等待同一玩家的上一批交付结束',
       withdraw_teleport_to_player: `已发送 tpa，等待 ${target} 接受`,
       withdraw_tpa_timeout_return_home: '对方未接受，正在回仓库',
       withdraw_dropping: `${target} 已接受，正在丢物品`,
+      withdraw_confirming_pickup: `${target} 已接受，正在核对拾取`,
       withdraw_return_home: '取货完成，正在回仓库',
       quota_check: '检查额度中'
     }
