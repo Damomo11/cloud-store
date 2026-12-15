@@ -127,6 +127,7 @@ async function openServerContainer (warehouse, chest, catalog, bot, options = {}
   const windowId = packet => packet?.windowId ?? packet?.containerId
   let inventoryStart = null
   let inventoryEnd = null
+  let receivedContent = false
   const emptySlot = () => registry.supportFeature('itemsWithComponents') ? { itemCount: 0 } : { present: false }
   const decodePacket = packet => {
     if (!Array.isArray(packet?.items) || !Number.isInteger(inventoryStart) || !Number.isInteger(inventoryEnd) ||
@@ -148,6 +149,7 @@ async function openServerContainer (warehouse, chest, catalog, bot, options = {}
   const onOpen = packet => {
     opened.clear()
     packets.length = 0
+    receivedContent = false
     latest = null
     decodeError = null
     offhandMismatch = false
@@ -179,6 +181,7 @@ async function openServerContainer (warehouse, chest, catalog, bot, options = {}
       invalidate()
     }
     if (!opened.has(id)) return
+    receivedContent = true
     invalidate()
     if (Array.isArray(items)) {
       const copy = deserialize(serialize({ ...packet, windowId: windowId(packet), items }))
@@ -278,6 +281,15 @@ async function openServerContainer (warehouse, chest, catalog, bot, options = {}
     const end = container?.inventoryEnd
     inventoryStart = start
     inventoryEnd = end
+    // Opening may resolve after the header but before its full content packet.
+    // Wait only for the first content; an already invalidated snapshot still fails closed.
+    if (!receivedContent && Number.isInteger(start) && Number.isInteger(end) && end - start === 36) {
+      const timeoutMs = Math.max(1, Math.min(60000, Number(warehouse.config?.timing?.openContainerTimeoutMs) || 8000))
+      const deadline = Date.now() + timeoutMs
+      while (!receivedContent && opened.has(container?.id) && bot.currentWindow === container && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, Math.min(10, deadline - Date.now())))
+      }
+    }
     const packet = packets.findLast(value => value.windowId === container?.id)
     failureReason = !Number.isInteger(start) || !Number.isInteger(end) || end - start !== 36 ? 'invalid_inventory_bounds'
       : !packet ? 'no_current_content'

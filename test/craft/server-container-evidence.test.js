@@ -52,7 +52,7 @@ test('craft window evidence can be reused only while revision, owner, cursor and
   }
 })
 
-async function retainedFixture (afterContent, options, { fillHotbar = false, fillOffhand = false, omitInventorySlots = false } = {}) {
+async function retainedFixture (afterContent, options, { fillHotbar = false, fillOffhand = false, omitInventorySlots = false, contentDelayMs = 0, openTimeoutMs = 50 } = {}) {
   const openOptions = options === undefined
     ? { keepEvidence: true, validateOffhand: true }
     : { validateOffhand: true, ...options }
@@ -74,10 +74,15 @@ async function retainedFixture (afterContent, options, { fillHotbar = false, fil
   if (fillOffhand) bot.inventory.updateSlot(45, new Item(catalog.mcData.itemsByName.dirt.id, 1))
   const content = { windowId: 5, stateId: 1, items: container.slots.map(value => value ? Item.toNotch(value) : { itemCount: 0 }), carriedItem: { itemCount: 0 } }
   const warehouse = {
+    config: { timing: { openContainerTimeoutMs: openTimeoutMs } },
     openContainerAt: async () => {
       bot._client.emit('open_window', { windowId: 5 })
-      bot._client.emit('window_items', content)
-      afterContent?.(bot._client, content, Item.toNotch(new Item(catalog.mcData.itemsByName.stone.id, 1)))
+      const sendContent = () => {
+        bot._client.emit('window_items', content)
+        afterContent?.(bot._client, content, Item.toNotch(new Item(catalog.mcData.itemsByName.stone.id, 1)))
+      }
+      if (contentDelayMs > 0) setTimeout(sendContent, contentDelayMs)
+      else sendContent()
       return container
     },
     closeContainerQuietly: () => {}
@@ -92,6 +97,24 @@ async function retainedFixture (afterContent, options, { fillHotbar = false, fil
     emptyOffhand: { itemCount: 0 }
   }
 }
+
+test('opening accepts full server content arriving after the window-open promise resolves', async () => {
+  const f = await retainedFixture(undefined, undefined, { contentDelayMs: 10, openTimeoutMs: 200 })
+  try {
+    assert.equal(f.evidence.current().stateId, 1)
+    assert.equal(f.evidence.isReusable(), true)
+  } finally { f.evidence.dispose() }
+})
+
+test('opening still times out when the header has no complete content within the configured wait', async () => {
+  await assert.rejects(retainedFixture(undefined, undefined, { contentDelayMs: 40, openTimeoutMs: 5 }),
+    /没有收到当前容器完整的服务端快照/)
+})
+
+test('a new server window during the content wait invalidates the earlier opening', async () => {
+  await assert.rejects(retainedFixture(client => client.emit('open_window', { windowId: 6 }), undefined,
+    { contentDelayMs: 10, openTimeoutMs: 200 }), /没有收到当前容器完整的服务端快照/)
+})
 
 for (const [label, name, packet] of [
   ['current slot update', 'set_slot', (content, held) => ({ windowId: 5, slot: 0, item: held })],
