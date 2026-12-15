@@ -4,6 +4,7 @@ const http = require('node:http')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const vm = require('node:vm')
 const StoreDb = require('../src/db')
 const Web = require('../src/webServer')
 const Service = require('../src/service')
@@ -66,12 +67,76 @@ test('invite page and binding use the logged-in player and allow accounts withou
   const bound = await (await bind(bob, initial.code.toLowerCase())).json()
   assert.equal(bound.incoming.username, inviter.username)
   assert.equal(bound.incoming.status, 'pending')
+  const retried = await (await bind(bob, initial.code)).json()
+  assert.deepEqual(retried.incoming, bound.incoming)
   assert.equal((await data(alice)).outgoing[0].username, invitee.username)
   assert.equal((await data(chris)).incoming, null)
   assert.match((await (await bind(bob, (await data(chris)).code)).json()).error, /只能绑定一次/)
 
   const existingPlayer = await (await bind(alice, (await data(chris)).code)).json()
   assert.equal(existingPlayer.incoming.username, other.username)
+
+  const setBoundTime = db.db.prepare('UPDATE referrals SET bound_at_ms = ? WHERE invitee_uuid = ?')
+  for (let index = 1; index <= 22; index++) {
+    const uuid = 'invitee-' + index
+    db.upsertPlayer(uuid, 'Player' + index)
+    db.referrals.bind(uuid, initial.code)
+    setBoundTime.run(100 + index, uuid)
+  }
+  setBoundTime.run(1, invitee.uuid)
+  const fetchPage = async page => (await request('/api/referrals?page=' + page, alice)).json()
+  const [first, second, last, invalid] = await Promise.all([fetchPage(1), fetchPage(2), fetchPage(100), fetchPage('bad')])
+  assert.deepEqual([first.page, second.page, last.page, invalid.page], [1, 2, 3, 1])
+  assert.deepEqual([first.total, first.totalPages, first.pageSize], [23, 3, 10])
+  assert.deepEqual([first.outgoing.length, second.outgoing.length, last.outgoing.length], [10, 10, 3])
+  assert.deepEqual(first.outgoing, invalid.outgoing)
+  assert.deepEqual([...first.outgoing, ...second.outgoing, ...last.outgoing].map(row => row.username), [
+    ...Array.from({ length: 22 }, (_, index) => 'Player' + (22 - index)), invitee.username
+  ])
+})
+
+test('the page reports incomplete API responses and reloads a binding whose response was lost', async t => {
+  const config = structuredClone(DEFAULT_CONFIG)
+  const db = new StoreDb(':memory:', config)
+  t.after(() => db.close())
+  const web = new Web(db, config, () => null)
+  web.sendHtml = (_res, html) => html
+  const html = await web.handle({ method: 'GET', url: '/', headers: {} }, {})
+  const errors = []
+  const rendered = []
+  const button = {}
+  const input = { value: 'ABC234' }
+  let loginReloads = 0
+  const page = vm.createContext({
+    loadMe: async () => { loginReloads++ },
+    referralState: { busy: false, page: 2 },
+    referralError: (id, error) => { if (error) errors.push([id, error.message]) },
+    $: id => id === 'referralInput' ? input : button,
+    setReferralsBusy: () => {},
+    toast: () => {},
+    renderReferrals: data => rendered.push(data)
+  })
+  vm.runInContext(html.slice(html.indexOf('async function readApiResponse'), html.indexOf('function fileToDataUrl')), page)
+  vm.runInContext(html.slice(html.indexOf('async function submitReferral'), html.indexOf('async function purchaseSubscription')), page)
+  await assert.rejects(page.readApiResponse(new Response(null, { status: 401 }), '/api/referrals'), /重新登录/)
+  assert.equal(loginReloads, 1)
+  await assert.rejects(page.readApiResponse(new Response('<html>', { status: 502 }), '/api/referrals'), /HTTP 502/)
+  await assert.rejects(page.readApiResponse(new Response('{"ok":false,"error":"邀请码不存在"}', { status: 400 }), '/api/referrals/bind'), /邀请码不存在/)
+  page.post = () => page.readApiResponse(new Response(null, { status: 204 }), '/api/referrals/bind')
+  page.api = async (route, params) => {
+    assert.equal(route, '/api/referrals')
+    assert.equal(params.page, 2)
+    return { incoming: { username: inviter.username } }
+  }
+  await page.submitReferral()
+  assert.equal(rendered[0].incoming.username, inviter.username)
+  assert.equal(input.value, '')
+  assert.deepEqual(errors, [])
+  input.value = 'ABC234'
+  page.api = async () => ({ incoming: null })
+  await page.submitReferral()
+  assert.match(errors[0][1], /服务器未返回完整数据/)
+  assert.equal(input.value, 'ABC234')
 })
 
 test('confirmed deposits and self deliveries grant independent 30-day bonuses on top of the plan', async t => {

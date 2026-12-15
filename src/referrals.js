@@ -2,6 +2,7 @@ const { randomInt } = require('node:crypto')
 
 const CODE_LENGTH = 6
 const CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
+const PAGE_SIZE = 10
 const REWARD_SLOTS = 270
 const REWARD_DAYS = 30
 const REWARD_MS = REWARD_DAYS * 24 * 60 * 60 * 1000
@@ -58,7 +59,10 @@ class Referrals {
         INSERT INTO referrals (invitee_uuid, inviter_uuid, bound_at_ms)
         VALUES (?, ?, ?) ON CONFLICT(invitee_uuid) DO NOTHING
       `).run(inviteeUuid, owner.uuid, Date.now())
-      if (!result.changes) throw new Error('已绑定邀请码，每位玩家只能绑定一次。')
+      if (!result.changes) {
+        const bound = this.db.prepare('SELECT inviter_uuid AS uuid FROM referrals WHERE invitee_uuid = ?').get(inviteeUuid)
+        if (bound?.uuid !== owner.uuid) throw new Error('已绑定邀请码，每位玩家只能绑定一次。')
+      }
     }).immediate()
   }
 
@@ -81,7 +85,7 @@ class Referrals {
     return count * REWARD_SLOTS
   }
 
-  dataFor (player, now = Date.now()) {
+  dataFor (player, now = Date.now(), requestedPage = 1) {
     const uuid = this.store.canonicalPlayerUuid(player.uuid)
     const code = this.codeFor(uuid)
     const incoming = this.db.prepare(`
@@ -89,11 +93,16 @@ class Referrals {
       FROM referrals r LEFT JOIN players p ON p.uuid = r.inviter_uuid
       WHERE r.invitee_uuid = ?
     `).get(uuid)
+    const { total } = this.db.prepare('SELECT COUNT(*) AS total FROM referrals WHERE inviter_uuid = ?').get(uuid)
+    const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
+    const pageNumber = Number(requestedPage)
+    const page = Number.isSafeInteger(pageNumber) && pageNumber > 0 ? Math.min(pageNumber, totalPages) : 1
     const outgoing = this.db.prepare(`
       SELECT p.username, r.bound_at_ms AS boundAtMs, r.deposited_at_ms AS depositedAtMs, r.withdrawn_at_ms AS withdrawnAtMs
       FROM referrals r LEFT JOIN players p ON p.uuid = r.invitee_uuid
       WHERE r.inviter_uuid = ? ORDER BY r.bound_at_ms DESC, r.invitee_uuid
-    `).all(uuid)
+      LIMIT ? OFFSET ?
+    `).all(uuid, PAGE_SIZE, (page - 1) * PAGE_SIZE)
     const status = row => {
       const completedAtMs = row.depositedAtMs !== null && row.withdrawnAtMs !== null
         ? Math.max(row.depositedAtMs, row.withdrawnAtMs)
@@ -110,6 +119,10 @@ class Referrals {
       code,
       incoming: incoming ? status(incoming) : null,
       outgoing: outgoing.map(status),
+      page,
+      pageSize: PAGE_SIZE,
+      total,
+      totalPages,
       rewardSlots: REWARD_SLOTS,
       rewardDays: REWARD_DAYS,
       bonusSlots: this.bonusSlots(uuid, now)

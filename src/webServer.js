@@ -129,7 +129,7 @@ class CloudStoreWebServer {
       if (req.method === 'GET' && url.pathname === '/api/transactions') return this.sendJson(res, await this.apiTransactions(session, url))
       if (req.method === 'GET' && url.pathname === '/api/my/organizations') return this.sendJson(res, this.apiMyOrganizations(session))
       if (req.method === 'GET' && url.pathname === '/api/my/aliases') return this.sendJson(res, this.apiMyAliases(session, url))
-      if (req.method === 'GET' && url.pathname === '/api/referrals') return this.sendJson(res, this.apiReferrals(session))
+      if (req.method === 'GET' && url.pathname === '/api/referrals') return this.sendJson(res, this.apiReferrals(session, url.searchParams.get('page')))
       if (req.method === 'GET' && url.pathname === '/api/subscriptions') return this.sendJson(res, this.apiSubscriptions(session))
       if (req.method === 'GET' && url.pathname === '/api/admin/owners') return this.sendJson(res, this.apiAdminOwners(session))
       if (req.method === 'GET' && url.pathname === '/api/admin/warehouse-provisioning') return this.sendJson(res, this.apiAdminWarehouseProvisioning(session))
@@ -233,7 +233,7 @@ class CloudStoreWebServer {
         const user = this.requireUser(session)
         const body = await this.readBody(req)
         this.db.referrals.bind(user.uuid, body?.code)
-        return this.sendJson(res, this.apiReferrals(session))
+        return this.sendJson(res, this.apiReferrals(session, body?.page))
       }
       if (req.method === 'POST' && url.pathname === '/api/subscriptions/organization/create') {
         const body = await this.readBody(req)
@@ -551,9 +551,9 @@ class CloudStoreWebServer {
     }
   }
 
-  apiReferrals (session) {
+  apiReferrals (session, page) {
     const user = this.requireUser(session)
-    return { ok: true, ...this.db.referrals.dataFor(user) }
+    return { ok: true, ...this.db.referrals.dataFor(user, Date.now(), page) }
   }
 
   apiSubscriptions (session) {
@@ -4492,6 +4492,56 @@ const HTML = `<!doctype html>
     .warehouse-create-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
     .warehouse-create-card { padding: 16px; }
     .warehouse-create-card h3 { color: var(--gold); margin: 0 0 6px; }
+    .referrals-page { max-width: 1100px; margin: 0 auto; }
+    .referrals-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 0 0 22px; }
+    .referrals-heading h1 { margin: 0; scroll-margin-top: 16px; font-size: clamp(26px, 4vw, 34px); line-height: 1.2; }
+    .referrals-top, .referrals-actions { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 16px; margin-bottom: 16px; }
+    .referrals-card { min-width: 0; padding: clamp(16px, 2.5vw, 24px); border: 1px solid var(--line); border-radius: 14px; background: var(--panel); }
+    .referrals-card h2 { margin: 0 0 10px; font-size: 18px; line-height: 1.4; }
+    .referrals-share { background: linear-gradient(135deg, #2a2117, #1c1a1a 70%); border-color: #59452c; }
+    .referrals-card p { margin: 8px 0 0; }
+    .referrals-note { color: #b6b3af; font-size: 14px; line-height: 1.55; }
+    .referrals-share-line { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+    .referrals-code { color: var(--gold); font: 750 clamp(29px, 4.4vw, 45px)/1.15 "Cascadia Mono", Consolas, monospace; letter-spacing: .09em; }
+    .referrals-quota { display: flex; align-items: baseline; gap: 7px; margin-top: 3px; color: var(--gold); font-variant-numeric: tabular-nums; }
+    .referrals-quota strong { font-size: clamp(29px, 4.4vw, 42px); line-height: 1.2; }
+    .referrals-code-input { display: flex; gap: 8px; margin-top: 6px; }
+    .referrals-code-input input { flex: 1; min-width: 0; text-transform: uppercase; letter-spacing: .08em; }
+    .referrals-code-input input::placeholder { text-transform: none; letter-spacing: normal; }
+    .referrals-code-input button { flex: 0 0 auto; }
+    .referrals-steps { margin: 10px 0 0; padding-left: 1.4em; color: #c9c6c0; }
+    .referrals-steps li + li { margin-top: 5px; }
+    .referrals-guide { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+    .referrals-guide summary { color: var(--gold); cursor: pointer; }
+    .referrals-guide button { margin-top: 12px; }
+    .referrals-status { display: inline-block; padding: 3px 8px; border-radius: 6px; font-size: 12px; font-weight: 650; }
+    .referrals-status.pending { color: #f1ce8d; background: #3a2d20; }
+    .referrals-status.active { color: #a5e7ab; background: #203626; }
+    .referrals-status.expired { color: #c0bdc4; background: #303035; }
+    .referrals-bound { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+    .referrals-error { margin: 0 0 16px; padding: 10px 14px; border: 1px solid #754043; border-radius: 8px; background: #321f22; color: #ffb4b7; overflow-wrap: anywhere; }
+    .referrals-card .referrals-error { margin: 12px 0 0; }
+    .referrals-history { padding: 0; overflow: hidden; }
+    .referrals-history-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; padding: 16px 20px; border-bottom: 1px solid var(--line); }
+    .referrals-history-head h2 { margin: 0; }
+    .referrals-history th, .referrals-history td { padding: 11px 16px; text-align: left; white-space: normal; }
+    .referrals-history td { font-variant-numeric: tabular-nums; }
+    .referrals-history td:first-child { font-weight: 650; overflow-wrap: anywhere; }
+    .referrals-history th { background: #1d1d21; color: #b6b3af; }
+    .referrals-history .pager { margin: 0; padding: 12px 16px; border-top: 1px solid var(--line); }
+    @media (max-width: 760px) {
+      .referrals-top, .referrals-actions { grid-template-columns: minmax(0, 1fr); gap: 12px; margin-bottom: 12px; }
+      .referrals-heading { margin-bottom: 14px; }
+    }
+    @media (max-width: 520px) {
+      .referrals-history thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+      .referrals-history table, .referrals-history tbody { display: block; }
+      .referrals-history tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 12px; border-bottom: 1px solid var(--line); }
+      .referrals-history td { min-width: 0; padding: 4px 5px; border: 0; font-size: 13px; }
+      .referrals-history td:first-child { font-size: 15px; }
+      .referrals-history td:nth-child(3) { grid-column: 2; grid-row: 1; justify-self: end; }
+      .referrals-history td[data-label]::before { display: block; content: attr(data-label); color: #b6b3af; font-size: 12px; }
+    }
     .subscription-hero { border: 1px solid #4a3921; background: linear-gradient(135deg, #211b12, #17171a 58%, #121214); border-radius: 14px; padding: 24px; margin-bottom: 18px; display: flex; gap: 20px; justify-content: space-between; align-items: center; flex-wrap: wrap; }
     .subscription-balance { color: var(--gold); font-size: 30px; font-weight: 850; }
     .subscription-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 300px)); gap: 14px; justify-content: start; align-items: stretch; }
@@ -4758,35 +4808,69 @@ const HTML = `<!doctype html>
         </div>
         <div class="subscription-block"><div class="subscription-block-head"><h2>订购记录</h2></div><div id="subscriptionOrders" class="panel tablewrap"></div></div>
       </section>
-      <section id="referralsView" class="hidden">
-        <div class="toolbar"><div class="title">邀请码</div><button id="referralRefresh" class="primary">刷新</button></div>
-        <div class="subscription-hero">
-          <div><div class="muted">我的邀请码</div><code id="referralCode" class="subscription-balance">加载中</code></div>
-          <button id="referralCopy" class="primary" disabled>复制邀请码</button>
-          <div><div class="muted">当前个人仓库邀请奖励</div><strong id="referralBonus"></strong></div>
+      <section id="referralsView" class="referrals-page hidden" aria-labelledby="referralsTitle">
+        <header class="referrals-heading">
+          <h1 id="referralsTitle">邀请码</h1>
+          <button id="referralRefresh" class="primary" type="button">刷新</button>
+        </header>
+        <p id="referralError" class="referrals-error hidden" role="alert"></p>
+        <div class="referrals-top">
+          <section class="referrals-card referrals-share">
+            <h2>我的邀请码</h2>
+            <div class="referrals-share-line">
+              <code id="referralCode" class="referrals-code">—</code>
+              <button id="referralCopy" class="solid" type="button" disabled>复制邀请码</button>
+            </div>
+            <p class="referrals-note">把邀请码发给好友，好友绑定后就能开始计入存取进度。</p>
+          </section>
+          <section class="referrals-card">
+            <h2>当前奖励</h2>
+            <div class="referrals-quota"><strong id="referralBonus">—</strong><span>格</span></div>
+            <p id="referralRules" class="referrals-note"></p>
+          </section>
         </div>
-        <div class="panel">
-          <h3>绑定邀请</h3>
-          <form id="referralBindForm" class="alias-add hidden">
-            <label for="referralInput">对方的邀请码</label>
-            <input id="referralInput" placeholder="6 位邀请码" maxlength="6" autocomplete="off" required>
-            <button id="referralBind" class="solid" type="submit">确认绑定</button>
-          </form>
-          <p id="referralProgress" role="status" class="muted"></p>
-          <p id="referralRules"></p>
-          <details>
-            <summary>如何体验拆盒取货</summary>
-            <ol>
-              <li>把一种仓库里没有散装库存的物品装进潜影盒，在库存页点「远程存储」，把装好的盒子交给机器人。</li>
-              <li>刷新库存，关闭「显示潜影盒」，选中刚存入的盒内物品并取出。仓库开启快捷潜影盒取货时，散装不足的部分会从盒内取出。</li>
+        <div class="referrals-actions">
+          <section class="referrals-card">
+            <h2>绑定邀请</h2>
+            <form id="referralBindForm" class="hidden">
+              <label for="referralInput" class="referrals-note">对方的邀请码</label>
+              <div class="referrals-code-input">
+                <input id="referralInput" placeholder="输入 6 位邀请码" maxlength="6" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-describedby="referralBindHelp" required>
+                <button id="referralBind" class="solid" type="submit">确认绑定</button>
+              </div>
+              <p id="referralBindHelp" class="referrals-note">新老玩家均可绑定一次，绑定后无法更换。</p>
+            </form>
+            <div id="referralProgress" class="referrals-bound hidden" role="status"></div>
+            <p id="referralBindError" class="referrals-error hidden" role="alert"></p>
+          </section>
+          <section class="referrals-card">
+            <h2>达标条件</h2>
+            <ol class="referrals-steps">
+              <li>绑定后，实际存入物品一次。</li>
+              <li>为自己实际取出物品一次。</li>
             </ol>
-            <button id="referralInventory" class="primary" type="button">前往库存</button>
-          </details>
+            <details class="referrals-guide">
+              <summary>体验拆盒取货</summary>
+              <ol class="referrals-steps">
+                <li>选一种仓库里没有散装库存的物品，装进潜影盒后交给机器人入库。</li>
+                <li>在库存页关闭「显示潜影盒」，选择盒内物品取货。仓库启用快捷潜影盒取货时，机器人会从盒内补足散装缺口。</li>
+              </ol>
+              <button id="referralInventory" class="primary" type="button">前往库存</button>
+            </details>
+          </section>
         </div>
-        <div class="subscription-block">
-          <div class="subscription-block-head"><h2>邀请记录</h2></div>
-          <div id="referralRecords" class="panel tablewrap"></div>
-        </div>
+        <section class="referrals-card referrals-history" aria-labelledby="referralRecordsTitle">
+          <header class="referrals-history-head">
+            <h2 id="referralRecordsTitle">邀请记录</h2>
+            <span id="referralCount" class="referrals-note"></span>
+          </header>
+          <div id="referralRecords" class="tablewrap"><p class="referrals-note" style="padding:16px 20px">正在加载邀请记录…</p></div>
+          <div id="referralPager" class="pager hidden" aria-label="邀请记录分页">
+            <button id="referralPrev" class="primary" type="button" disabled>上一页</button>
+            <span id="referralPage" class="referrals-note" role="status"></span>
+            <button id="referralNext" class="primary" type="button" disabled>下一页</button>
+          </div>
+        </section>
       </section>
       <section id="helpView" class="hidden">
         <div class="toolbar">
@@ -5278,6 +5362,7 @@ const HTML = `<!doctype html>
 
   <script>
     const state = { view: 'inventory', myTab: 'organizations', myPersonalAliasItemKey: '', myGlobalAliasItemKey: '', user: null, owners: [], owner: '', items: [], tx: [], txPage: 1, txTotalPages: 1, txView: 'list', selected: new Map(), aliasMode: false, aliasItem: null, adminTab: 'inventory', adminAliasMode: false, adminGlobalAliasItem: null, adminOrganizationName: '', adminInventoryLoadId: 0, adminOwners: [], adminInventoryRows: new Map(), adminMismatchRows: new Map(), adminSelected: new Map(), adminChestSelectedSlots: new Map(), adminChestDetailData: null, slotModal: null, adminAliasItem: null, adminTxPage: 1, adminTxTotalPages: 1, adminTxView: 'list', adminPaymentPage: 1, adminPaymentTotalPages: 1, actionCooldownUntil: 0, actionCooldownTimer: null, iconRenderId: 0, activePoll: null, iconCache: new Map(), inventoryCache: new Map(), inventoryLoadId: 0, shulkerBoxView: false, adminShulkerBoxView: false, bulkItems: [], lastInventoryStats: null, iconScrollTimer: null, tipLocked: false, onlinePlayersTimer: null, loginChallengeTimer: null, loginChallengeExpiresAt: 0, loginChallengeCommand: '', subscriptionData: null, subscriptionOrganizationOwner: '', adminSubscriptionUserUuid: '' };
+    const referralState = { page: 1, totalPages: 1, loaded: false, busy: false };
     const $ = id => document.getElementById(id);
     const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
     const num = value => Number(value || 0).toLocaleString('zh-CN');
@@ -5285,28 +5370,31 @@ const HTML = `<!doctype html>
     const dateTime = value => Number(value || 0) > 0 ? new Date(Number(value)).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) : '';
     const toast = text => { $('toast').textContent = text || ''; };
 
+    async function readApiResponse(res, path) {
+      const data = await res.json().catch(() => null);
+      if (res.status === 401 && path !== '/api/me') loadMe().catch(() => {});
+      if (!data || typeof data !== 'object') {
+        const error = new Error(res.status === 401 ? '会话已失效，请重新登录。' :
+          '服务器未返回完整数据（HTTP ' + res.status + '），请刷新后重试。');
+        error.incompleteResponse = true;
+        throw error;
+      }
+      if (!res.ok || data.ok === false) throw new Error(data.error || '请求失败（HTTP ' + res.status + '）。');
+      return data;
+    }
+
     async function api(path, params = {}) {
       const url = new URL(path, location.origin);
       Object.entries(params).forEach(([key, value]) => {
         if (value !== undefined && value !== null && value !== '') url.searchParams.set(key, value);
       });
       const res = await fetch(url, { cache: 'no-store' });
-      const data = await res.json();
-      if (!res.ok || data.ok === false) {
-        if (res.status === 401 && path !== '/api/me') loadMe().catch(() => {});
-        throw new Error(data.error || res.statusText);
-      }
-      return data;
+      return readApiResponse(res, path);
     }
 
     async function post(path, body = {}) {
       const res = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-      const data = await res.json();
-      if (!res.ok || data.ok === false) {
-        if (res.status === 401) loadMe().catch(() => {});
-        throw new Error(data.error || res.statusText);
-      }
-      return data;
+      return readApiResponse(res, path);
     }
 
     function fileToDataUrl(file) {
@@ -5757,31 +5845,99 @@ const HTML = `<!doctype html>
       renderSidebarSubscription();
     }
 
+    function referralStatus(record) {
+      let label = '待存货和取货';
+      if (record.status === 'active') label = '奖励生效中';
+      else if (record.status === 'expired') label = '奖励已到期';
+      else if (record.depositedAtMs) label = '已存货，待取货';
+      else if (record.withdrawnAtMs) label = '已取货，待存货';
+      const kind = record.status === 'active' || record.status === 'expired' ? record.status : 'pending';
+      return '<span class="referrals-status ' + kind + '">' + label + '</span>';
+    }
+
+    function referralError(id, error) {
+      $(id).textContent = error instanceof TypeError ? '暂时无法连接仓库服务，请稍后重试。' : (error?.message || '');
+      $(id).classList.toggle('hidden', !error);
+    }
+
+    function setReferralsBusy(busy) {
+      referralState.busy = busy;
+      $('referralRefresh').disabled = busy;
+      $('referralInput').disabled = busy;
+      $('referralBind').disabled = busy;
+      $('referralPrev').disabled = busy || referralState.page <= 1;
+      $('referralNext').disabled = busy || referralState.page >= referralState.totalPages;
+      $('referralRecords').setAttribute('aria-busy', String(busy));
+    }
+
     function renderReferrals(data) {
-      const progress = record => {
-        if (record.status === 'expired') return '奖励已到期';
-        if (record.status === 'active') return '奖励生效中';
-        if (record.depositedAtMs) return '已存货，待取货';
-        if (record.withdrawnAtMs) return '已取货，待存货';
-        return '待存货和取货';
-      };
+      referralState.page = data.page || 1;
+      referralState.totalPages = data.totalPages || 1;
+      referralState.loaded = true;
       $('referralCode').textContent = data.code;
       $('referralCopy').disabled = false;
-      $('referralBonus').textContent = '+' + num(data.bonusSlots) + ' 格';
+      $('referralBonus').textContent = '+' + num(data.bonusSlots);
+      $('referralRules').textContent = '每位好友达标 +' + num(data.rewardSlots) + ' 格，有效 ' + num(data.rewardDays) +
+        ' 天，可叠加到个人仓库现有额度。';
       $('referralBindForm').classList.toggle('hidden', Boolean(data.incoming));
-      $('referralProgress').textContent = data.incoming
-        ? '邀请人 ' + (data.incoming.username || '未知玩家') + ' · ' + progress(data.incoming)
-        : '新老玩家都可绑定。每人只能绑定一次，请填写其他玩家的邀请码。';
-      $('referralRules').textContent = '绑定后，实际存入物品并为自己取出物品各一次，邀请人的个人仓库即增加 ' +
-        num(data.rewardSlots) + ' 格，有效 ' + num(data.rewardDays) + ' 天。多笔奖励可叠加到现有额度。';
+      $('referralProgress').classList.toggle('hidden', !data.incoming);
+      $('referralProgress').innerHTML = data.incoming
+        ? '<span>邀请人 <strong>' + esc(data.incoming.username || '未知玩家') + '</strong></span>' + referralStatus(data.incoming)
+        : '';
+      $('referralCount').textContent = '共 ' + num(data.total ?? data.outgoing.length) + ' 条';
+      $('referralPage').textContent = '第 ' + num(referralState.page) + ' / ' + num(referralState.totalPages) + ' 页';
+      $('referralPager').classList.toggle('hidden', referralState.totalPages <= 1);
       renderTable('referralRecords', ['受邀玩家', '绑定时间', '状态', '奖励到期'], data.outgoing.map(record =>
-        '<tr><td>' + esc(record.username || '未知玩家') + '</td><td>' + esc(dateTime(record.boundAtMs)) + '</td><td>' +
-        esc(progress(record)) + '</td><td>' + esc(dateTime(record.expiresAtMs) || '—') + '</td></tr>'
+        '<tr><td>' + esc(record.username || '未知玩家') + '</td><td data-label="绑定时间">' +
+        esc(dateTime(record.boundAtMs)) + '</td><td>' + referralStatus(record) +
+        '</td><td data-label="奖励到期">' + esc(dateTime(record.expiresAtMs) || '—') + '</td></tr>'
       ), '还没有邀请记录。');
     }
 
-    async function loadReferrals() {
-      renderReferrals(await api('/api/referrals'));
+    async function loadReferrals(page = referralState.page) {
+      if (referralState.busy) return;
+      setReferralsBusy(true);
+      referralError('referralError');
+      try {
+        renderReferrals(await api('/api/referrals', { page }));
+      } catch (error) {
+        referralError('referralError', error);
+        if (!referralState.loaded) renderTable('referralRecords', [], [], '邀请记录暂时无法加载。');
+      } finally {
+        setReferralsBusy(false);
+      }
+    }
+
+    async function submitReferral() {
+      if (referralState.busy) return;
+      referralError('referralBindError');
+      const input = $('referralInput');
+      const code = input.value.trim();
+      if (!/^[A-Za-z0-9]{6}$/.test(code)) {
+        referralError('referralBindError', new Error('请输入 6 位邀请码。'));
+        input.focus();
+        return;
+      }
+      setReferralsBusy(true);
+      $('referralBind').textContent = '绑定中…';
+      try {
+        let data;
+        try {
+          data = await post('/api/referrals/bind', { code, page: referralState.page });
+        } catch (error) {
+          if (!error.incompleteResponse && !(error instanceof TypeError)) throw error;
+          data = await api('/api/referrals', { page: referralState.page }).catch(() => null);
+          if (!data?.incoming) throw error;
+        }
+        renderReferrals(data);
+        input.value = '';
+        toast('邀请码已绑定。');
+      } catch (error) {
+        referralError('referralBindError', error);
+      } finally {
+        $('referralBind').textContent = '确认绑定';
+        setReferralsBusy(false);
+      }
     }
 
     async function purchaseSubscription(button) {
@@ -7948,7 +8104,10 @@ const HTML = `<!doctype html>
       if (view !== 'admin') stopAdminLogPolling();
       if (view === 'transactions') loadTransactions().catch(error => toast(error.message));
       if (view === 'subscriptions') loadSubscriptions().catch(error => toast(error.message));
-      if (view === 'referrals') loadReferrals().catch(error => toast(error.message));
+      if (view === 'referrals') {
+        if (window.matchMedia('(max-width: 860px)').matches) $('referralsTitle').scrollIntoView({ block: 'start' });
+        loadReferrals();
+      }
       if (view === 'my') loadMyCurrent().catch(error => toast(error.message));
       if (view === 'warehouseAdmin') loadWarehouseAdminOrganizations().catch(error => toast(error.message));
       if (view === 'mods') loadMods().catch(error => toast(error.message));
@@ -8130,18 +8289,16 @@ const HTML = `<!doctype html>
     });
     $('adminQuotaLoad').addEventListener('click', () => loadAdminQuotas().catch(error => toast(error.message)));
     $('subscriptionRefresh').addEventListener('click', () => loadSubscriptions().catch(error => toast(error.message)));
-    $('referralRefresh').addEventListener('click', () => loadReferrals().catch(error => toast(error.message)));
+    $('referralRefresh').addEventListener('click', () => loadReferrals());
+    $('referralPrev').addEventListener('click', () => loadReferrals(referralState.page - 1));
+    $('referralNext').addEventListener('click', () => loadReferrals(referralState.page + 1));
     $('referralInventory').addEventListener('click', () => setView('inventory'));
     $('referralCopy').addEventListener('click', () => {
       copyText($('referralCode').textContent).then(() => toast('已复制邀请码。')).catch(() => toast('复制失败，请手动选择邀请码。'));
     });
     $('referralBindForm').addEventListener('submit', event => {
       event.preventDefault();
-      runButtonTask($('referralBind'), '绑定中…', '邀请码已绑定', async () => {
-        const data = await post('/api/referrals/bind', { code: $('referralInput').value });
-        $('referralInput').value = '';
-        renderReferrals(data);
-      }).catch(error => toast(error.message));
+      submitReferral();
     });
     $('sidebarSubscription').addEventListener('click', () => setView('subscriptions'));
     $('subscriptionOrganization').addEventListener('change', event => { state.subscriptionOrganizationOwner = event.currentTarget.value; loadSubscriptions().catch(error => toast(error.message)); });
