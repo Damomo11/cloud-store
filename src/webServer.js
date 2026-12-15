@@ -4,6 +4,7 @@ const https = require('node:https')
 const crypto = require('node:crypto')
 const fs = require('node:fs')
 const path = require('node:path')
+const AdminAccounts = require('./adminAccounts')
 const { parseTslcCents } = require('./utils')
 const { parseLitematicData } = require('../scripts/litematic-materials')
 const { signCloudStoreToken } = require('./botPlatformSso')
@@ -153,6 +154,11 @@ class CloudStoreWebServer {
       if (req.method === 'GET' && url.pathname === '/api/admin/aliases') return this.sendJson(res, this.apiAdminAliases(session, url))
       if (req.method === 'GET' && url.pathname === '/api/admin/quotas') return this.sendJson(res, this.apiAdminQuotas(session, url))
       if (req.method === 'GET' && url.pathname === '/api/admin/users') return this.sendJson(res, this.apiAdminUsers(session))
+      if (req.method === 'GET' && url.pathname === '/api/admin/accounts') {
+        this.requireAdmin(session)
+        const accounts = new AdminAccounts(this.requireSubscriptions(), uuid => this.adminOwnerUsedSlots(uuid))
+        return this.sendJson(res, { ok: true, ...accounts.query(Object.fromEntries(url.searchParams)) })
+      }
       if (req.method === 'GET' && url.pathname === '/api/admin/subscription/users') return this.sendJson(res, this.apiAdminSubscriptionUsers(session, url))
       if (req.method === 'GET' && url.pathname === '/api/admin/subscription/user') return this.sendJson(res, this.apiAdminSubscriptionUser(session, url))
       if (req.method === 'GET' && url.pathname === '/api/admin/subscription/config') return this.sendJson(res, this.apiAdminSubscriptionConfig(session))
@@ -4024,6 +4030,7 @@ function parseCookies (header) {
 }
 
 const adminUI = require('./webAdmin')
+const accountUI = require('./webAccounts')
 const HTML = `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -4694,6 +4701,7 @@ const HTML = `<!doctype html>
       .command-row { grid-template-columns: 1fr; }
     }
     ${adminUI.styles}
+    ${accountUI.styles}
   </style>
 </head>
 <body>
@@ -5109,11 +5117,7 @@ const HTML = `<!doctype html>
           </div>
           <div id="adminUsersTable" class="panel tablewrap"></div>
         </section>
-        <section id="adminPlayers" class="hidden">
-          <div class="toolbar"><input id="adminPlayerQ" placeholder="搜索玩家或 UUID"><button id="adminPlayerLoad" class="primary">查询</button></div>
-          <div id="adminPlayerTable" class="panel tablewrap admin-stack"></div>
-          <div id="adminPlayerDetail" class="panel alias-detail-panel"><p class="muted">点击玩家右侧的“管理”查看余额、订阅和记录。</p></div>
-        </section>
+        ${accountUI.html}
         <section id="adminSubscriptions" class="hidden">
           ${adminUI.sections([['adminPlansPane', '套餐与设置'], ['adminPaymentsPane', '充值记录'], ['adminConflictPane', '身份冲突']])}
           <div id="adminPlansPane">
@@ -5130,8 +5134,8 @@ const HTML = `<!doctype html>
             <div class="panel"><div class="settings-grid"><label class="wide">测试日志<textarea id="adminPaymentRegexSample">✔ 收到「AMU471」转来的 5.00 TSLC，当前余额 29.00</textarea></label></div><div class="alias-add"><button id="adminPaymentRegexTest" class="primary">测试当前正则</button><span id="adminPaymentRegexResult" class="muted"></span></div></div>
           </div>
           <div id="adminPaymentsPane" class="hidden">
-            <h3 class="section-title">全部充值记录</h3><div id="adminPaymentRecords" class="panel tablewrap"></div>
-            <div class="pager"><button id="adminPaymentPrev">上一页</button><span id="adminPaymentPage" class="muted"></span><button id="adminPaymentNext">下一页</button></div>
+            <h3 class="section-title">全部充值记录</h3>
+            <button id="accountsShowPayments" class="primary">按玩家或日期查询充值记录 →</button>
             <h3 class="section-title">未识别到账日志</h3><div id="adminPaymentLogs" class="panel tablewrap"></div>
           </div>
           <div id="adminConflictPane" class="hidden">
@@ -5366,7 +5370,7 @@ const HTML = `<!doctype html>
   <div id="tooltip" class="tooltip"></div>
 
   <script>
-    const state = { view: 'inventory', myTab: 'organizations', myPersonalAliasItemKey: '', myGlobalAliasItemKey: '', user: null, owners: [], owner: '', items: [], tx: [], txPage: 1, txTotalPages: 1, txView: 'list', selected: new Map(), aliasMode: false, aliasItem: null, adminTab: 'inventory', adminAliasMode: false, adminGlobalAliasItem: null, adminOrganizationName: '', adminInventoryLoadId: 0, adminOwners: [], adminInventoryRows: new Map(), adminMismatchRows: new Map(), adminSelected: new Map(), adminChestSelectedSlots: new Map(), adminChestDetailData: null, slotModal: null, adminAliasItem: null, adminTxPage: 1, adminTxTotalPages: 1, adminTxView: 'list', adminPaymentPage: 1, adminPaymentTotalPages: 1, actionCooldownUntil: 0, actionCooldownTimer: null, iconRenderId: 0, activePoll: null, iconCache: new Map(), inventoryCache: new Map(), inventoryLoadId: 0, shulkerBoxView: false, adminShulkerBoxView: false, bulkItems: [], lastInventoryStats: null, iconScrollTimer: null, tipLocked: false, onlinePlayersTimer: null, loginChallengeTimer: null, loginChallengeExpiresAt: 0, loginChallengeCommand: '', subscriptionData: null, subscriptionOrganizationOwner: '', adminSubscriptionUserUuid: '' };
+    const state = { view: 'inventory', myTab: 'organizations', myPersonalAliasItemKey: '', myGlobalAliasItemKey: '', user: null, owners: [], owner: '', items: [], tx: [], txPage: 1, txTotalPages: 1, txView: 'list', selected: new Map(), aliasMode: false, aliasItem: null, adminTab: 'players', adminAliasMode: false, adminGlobalAliasItem: null, adminOrganizationName: '', adminInventoryLoadId: 0, adminOwners: [], adminInventoryRows: new Map(), adminMismatchRows: new Map(), adminSelected: new Map(), adminChestSelectedSlots: new Map(), adminChestDetailData: null, slotModal: null, adminAliasItem: null, adminTxPage: 1, adminTxTotalPages: 1, adminTxView: 'list', actionCooldownUntil: 0, actionCooldownTimer: null, iconRenderId: 0, activePoll: null, iconCache: new Map(), inventoryCache: new Map(), inventoryLoadId: 0, shulkerBoxView: false, adminShulkerBoxView: false, bulkItems: [], lastInventoryStats: null, iconScrollTimer: null, tipLocked: false, onlinePlayersTimer: null, loginChallengeTimer: null, loginChallengeExpiresAt: 0, loginChallengeCommand: '', subscriptionData: null, subscriptionOrganizationOwner: '' };
     const referralState = { page: 1, totalPages: 1, loaded: false, busy: false };
     const $ = id => document.getElementById(id);
     const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
@@ -5587,6 +5591,13 @@ const HTML = `<!doctype html>
       const data = await api('/api/me');
       if (!data.loggedIn) {
         if (state.view === 'admin') setView('inventory');
+        accounts.request++;
+        accounts.detail = null;
+        accounts.lists = {};
+        accounts.histories = {};
+        accounts.list = { view: 'players', page: 1 };
+        $('adminPlayerDetail').replaceChildren();
+        $('adminPlayerTable').replaceChildren();
         state.user = null;
         $('app').classList.add('hidden');
         $('login').classList.remove('hidden');
@@ -7951,35 +7962,7 @@ const HTML = `<!doctype html>
       ), '没有仓库额度。');
     }
 
-    async function loadAdminSubscriptionUsers() {
-      const data = await api('/api/admin/subscription/users', { q: $('adminPlayerQ').value });
-      renderTable('adminPlayerTable', ['玩家', '余额', '个人仓库', '当前套餐', '操作'], (data.rows || []).map(row =>
-        '<tr><td>' + esc(row.username) + '<div class="muted">' + esc(row.uuid) + '</div></td><td>' + money(row.balanceCents) + ' TSLC</td><td>' + (row.hasPersonalWarehouse ? '已创建' : '无') + '</td><td>' + esc(subscriptionStatusText(row.personal)) + '</td><td><button data-admin-sub-user="' + esc(row.uuid) + '">管理</button> <button data-ref-player="' + esc(row.uuid) + '">邀请明细</button></td></tr>'
-      ), '没有玩家。');
-      if (state.adminSubscriptionUserUuid && data.rows?.some(row => row.uuid === state.adminSubscriptionUserUuid)) await loadAdminSubscriptionUser(state.adminSubscriptionUserUuid);
-    }
-
-    function adminEntitlementCard(label, ownerUuid, entitlement) {
-      if (!entitlement) return '<div class="organization-card"><strong>' + esc(label) + '</strong><div class="muted">没有仓库</div></div>';
-      return '<div class="organization-card"><div class="organization-head"><div><strong>' + esc(label) + '</strong><div class="muted">' + esc(subscriptionStatusText(entitlement)) + '</div></div><div class="organization-actions">' +
-        (entitlement.status === 'active' ? '<button class="danger" data-admin-sub-cancel="' + esc(ownerUuid) + '">取消订阅</button>' : '') +
-        (entitlement.quotaMode === 'custom' ? '<button data-admin-quota-restore="' + esc(ownerUuid) + '">恢复套餐额度</button>' : '') +
-      '</div></div></div>';
-    }
-
-    async function loadAdminSubscriptionUser(uuid) {
-      const data = await api('/api/admin/subscription/user', { uuid });
-      state.adminSubscriptionUserUuid = data.player.uuid;
-      const ledgerRows = (data.ledger || []).map(row => '<tr><td>' + esc(dateTime(row.createdAtMs)) + '</td><td>' + esc(row.type) + '</td><td>' + (row.amountCents >= 0 ? '+' : '') + money(row.amountCents) + '</td><td>' + money(row.balanceAfterCents) + '</td><td>' + esc(row.adminUsername || '') + '</td></tr>');
-      const orderRows = (data.orders || []).map(row => '<tr><td>' + esc(dateTime(row.createdAtMs)) + '</td><td>' + esc(row.ownerUuid) + '</td><td>' + esc(row.planName) + '</td><td>' + money(row.priceCents) + '</td><td>' + esc(dateTime(row.newExpiresAtMs)) + '</td></tr>');
-      $('adminPlayerDetail').innerHTML =
-        '<h3>' + esc(data.player.username) + '</h3><div class="subscription-balance">' + money(data.wallet.balanceCents) + ' TSLC</div>' +
-        '<div class="alias-add"><select data-admin-wallet-operation><option value="add">增加</option><option value="subtract">扣除</option><option value="set">设置为</option></select><input data-admin-wallet-amount placeholder="TSLC 金额，例如 1.00"><button class="solid" data-admin-wallet-save="' + esc(data.player.uuid) + '">调整余额</button></div>' +
-        '<h3 class="section-title">订阅</h3>' + adminEntitlementCard('个人仓库', data.player.uuid, data.personal) +
-        (data.organizations || []).map(row => adminEntitlementCard('组织仓库：' + row.name, row.ownerUuid, row.entitlement)).join('') +
-        '<h3 class="section-title">余额流水</h3>' + tableMarkup(['时间', '类型', '变动', '余额', '管理员'], ledgerRows, '没有余额流水。') +
-        '<h3 class="section-title">订购记录</h3>' + tableMarkup(['时间', '仓库', '套餐', '实付', '到期日'], orderRows, '没有订购记录。');
-    }
+    ${accountUI.client}
 
     async function loadAdminSubscriptionConfig() {
       const data = await api('/api/admin/subscription/config');
@@ -8012,19 +7995,6 @@ const HTML = `<!doctype html>
       }).join('') + '</tbody></table>' : '<p class="muted">没有双 UUID 冲突。</p>';
       const logs = await api('/api/admin/subscription/logs');
       renderTable('adminPaymentLogs', ['时间', 'Bot', '完整消息'], (logs.rows || []).map(row => '<tr><td>' + esc(dateTime(row.createdAtMs)) + '</td><td>' + esc(row.botName) + '</td><td class="wrap">' + esc(row.message) + '</td></tr>'), '没有未识别到账日志。');
-      await loadAdminPaymentRecords();
-    }
-
-    async function loadAdminPaymentRecords() {
-      const data = await api('/api/admin/subscription/payments', { page: state.adminPaymentPage, pageSize: 100 });
-      state.adminPaymentPage = Number(data.page || 1);
-      state.adminPaymentTotalPages = Number(data.totalPages || 1);
-      renderTable('adminPaymentRecords', ['到账时间', '玩家', '金额', '到账后余额', '收款 Bot', '完整日志'], (data.rows || []).map(row =>
-        '<tr><td>' + esc(dateTime(row.createdAtMs)) + '</td><td>' + esc(row.username) + '<div class="muted">' + esc(row.playerUuid) + '</div></td><td>+' + money(row.amountCents) + ' TSLC</td><td>' + money(row.balanceAfterCents) + ' TSLC</td><td>' + esc(row.botName || '-') + '</td><td class="wrap">' + esc(row.message) + '</td></tr>'
-      ), '还没有充值记录。');
-      $('adminPaymentPage').textContent = '第 ' + state.adminPaymentPage + ' / ' + state.adminPaymentTotalPages + ' 页 · 共 ' + Number(data.total || 0) + ' 条';
-      $('adminPaymentPrev').disabled = state.adminPaymentPage <= 1;
-      $('adminPaymentNext').disabled = state.adminPaymentPage >= state.adminPaymentTotalPages;
     }
 
     function collectAdminSubscriptionSettings() {
@@ -8066,7 +8036,7 @@ const HTML = `<!doctype html>
       if (state.adminTab === 'bots') return loadAdminBots();
       if (state.adminTab === 'admins') return loadAdminUsers();
       if (state.adminTab === 'referrals') return loadAdminReferrals();
-      if (state.adminTab === 'players') return loadAdminSubscriptionUsers();
+      if (state.adminTab === 'players') return loadAccounts();
       if (state.adminTab === 'subscriptions') return loadAdminSubscriptionConfig();
       if (state.adminTab === 'inventory') return loadAdminInventory();
       if (state.adminTab === 'warehouses') return loadAdminWarehouses();
@@ -8332,12 +8302,9 @@ const HTML = `<!doctype html>
     $('sidebarSubscription').addEventListener('click', () => setView('subscriptions'));
     $('subscriptionOrganization').addEventListener('change', event => { state.subscriptionOrganizationOwner = event.currentTarget.value; loadSubscriptions().catch(error => toast(error.message)); });
     $('subscriptionOrganizationCreateButton').addEventListener('click', () => createSubscriptionOrganization().catch(error => toast(error.message)));
-    $('adminPlayerLoad').addEventListener('click', () => loadAdminSubscriptionUsers().catch(error => toast(error.message)));
     $('adminSubscriptionSettingsSave').addEventListener('click', () => saveAdminSubscriptionSettings().catch(error => toast(error.message)));
     $('adminSubscriptionTimeSync').addEventListener('click', async () => { try { const data = await post('/api/admin/subscription/time/sync'); toast(data.message); await loadAdminSubscriptionConfig(); } catch (error) { toast(error.message); } });
       $('adminPaymentRegexTest').addEventListener('click', async () => { try { const settings = collectAdminSubscriptionSettings(); const data = await post('/api/admin/subscription/regex/test', { paymentRegex: settings.paymentRegex, sample: $('adminPaymentRegexSample').value }); if (!data.matched) { $('adminPaymentRegexResult').textContent = '未匹配（含内置与关键词兜底）'; } else { const via = data.lineIndex > 0 ? '第 ' + data.lineIndex + ' 行正则' : (data.lineIndex === 0 ? '内置格式' : '关键词识别'); $('adminPaymentRegexResult').textContent = '匹配成功（' + via + '）：' + data.player + ' / ' + data.amount + ' TSLC（' + (data.amountCents / 100).toFixed(2) + '）'; } } catch (error) { toast(error.message); } });
-    $('adminPaymentPrev').addEventListener('click', () => { if (state.adminPaymentPage > 1) state.adminPaymentPage--; loadAdminPaymentRecords().catch(error => toast(error.message)); });
-    $('adminPaymentNext').addEventListener('click', () => { if (state.adminPaymentPage < state.adminPaymentTotalPages) state.adminPaymentPage++; loadAdminPaymentRecords().catch(error => toast(error.message)); });
     $('myRefresh').addEventListener('click', () => loadMyCurrent().catch(error => toast(error.message)));
     $('warehouseAdminRefresh').addEventListener('click', () => loadWarehouseAdminOrganizations().catch(error => toast(error.message)));
     $('myAliasLoad').addEventListener('click', () => loadMyAliases().catch(error => toast(error.message)));
@@ -8456,6 +8423,7 @@ const HTML = `<!doctype html>
     });
     $('adminMenuToggle').addEventListener('click', () => toggleAdminMenu(!$('app').classList.contains('menu-open')));
     document.querySelectorAll('[data-admin-tab]').forEach(btn => btn.addEventListener('click', () => {
+      if (btn.dataset.adminTab === 'players') accounts.detail = null;
       if (btn.dataset.adminTab === 'referrals') adminRef.uuid = '';
       setAdminTab(btn.dataset.adminTab);
     }));
@@ -8556,23 +8524,23 @@ const HTML = `<!doctype html>
         if (subscriptionPurchase) {
           await purchaseSubscription(subscriptionPurchase);
         } else if (adminSubscriptionUser) {
-          await loadAdminSubscriptionUser(adminSubscriptionUser.dataset.adminSubUser);
+          openAccountView(accounts.list.view === 'orders' ? 'orders' : 'payments', adminSubscriptionUser.dataset.adminSubUser);
         } else if (adminWalletSave) {
           const detail = adminWalletSave.closest('#adminPlayerDetail');
           const operation = detail.querySelector('[data-admin-wallet-operation]').value;
           const amount = detail.querySelector('[data-admin-wallet-amount]').value;
           if (!confirm('确认对该玩家执行余额“' + operation + '”操作，金额 ' + amount + ' TSLC？')) return;
           const data = await post('/api/admin/subscription/balance', { playerUuid: adminWalletSave.dataset.adminWalletSave, operation, amount });
-          toast(data.message); await loadAdminSubscriptionUser(adminWalletSave.dataset.adminWalletSave); await loadAdminSubscriptionUsers();
+          toast(data.message); if (state.adminTab === 'players') await loadAccounts();
         } else if (adminSubscriptionCancel) {
           if (!confirm('确认立即取消这个仓库的付费订阅？不会自动退款，仓库将立即恢复默认套餐额度。')) return;
           const data = await post('/api/admin/subscription/cancel', { ownerUuid: adminSubscriptionCancel.dataset.adminSubCancel });
-          toast(data.message); await loadAdminSubscriptionUser(state.adminSubscriptionUserUuid); await loadAdminSubscriptionUsers();
+          toast(data.message); if (state.adminTab === 'players') await loadAccounts();
         } else if (adminQuotaRestore) {
           if (!confirm('确认清除自定义额度并恢复当前套餐额度？')) return;
           const data = await post('/api/admin/quota/restore', { ownerUuid: adminQuotaRestore.dataset.adminQuotaRestore });
           toast(data.message);
-          if (state.adminTab === 'players' && state.adminSubscriptionUserUuid) await loadAdminSubscriptionUser(state.adminSubscriptionUserUuid);
+          if (state.adminTab === 'players') await loadAccounts();
           if (state.adminTab === 'warehouses') await loadAdminWarehouses();
         } else if (adminQuickShulker) {
           const enabled = adminQuickShulker.dataset.enabled !== '1';

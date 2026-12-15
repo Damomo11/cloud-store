@@ -1,16 +1,16 @@
 // Rendered into the same document as the player UI. Each entry owns exactly one panel.
 const groups = [
+  ['玩家与订阅', [
+    ['players', '玩家管理', 'adminPlayers'],
+    ['referrals', '邀请统计', 'adminReferrals'],
+    ['subscriptions', '订阅管理', 'adminSubscriptions']
+  ]],
   ['仓库运营', [
     ['inventory', '库存管理', 'adminInventory'],
     ['warehouses', '仓库管理', 'adminWarehouses'],
     ['mismatches', '库存异常', 'adminMismatches'],
     ['chests', '木桶视图', 'adminChests'],
     ['aliases', '全局别名', 'adminAliases']
-  ]],
-  ['玩家与订阅', [
-    ['players', '玩家管理', 'adminPlayers'],
-    ['referrals', '邀请统计', 'adminReferrals'],
-    ['subscriptions', '订阅管理', 'adminSubscriptions']
   ]],
   ['记录查询', [
     ['transactions', '交易记录', 'adminTransactions'],
