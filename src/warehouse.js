@@ -12,6 +12,7 @@ const { logLocalError } = require('./localErrorLog')
 const { isFatalProtocolReadError } = require('./botConnection')
 const { traceEvent, measureTracePhase, shortKey } = require('./traceLog')
 const { openServerContainer, readServerContainer, snapshotCraftWindow } = require('./craft/server-container-evidence')
+const { WithdrawSourceReservations } = require('./withdrawSourceReservations')
 const { createConfirmedDepositor } = require('./craft/confirmed-deposit')
 const { createConfirmedWindowClicker } = require('./craft/confirmed-window')
 const { planTransfer } = require('./craft/transfer-plan')
@@ -21,6 +22,22 @@ const { ServuxClient } = require('./servux')
 
 function foreignPendingBarrels (db, botId) {
   return new Set((db.listSlotLedgerPending?.() || []).filter(row => row.botId !== botId).map(row => row.chestId))
+}
+
+function pickDepositStacks (items, keep, limits, catalog) {
+  if (!keep) return items
+  const rows = items.map(item => ({ item, key: catalog.fromPrismarineItem(item).itemKey }))
+  const remaining = new Map()
+  for (const { item, key } of rows) remaining.set(key, (remaining.get(key) || 0) + item.count)
+  for (const [key, count] of remaining) {
+    remaining.set(key, Math.min(count - (keep.get(key) || 0), limits.get(key) || 0))
+  }
+  return rows.filter(({ item, key }) => {
+    const available = remaining.get(key) || 0
+    if (available < item.count) return false
+    remaining.set(key, available - item.count)
+    return true
+  }).map(row => row.item)
 }
 
 class Warehouse {
@@ -48,6 +65,7 @@ class Warehouse {
     // 任务占用（chestId -> Map<任务, Set<槽位号>>）：散装取货登记、精确到桶内
     // 槽位，归登记的 bot 专用，任务结束即解除；与桶级租约并存兜底初始化。
     if (!this.warehouseState.barrelSlotLeases) this.warehouseState.barrelSlotLeases = new Map()
+    this.withdrawSourceReservations = this.warehouseState.withdrawSourceReservations ||= new WithdrawSourceReservations()
     this.botId = String(config.server?.botName || config.server?.username || bot.username || 'bot').toLowerCase()
     this.chestNames = new Set(config.warehouse.chestBlockNames || ['barrel'])
     this.homePosition = null
@@ -213,7 +231,9 @@ class Warehouse {
     return this.depositInventoryForOwnerLocked(ownerUuid, username, {
       barrelLease: true,
       alreadyCredited: options.alreadyCredited,
-      ownersByKey: options.ownersByKey
+      ownersByKey: options.ownersByKey,
+      depositLimits: options.depositLimits,
+      referralActorUuid: options.referralActorUuid
     })
   }
 
@@ -275,7 +295,14 @@ class Warehouse {
       const message = after.length
         ? `leftover_items=${after.length}, leftover_amount=${after.reduce((sum, item) => sum + item.amount, 0)}`
         : ''
-      this.recordOwnerDeposit('deposit', status, ownerUuid, username, credited, message, options.ownersByKey)
+      this.db.transaction(() => {
+        this.recordOwnerDeposit('deposit', status, ownerUuid, username, credited, message, options.ownersByKey)
+        if (options.referralActorUuid && depositResult.deposited?.length) {
+          const creditedKeys = new Set(credited.map(item => item.itemKey))
+          const confirmed = depositResult.deposited.filter(item => creditedKeys.has(item.itemKey))
+          this.db.referrals.recordActivity(options.referralActorUuid, 'deposit', confirmed)
+        }
+      })
     }
 
     return { deposited, storedWithoutCredit, leftover: after, stopReason: depositResult.stopReason || '' }
@@ -336,6 +363,15 @@ class Warehouse {
     await this.reconcilePendingSlotLedger()
     options = { ownerUuid: this.config.momoOwner, ...options }
     const creditedRemaining = new Map(options.alreadyCredited || [])
+    const quotaReason = '仓库额度不足，超过本次分配的物品未入该仓。'
+    // Keep a floor in the live inventory instead of trusting accumulated
+    // click counts. Re-opening a window can reveal an earlier transfer.
+    const keep = options.depositLimits && new Map(this.catalog.aggregatePrismarineItems(this.bot.inventory.items())
+      .map(item => [item.itemKey, Math.max(0, item.amount - (options.depositLimits.get(item.itemKey) || 0))]))
+    const limits = keep && new Map(options.depositLimits)
+    if (keep && !pickDepositStacks(this.bot.inventory.items(), keep, limits, this.catalog).length) {
+      return { stopReason: quotaReason, deposited: [] }
+    }
     const chests = this.db.listChests()
     if (!chests.length) {
       this.trace('error', 'deposit_no_registered_chests', {
@@ -395,6 +431,10 @@ class Warehouse {
     }
 
     while (this.bot.inventory.items().length) {
+      if (keep && !pickDepositStacks(this.bot.inventory.items(), keep, limits, this.catalog).length) {
+        stopReason = quotaReason
+        break
+      }
       const skipped = craftVisited
         ? new Set([...skippedNoProgress, ...craftVisited])
         : skippedNoProgress
@@ -495,7 +535,7 @@ class Warehouse {
           // The bot inventory snapshot can lag behind the open window after a
           // shift-click. Use the window's live player-inventory slots so a
           // moved item is not clicked again through its stale slot number.
-          const items = this.currentDepositItemsFromContainer(container)
+          const items = pickDepositStacks(this.currentDepositItemsFromContainer(container), keep, limits, this.catalog)
           if (!items.length) break
           this.markSlotLedgerPending(chest.chestId, depositContext)
           // 普通存入走"定落点两次点击"：落点只挑本 bot 预占的格子（拿起→
@@ -508,6 +548,11 @@ class Warehouse {
               ? await this.tryDepositPlannedInto(container, items, chest.chestId, ownerFor)
               : await this.tryDepositAllInto(container, items)
             if (batch.moved > 0) {
+              if (limits) {
+                for (const item of batch.deposited || []) {
+                  limits.set(item.itemKey, Math.max(0, (limits.get(item.itemKey) || 0) - item.amount))
+                }
+              }
               progress = true
               movedInChest += batch.moved
               deposited.push(...(batch.deposited || []))
@@ -1778,6 +1823,8 @@ class Warehouse {
       return approach?.status === 'ready' ? approach.distance : Infinity
     }
     const visited = new Set()
+    const replacementSources = []
+    let checkedReplacements = false
     const maxMissingBarrels = Math.max(1, Number(this.config.timing?.withdrawMaxMissingBarrels ?? 5))
     while (true) {
       if (this.emptyInventorySlotCount() === 0) {
@@ -1800,7 +1847,13 @@ class Warehouse {
         const rank = Number.isInteger(routeIndex) ? routeIndex : Infinity
         if (!box || rank < box.rank || (rank === box.rank && distance < box.distance)) box = { job, source, distance, rank }
       }
-      if (!stop && !box) break
+      if (!stop && !box) {
+        if (checkedReplacements || !options.canReplaceWithdrawSources?.()) break
+        checkedReplacements = true
+        replacementSources.push(...this.reserveReplacementWithdrawSources(loose, visited))
+        if (!replacementSources.length) break
+        continue
+      }
       const looseRank = stop ? Math.min(...[...stop.serves.keys()].map(job => {
         const rank = Number(this.allocationSource(job.allocation, stop.chestId)?.routeIndex)
         return Number.isInteger(rank) ? rank : Infinity
@@ -1843,8 +1896,46 @@ class Warehouse {
       withdrawn: this.mergeItems(withdrawn),
       missing: this.mergeItems(missing),
       unlocated: this.mergeItems(unlocated),
+      ...(replacementSources.length ? { replacementSources } : {}),
       searchedUnlocatedBarrels
     }
+  }
+
+  reserveReplacementWithdrawSources (jobs, visited) {
+    const reservations = this.withdrawSourceReservations
+    if (!reservations) return []
+    const replacements = []
+    const origin = this.bot?.entity?.position || this.homePosition
+    for (const job of jobs) {
+      if (!job.confirmedSourceShortfall || job.remaining <= 0 || job.inventoryFull) continue
+      const { itemKey, ownerUuid } = job.allocation
+      const rows = reservations.unclaimedRows(this.db.listSlotsForItemKey(itemKey, ownerUuid))
+        .filter(row => !visited.has(row.chestId) && !this.isSlotLeasedByOther(row.chestId, row.slot))
+      if (!rows.length) continue
+      const groups = this.orderChestGroupsForWithdrawal(this.groupSlotsForWithdrawal(rows), job.remaining, origin)
+      const sources = []
+      let remaining = job.remaining
+      for (const group of groups) {
+        if (remaining <= 0) break
+        if (group.approach?.status !== 'ready') continue
+        const slots = []
+        for (const row of group.slots) {
+          const count = Math.min(Number(row.amount), remaining)
+          if (count <= 0) break
+          slots.push({ slot: row.slot, count })
+          remaining -= count
+        }
+        if (slots.length) sources.push({ chestId: group.chestId, approach: group.approach, slots, routeIndex: sources.length })
+      }
+      if (!sources.length) continue
+      job.allocation = { ...job.allocation, sourcePlan: { sources } }
+      reservations.reserve(this.leaseOwner, [job.allocation])
+      replacements.push(job.allocation)
+      job.hops = 0
+      job.exhausted = false
+      this.trace('plan', 'withdraw_replacement_sources', { requested: job.remaining, reserved: job.remaining - remaining })
+    }
+    return replacements
   }
 
   createContainerGeometryCache () {
@@ -1925,12 +2016,16 @@ class Warehouse {
 
   allocationSourceSlots (allocation, rows) {
     const sources = allocation.sourcePlan?.sources
-    if (!Array.isArray(sources)) return rows
+    if (!Array.isArray(sources)) return this.withdrawSourceReservations?.unclaimedRows(rows, { wholeSlot: true }) || rows
     const allowed = new Map(sources.map(source => [source.chestId, new Map((source.slots || []).map(row => [Number(row.slot), Number(row.count)]))]))
     return rows.flatMap(row => {
       const count = allowed.get(row.chestId)?.get(Number(row.slot))
       return count > 0 ? [{ ...row, amount: Math.min(Number(row.amount), count) }] : []
     })
+  }
+
+  hasForeignWithdrawSourceReservation (chestId, slot) {
+    return (this.withdrawSourceReservations?.reservedByOther(chestId, slot, this.leaseOwner) || 0) > 0
   }
 
   allocationSource (allocation, chestId) {
@@ -1957,7 +2052,8 @@ class Warehouse {
       job.noRecord = own.length === 0
       const sources = own.map(row => ({ row, claim: false }))
       if (job.claimAmount > 0) {
-        sources.push(...this.db.listSlotsForItemKey(key, momo).filter(inScope).map(row => ({ row, claim: true })))
+        const rows = this.allocationSourceSlots(allocation, this.db.listSlotsForItemKey(key, momo))
+        sources.push(...rows.filter(inScope).map(row => ({ row, claim: true })))
       }
       for (const { row, claim } of sources) {
         let candidate = candidates.get(row.chestId)
@@ -2038,6 +2134,7 @@ class Warehouse {
         if (!item || this.catalog.fromPrismarineItem(item).itemKey !== key) continue
         const owner = slotOwners ? slotOwners.get(slot) : undefined
         const pinned = this.allocationSource(job.allocation, chest.chestId)
+        if (!pinned && this.hasForeignWithdrawSourceReservation(chest.chestId, slot)) continue
         if (pinned && !(pinned.slots || []).some(row => Number(row.slot) === slot && Number(row.count) > 0)) continue
         const own = !slotOwners || !ownerUuid || owner === ownerUuid
         const claim = job.claimAmount > 0 && owner === momo
@@ -2189,6 +2286,7 @@ class Warehouse {
         const ownAvailable = [...ownAllowed].reduce((sum, slot) => sum + Math.min(Number(container.slots[slot]?.count || 0), slotLimits?.get(slot) ?? Infinity), 0)
         const available = ownAvailable + Math.min(countAllowed(claimAllowed), job.claimAmount)
         const recorded = serve.own + Math.min(serve.claim, job.claimAmount)
+        if (pinned && available < recorded && !options.requireServerEvidence) job.confirmedSourceShortfall = true
         const toTake = Math.min(job.remaining, available)
         if (options.requireServerEvidence && available !== recorded) {
           const error = new Error('合成取料时箱子实物与记录不一致，等待人工核对。')
@@ -2432,7 +2530,8 @@ class Warehouse {
         continue
       }
       // 格子账下只从这位主人自己的格子取料
-      const groups = this.groupSlotsForWithdrawal(this.db.listSlotsForItemKey(allocation.itemKey, allocation.ownerUuid))
+      const groups = this.groupSlotsForWithdrawal(this.allocationSourceSlots(allocation,
+        this.db.listSlotsForItemKey(allocation.itemKey, allocation.ownerUuid)))
       if (!groups.length) throw new Error('合成取料缺少已登记的箱子槽位，等待人工核对。')
       let remaining = amount
       for (const group of groups) {
@@ -2591,6 +2690,7 @@ class Warehouse {
           const owners = this.db.listSlotOwners?.(chest.chestId)
           return entry.group.slots.filter(row => {
             if (leasedTargets && !leasedTargets.has(row.slot)) return false
+            if (this.hasForeignWithdrawSourceReservation(chest.chestId, row.slot)) return false
             const stack = container.slots[row.slot]
             return (!owners || owners.get(row.slot) === entry.allocation.ownerUuid) &&
               stack && this.catalog.fromPrismarineItem(stack).itemKey === entry.allocation.itemKey
@@ -2848,7 +2948,8 @@ class Warehouse {
         const own = new Set()
         const claims = new Set()
         for (const entry of this.containerContentItems(container)) {
-          if (this.catalog.fromPrismarineItem(entry).itemKey !== allocation.itemKey) continue
+          if (this.catalog.fromPrismarineItem(entry).itemKey !== allocation.itemKey ||
+            this.hasForeignWithdrawSourceReservation(chest.chestId, entry.slot)) continue
           const owner = slotOwners?.get(entry.slot)
           if (!slotOwners || owner === ownerUuid) own.add(entry.slot)
           else if (owner === this.db.momoOwner) claims.add(entry.slot)
@@ -3513,7 +3614,8 @@ class Warehouse {
 
       const owners = this.db.listSlotOwners?.(chest.chestId)
       const allowed = new Set(this.containerContentItems(container)
-        .filter(item => matches(item) && (!allowedSlots || allowedSlots.has(item.slot)) &&
+        .filter(item => matches(item) &&
+          (allowedSlots ? allowedSlots.has(item.slot) : !this.hasForeignWithdrawSourceReservation(chest.chestId, item.slot)) &&
           (!ownerUuid || !owners || owners.get(item.slot) === ownerUuid))
         .map(item => item.slot))
       this.trace('open', 'shulker_source_barrel_open', {
@@ -4495,7 +4597,7 @@ class Warehouse {
         (event, details) => this.trace('take', event, details), {
           allowContainer: true,
           resyncInvalidatedConfirmation: true,
-          ...(ordinary ? { contextLabel: 'barrel_withdraw', markRecoveryRequired: false } : {}),
+          ...(ordinary ? { contextLabel: 'barrel_withdraw', markRecoveryRequired: false, resyncSilentSplit: true } : {}),
           ...(options.quickSourceSlot === undefined ? {} : { quickSourceSlot: options.quickSourceSlot, contextLabel: 'quick_shulker' }),
           ...(typeof options.foreignSlotCheck === 'function' ? { toleratedSlot: options.foreignSlotCheck } : {})
         })

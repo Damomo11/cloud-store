@@ -207,7 +207,7 @@ test('authoritative close evidence is required and a later recovery honors durab
   assert.deepEqual(f.db.listSlotLedgerPending(), [])
 })
 
-test('a lost ordinary split acknowledgment returns the real cursor to the source then retries once', async t => {
+test('a lost split acknowledgment and lost in-flight snapshot still return the real cursor before retrying once', async t => {
   let loseReply = true
   const f = fixture(t, { box: 'stone', amount: 64, onMove ({ data, apply }) {
     if (!loseReply || data.slot !== 1) return false
@@ -215,6 +215,15 @@ test('a lost ordinary split acknowledgment returns the real cursor to the source
     apply()
     return true
   } })
+  const write = f.bot._client.write
+  let missedProbe = false
+  f.bot._client.write = (name, data) => {
+    if (!loseReply && !missedProbe && name === 'window_click' && data.windowId > 0 && data.slot === -1) {
+      missedProbe = true
+      return
+    }
+    return write(name, data)
+  }
   f.warehouse.resolveContainerApproach = () => ({ status: 'ready', distance: 0 })
   f.warehouse.planWithdrawRoute = (jobs, { visited }) => !jobs.length || visited.has(f.chest.chestId) ? [] : [{
     ...f.chest, serves: new Map([[jobs[0], { own: 64, claim: 0 }]])
@@ -229,6 +238,7 @@ test('a lost ordinary split acknowledgment returns the real cursor to the source
   assert.equal(f.player.items().reduce((n, item) => n + item.count, 0), 32)
   assert.deepEqual(f.db.listSlotLedgerPending(), [])
   const error = f.events.find(e => e.event === 'slot_take_failed')
+  assert.equal(missedProbe, true)
   assert.match(error.message, /木桶取货/)
   assert.doesNotMatch(error.message, /craft window/)
   assert.ok(f.packets.some(p => p.windowId > 0 && p.slot === -1), 'recovery reads the live window without guessing')

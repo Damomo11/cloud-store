@@ -8,6 +8,7 @@ const registry = require('minecraft-data')('1.21.11')
 const Item = require('prismarine-item')(registry)
 const windows = require('prismarine-windows')(registry.version.minecraftVersion)
 const ItemCatalog = require('../../src/itemCatalog')
+const { DEFAULT_CONFIG } = require('../../src/config')
 const { createInventoryExecutor } = require('../../src/craft/inventory-executor')
 const { CraftController } = require('../../src/craft/controller')
 
@@ -83,7 +84,10 @@ function menuFixture (options = {}) {
   Object.assign(bot, { registry, version: registry.version.minecraftVersion, supportFeature: registry.supportFeature,
     _client: client, entity: { position: new Vec3(10, 64, 9), height: 1.8 }, pathfinder: { stop () {} }, clearControlStates () {} })
   require('mineflayer/lib/plugins/inventory')(bot, { hideErrors: true })
-  const catalog = new ItemCatalog('1.21.11', {}, { serverEnchantmentsFile: '/missing-test-mappings.json' })
+  const catalog = new ItemCatalog('1.21.11', {}, {
+    ...DEFAULT_CONFIG.language,
+    serverEnchantmentsFile: '/missing-test-mappings.json'
+  })
   const config = { craft: { table: { x: 10, y: 64, z: 10 }, confirmTimeoutMs: 200, settleMs: 5, timeoutMs: 5000 } }
   const executor = createInventoryExecutor(bot, catalog, config, options.warehouse || {},
     (event, details) => events.push({ event, details }))
@@ -503,7 +507,7 @@ test('the controller delegates the cleanup to its executor', async t => {
   assert.deepEqual(sorted(result.collected), [['minecraft:diamond', 2]])
   // 物品进了背包：交给调用方按既有残留流程回仓，窗口/光标/合成格不再有残留。
   assert.doesNotMatch(controller.residueDescription(), /合成格|光标|窗口/)
-  assert.match(controller.residueDescription(), /背包 Diamond×2/)
+  assert.match(controller.residueDescription(), /背包 钻石×2/)
 })
 
 // 原版在物品栏界面关闭时把 2×2 合成格里的物品退回背包，背包放不下就丢在地上。清理

@@ -11,6 +11,17 @@ const { logLocalError } = require('./localErrorLog')
 const { compactInventory, detailVersion } = require('./inventorySummary')
 const { snapshotConsoleLogs, pushPanelLog, isConsoleLogBufferInstalled } = require('./consoleLogBuffer')
 
+function webStorageOptions (body) {
+  const { requestId, maxBots } = body
+  if (maxBots !== undefined && (!Number.isSafeInteger(maxBots) || maxBots < 1)) {
+    throw new Error('最大机器人数量必须是大于 0 的整数。')
+  }
+  return {
+    ...(requestId !== undefined ? { requestId } : {}),
+    ...(maxBots > 1 ? { maxBots } : {})
+  }
+}
+
 const beijingFormatter = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai',
   year: 'numeric',
@@ -99,6 +110,8 @@ class CloudStoreWebServer {
         return this.sendJson(res, { ok: true, ownActive: this.activeSnapshot(user) })
       }
       if (req.method === 'GET' && url.pathname === '/api/me') return this.sendJson(res, this.apiMe(session))
+      if (req.method === 'GET' && url.pathname === '/api/mods') return this.sendJson(res, this.apiMods())
+      if (req.method === 'GET' && url.pathname === '/api/mods/download') return this.downloadMod(res, url)
       if (req.method === 'GET' && url.pathname === '/api/bots/ready') {
         this.requireUser(session)
         return this.sendJson(res, this.apiBotReadiness())
@@ -116,6 +129,7 @@ class CloudStoreWebServer {
       if (req.method === 'GET' && url.pathname === '/api/transactions') return this.sendJson(res, await this.apiTransactions(session, url))
       if (req.method === 'GET' && url.pathname === '/api/my/organizations') return this.sendJson(res, this.apiMyOrganizations(session))
       if (req.method === 'GET' && url.pathname === '/api/my/aliases') return this.sendJson(res, this.apiMyAliases(session, url))
+      if (req.method === 'GET' && url.pathname === '/api/referrals') return this.sendJson(res, this.apiReferrals(session))
       if (req.method === 'GET' && url.pathname === '/api/subscriptions') return this.sendJson(res, this.apiSubscriptions(session))
       if (req.method === 'GET' && url.pathname === '/api/admin/owners') return this.sendJson(res, this.apiAdminOwners(session))
       if (req.method === 'GET' && url.pathname === '/api/admin/warehouse-provisioning') return this.sendJson(res, this.apiAdminWarehouseProvisioning(session))
@@ -214,6 +228,12 @@ class CloudStoreWebServer {
       if (req.method === 'POST' && url.pathname === '/api/subscriptions/purchase') {
         const body = await this.readBody(req)
         return this.sendJson(res, this.apiSubscriptionPurchase(session, body))
+      }
+      if (req.method === 'POST' && url.pathname === '/api/referrals/bind') {
+        const user = this.requireUser(session)
+        const body = await this.readBody(req)
+        this.db.referrals.bind(user.uuid, body?.code)
+        return this.sendJson(res, this.apiReferrals(session))
       }
       if (req.method === 'POST' && url.pathname === '/api/subscriptions/organization/create') {
         const body = await this.readBody(req)
@@ -428,6 +448,91 @@ class CloudStoreWebServer {
     }
   }
 
+  // 玩家自研云仓库客户端 mod 列表：导航页展示 + 从 data/mods/ 目录直接下载。
+  // 玩家在游戏内 GUI 里点存/取，等价于私聊机器人发对应命令，服务器不需要装任何 mod。
+  modCatalog () {
+    return [
+      {
+        id: 'tslhub',
+        name: 'TSL Hub',
+        author: 'Muuoa',
+        version: '0.10.30',
+        fileName: 'TSLHub-0.10.30-MC1.21.x-26.3-Universal.jar',
+        description: 'Muuoa 写的云仓库客户端 mod：游戏内 GUI 直接存取云仓库，附带取货与合成、传送 / 修装备等日常助手功能，支持自动更新。',
+        tagline: '功能更全的日常助手',
+        features: ['游戏内 GUI 存取云仓库', '取货与合成快捷面板', '传送 / 修装备 / 自动飞行等助手功能', '支持自动更新'],
+        environment: 'Fabric 客户端 mod',
+        versions: 'MC 1.21.x ~ 26.3（一份 Universal jar 自动适配）'
+      },
+      {
+        id: 'cloud-store',
+        name: 'Cloud Store',
+        author: 'Momorits1917',
+        version: '0.3.0',
+        fileName: 'Cloud-Store-0.3.0-26.3fix.jar',
+        description: 'Momorits1917 写的云仓库客户端 mod：专注云仓库本体的轻量 GUI，界面简洁直观，只保留存取查询常用操作。',
+        tagline: '专注云仓库的轻量选择',
+        features: ['游戏内 GUI 存取云仓库', '个人 / 组织仓库快捷操作', '多物品一次取出', '界面轻量，操作直观'],
+        environment: 'Fabric 客户端 mod',
+        versions: 'MC 26.1 ~ 26.3'
+      }
+    ]
+  }
+
+  modFileName (id) {
+    return this.modCatalog().find(mod => mod.id === id)?.fileName || ''
+  }
+
+  // 跟数据库文件同级的 data/ 目录：跟随 db 而不是 process.cwd()，
+  // 这样测试起临时目录实例、生产从仓库根启动都落在各自的 data/mods/。
+  modsDirectory () {
+    const dbPath = this.db?.db?.name
+    return dbPath && dbPath !== ':memory:' ? path.join(path.dirname(dbPath), 'mods') : path.resolve(process.cwd(), 'data', 'mods')
+  }
+
+  // 只允许下载 data/mods/ 内登记过的白名单文件；目录不存在或文件缺失时
+  // 返回 ok: false 而不是抛 404 文本，让导航页能给出“找管理员放文件”的提示。
+  apiMods () {
+    const directory = this.modsDirectory()
+    const mods = this.modCatalog().map(mod => {
+      const filePath = path.join(directory, mod.fileName)
+      try {
+        const stat = fs.statSync(filePath)
+        return { ...mod, available: stat.isFile(), sizeLabel: stat.isFile() ? this.formatFileSize(stat.size) : '', sizeBytes: stat.isFile() ? stat.size : 0 }
+      } catch {
+        return { ...mod, available: false, sizeLabel: '', sizeBytes: 0 }
+      }
+    })
+    return { ok: true, mods }
+  }
+
+  downloadMod (res, url) {
+    const id = String(url.searchParams.get('id') || '').trim()
+    const fileName = this.modFileName(id)
+    if (!fileName) throw new Error('未知的 mod。')
+    const filePath = path.join(this.modsDirectory(), fileName)
+    let stat
+    try {
+      stat = fs.statSync(filePath)
+      if (!stat.isFile()) throw new Error()
+    } catch {
+      throw new Error(`mod 文件不存在，请联系管理员把它放到 data/mods/ 目录：${fileName}`)
+    }
+    const safeName = fileName.replace(/[^A-Za-z0-9_.-]/g, '_')
+    res.writeHead(200, {
+      'Content-Type': 'application/java-archive',
+      'Content-Disposition': `attachment; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(fileName)}`,
+      'Content-Length': stat.size,
+      'Cache-Control': 'no-store'
+    })
+    const stream = fs.createReadStream(filePath)
+    stream.on('error', error => {
+      console.warn(`[web] mod download stream failed: ${error.message}`)
+      res.destroy(error)
+    })
+    stream.pipe(res)
+  }
+
   requireSubscriptions () {
     if (!this.subscriptions) throw new Error('订阅服务尚未启用。')
     return this.subscriptions
@@ -439,7 +544,16 @@ class CloudStoreWebServer {
     const defaultSlots = isCustom
       ? (this.config.storage?.defaultCustomWarehouseQuotaSlots || this.config.storage?.defaultQuotaSlots || 270)
       : (this.config.storage?.defaultQuotaSlots || 270)
-    return { quotaSlots: this.db.getQuotaSlots(ownerUuid, defaultSlots), quotaMode: this.db.getQuotaOverride?.(ownerUuid) ? 'custom' : 'plan' }
+    return {
+      quotaSlots: this.db.getQuotaSlots(ownerUuid, defaultSlots),
+      quotaMode: this.db.getQuotaOverride?.(ownerUuid) ? 'custom' : 'plan',
+      referralBonusSlots: this.db.hasPersonalWarehouse?.(ownerUuid) ? this.db.referrals?.bonusSlots(ownerUuid) || 0 : 0
+    }
+  }
+
+  apiReferrals (session) {
+    const user = this.requireUser(session)
+    return { ok: true, ...this.db.referrals.dataFor(user) }
   }
 
   apiSubscriptions (session) {
@@ -755,7 +869,8 @@ class CloudStoreWebServer {
     const ownerUuid = String(body.ownerUuid || user.uuid)
     this.requireOwnerAccess(user, ownerUuid)
     const service = this.requireService()
-    const message = service.startWebDeposit(user, ownerUuid, body.requestId)
+    const { requestId, maxBots } = webStorageOptions(body)
+    const message = service.startWebDeposit(user, ownerUuid, requestId, maxBots)
     return { ok: true, message, active: this.activeSnapshot(), ownActive: this.activeSnapshot(user) }
   }
 
@@ -764,7 +879,7 @@ class CloudStoreWebServer {
     const ownerUuid = String(body.ownerUuid || user.uuid)
     this.requireOwnerAccess(user, ownerUuid)
     const service = this.requireService()
-    const options = body.requestId === undefined ? {} : { requestId: body.requestId }
+    const options = webStorageOptions(body)
     const message = Array.isArray(body.items)
       ? service.startWebWithdrawMany(user, ownerUuid, body.items, body.targetUsername, options)
       : service.startWebWithdraw(user, ownerUuid, body.item, body.amount, body.targetUsername, options)
@@ -782,8 +897,7 @@ class CloudStoreWebServer {
     if (!this.isSameUsername(targetUsername, user.username)) {
       throw new Error('存取组合只能由本人接收物品，不能指定其他目标玩家。')
     }
-    const options = { continueWithDeposit: true }
-    if (body.requestId !== undefined) options.requestId = body.requestId
+    const options = { continueWithDeposit: true, ...webStorageOptions(body) }
     const message = Array.isArray(body.items)
       ? service.startWebWithdrawMany(user, ownerUuid, body.items, targetUsername, options)
       : service.startWebWithdraw(user, ownerUuid, body.item, body.amount, targetUsername, options)
@@ -3243,7 +3357,10 @@ GET /api/admin/inventory/slots?ownerUuid=归属UUID&itemKey=物品key
     const quotaSlots = Number.parseInt(body.quotaSlots, 10)
     if (!ownerUuid) throw new Error('缺少仓库。')
     if (!Number.isInteger(quotaSlots) || quotaSlots < 0 || quotaSlots > 1000000) throw new Error('额度必须是 0 到 1000000 的整数。')
-    if (ownerUuid !== this.config.momoOwner) this.adminQuotaCapacityCheck(ownerUuid, quotaSlots)
+    if (ownerUuid !== this.config.momoOwner) {
+      const bonusSlots = this.quotaEntitlement(ownerUuid).referralBonusSlots || 0
+      this.adminQuotaCapacityCheck(ownerUuid, quotaSlots + bonusSlots)
+    }
     this.db.setQuotaSlots(ownerUuid, quotaSlots)
     this.db.addTransaction('web_admin_quota_save', 'ok', ownerUuid, this.db.ownerLabel(ownerUuid), [], `admin=${user.username}; quota_slots=${quotaSlots}`)
     return { ok: true, message: `已把 ${this.db.ownerLabel(ownerUuid)} 的额度设置为 ${quotaSlots} 格。` }
@@ -3594,7 +3711,12 @@ GET /api/admin/inventory/slots?ownerUuid=归属UUID&itemKey=物品key
     const service = this.serviceProvider()
     const pool = service?.taskPool?.snapshot()
     const matches = task => Boolean(task) && (!user || this.isSameUsername(task.username, user.username) || this.isSameUsername(task.targetUsername, user.username))
-    const active = pool?.active?.find(matches) || (matches(service?.active) ? service.active : null)
+    const activeTasks = pool?.active?.length ? pool.active : service?.active ? [service.active] : []
+    const now = Date.now()
+    const collecting = user ? activeTasks.filter(task =>
+      this.isSameUsername(task.username, user.username) && task.phase === 'deposit_collecting' &&
+      task.returnRequestId && !task.cancelled && !task.depositStopReason && task.returnUntil > now && task.returnSlots > 0) : []
+    const active = collecting[0] || activeTasks.find(matches) || (matches(service?.active) ? service.active : null)
     const queuedTasks = (pool?.queued || []).filter(matches)
     const ownCraft = user && (!active || (['craft', 'craft_recovery'].includes(active.type) && this.isSameUsername(active.username, user.username)))
     const botName = active?.botName || service?.bot?.username || ''
@@ -3622,6 +3744,12 @@ GET /api/admin/inventory/slots?ownerUuid=归属UUID&itemKey=物品key
         message: `任务排队中（共 ${queuedTasks.length} 个）`
       }
     }
+    const windows = collecting.filter(task => task.returnRequestId === active.returnRequestId)
+    let returnSlots = windows.reduce((sum, task) => sum + task.returnSlots, 0)
+    if (returnSlots && active.owner?.uuid && service?.getStorageQuota) {
+      const quota = service.getStorageQuota(active.owner.uuid, active.owner.scope)
+      returnSlots = Math.max(0, Math.min(returnSlots, quota.quotaSlots - quota.usedSlots))
+    }
     return {
       type: active.type,
       username: active.username,
@@ -3631,9 +3759,12 @@ GET /api/admin/inventory/slots?ownerUuid=归属UUID&itemKey=物品key
       totalBatches: active.totalBatches || 0,
       botName,
       ...progress,
-      ...(user && this.isSameUsername(active.username, user.username) && active.phase === 'deposit_collecting' &&
-        active.returnRequestId && !active.cancelled && !active.depositStopReason && active.returnUntil > Date.now()
-        ? { returnRequestId: active.returnRequestId, collectMs: active.returnUntil - Date.now(), returnSlots: active.returnSlots }
+      ...(windows.length
+        ? {
+            returnRequestId: active.returnRequestId,
+            collectMs: Math.min(...windows.map(task => task.returnUntil)) - now,
+            returnSlots
+          }
         : {}),
       queuedCount: queuedTasks.length,
       message: this.activePhaseMessage(active)
@@ -3652,6 +3783,7 @@ GET /api/admin/inventory/slots?ownerUuid=归属UUID&itemKey=物品key
       deposit_storing: '入库中',
       prepare_withdraw: '准备取货',
       withdraw_from_chests: '正在从木桶取货',
+      withdraw_wait_handoff: '等待同一玩家的上一批交付结束',
       withdraw_teleport_to_player: `已发送 tpa，等待 ${target} 接受`,
       withdraw_tpa_timeout_return_home: '对方未接受，正在回仓库',
       withdraw_dropping: `${target} 已接受，正在丢物品`,
@@ -4368,6 +4500,19 @@ const HTML = `<!doctype html>
     .plan-card h3 { color: #fff; font-size: 22px; margin: 0 0 5px; }
     .plan-price { color: var(--gold); font-size: 27px; font-weight: 850; margin: 14px 0; }
     .plan-price small { color: var(--muted); font-size: 12px; font-weight: 400; }
+    .mods-hero { border: 1px solid #4a3921; background: linear-gradient(135deg, #211b12, #17171a 58%, #121214); border-radius: 14px; padding: 24px 28px; margin-bottom: 18px; }
+    .mods-hero h2 { color: #fff; font-size: 23px; margin: 0 0 10px; }
+    .mods-hero p { margin: 0 0 8px; color: #d8d4ca; }
+    .mods-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 380px)); gap: 14px; justify-content: start; align-items: stretch; }
+    .mod-card { width: 100%; border: 1px solid var(--line); border-radius: 14px; background: linear-gradient(160deg, #202024, #151518); padding: 20px; display: flex; flex-direction: column; }
+    .mod-card h3 { color: #fff; font-size: 22px; margin: 0 0 4px; }
+    .mod-card .mod-tagline { color: var(--gold); font-size: 14px; margin: 0 0 12px; }
+    .mod-card .mod-meta { color: var(--muted); font-size: 13px; margin: 0 0 12px; }
+    .mod-card ul { margin: 0 0 16px; padding-left: 18px; color: #c9c6bd; font-size: 14px; display: grid; gap: 5px; }
+    .mod-card .mod-actions { margin-top: auto; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .mod-card .mod-size { color: var(--muted); font-size: 13px; }
+    .mod-card .mod-missing { color: #ffb1b1; font-size: 13px; }
+    a.solid { display: inline-block; padding: 9px 14px; border-radius: 7px; background: var(--gold); color: #1a1510; border: 1px solid var(--gold); font-weight: 700; text-decoration: none; }
     .plan-features { display: grid; gap: 7px; color: #cbc7bd; margin: 0 0 18px; padding: 0; list-style: none; }
     .plan-features li::before { content: '✓'; color: var(--gold); margin-right: 8px; }
     .plan-card button { margin-top: auto; width: 100%; }
@@ -4487,6 +4632,7 @@ const HTML = `<!doctype html>
       .alias-row .alias-add { grid-column: 1 / -1; }
       .member-row { grid-template-columns: 1fr; }
       .warehouse-create-grid { grid-template-columns: 1fr; }
+      .mods-grid { grid-template-columns: minmax(0, 1fr); }
       .subscription-grid { grid-template-columns: minmax(0, 1fr); }
       .admin-subscription-layout, .settings-grid { grid-template-columns: 1fr; }
       .litematicbar { grid-template-columns: 1fr; }
@@ -4532,8 +4678,10 @@ const HTML = `<!doctype html>
         <button class="navbtn active" data-view="inventory">▦　库存</button>
         <button class="navbtn" data-view="transactions">▤　交易记录</button>
         <button class="navbtn" data-view="subscriptions">◇　订阅</button>
+        <button class="navbtn" data-view="referrals">✉　邀请码</button>
         <button class="navbtn" data-view="my">☺　我的</button>
         <button id="warehouseAdminLink" class="navbtn hidden" data-view="warehouseAdmin">♜　组织管理</button>
+        <button class="navbtn" data-view="mods">๑　Mod 下载</button>
         <button class="navbtn" data-view="help">？　帮助</button>
         <button id="botPlatformLink" class="navbtn" type="button">⌘　Bot 自托管平台</button>
         <button id="adminLink" class="navbtn hidden" data-view="admin">▣　管理</button>
@@ -4609,6 +4757,36 @@ const HTML = `<!doctype html>
           <div id="organizationPlanGrid" class="subscription-grid" style="margin-top:10px"></div>
         </div>
         <div class="subscription-block"><div class="subscription-block-head"><h2>订购记录</h2></div><div id="subscriptionOrders" class="panel tablewrap"></div></div>
+      </section>
+      <section id="referralsView" class="hidden">
+        <div class="toolbar"><div class="title">邀请码</div><button id="referralRefresh" class="primary">刷新</button></div>
+        <div class="subscription-hero">
+          <div><div class="muted">我的邀请码</div><code id="referralCode" class="subscription-balance">加载中</code></div>
+          <button id="referralCopy" class="primary" disabled>复制邀请码</button>
+          <div><div class="muted">当前个人仓库邀请奖励</div><strong id="referralBonus"></strong></div>
+        </div>
+        <div class="panel">
+          <h3>绑定邀请</h3>
+          <form id="referralBindForm" class="alias-add hidden">
+            <label for="referralInput">对方的邀请码</label>
+            <input id="referralInput" placeholder="6 位邀请码" maxlength="6" autocomplete="off" required>
+            <button id="referralBind" class="solid" type="submit">确认绑定</button>
+          </form>
+          <p id="referralProgress" role="status" class="muted"></p>
+          <p id="referralRules"></p>
+          <details>
+            <summary>如何体验拆盒取货</summary>
+            <ol>
+              <li>把一种仓库里没有散装库存的物品装进潜影盒，在库存页点「远程存储」，把装好的盒子交给机器人。</li>
+              <li>刷新库存，关闭「显示潜影盒」，选中刚存入的盒内物品并取出。仓库开启快捷潜影盒取货时，散装不足的部分会从盒内取出。</li>
+            </ol>
+            <button id="referralInventory" class="primary" type="button">前往库存</button>
+          </details>
+        </div>
+        <div class="subscription-block">
+          <div class="subscription-block-head"><h2>邀请记录</h2></div>
+          <div id="referralRecords" class="panel tablewrap"></div>
+        </div>
       </section>
       <section id="helpView" class="hidden">
         <div class="toolbar">
@@ -4791,6 +4969,17 @@ const HTML = `<!doctype html>
             </div>
           </section>
         </div>
+      </section>
+      <section id="modsView" class="hidden">
+        <div class="toolbar"><div class="title">Mod 下载</div></div>
+        <div class="mods-hero">
+          <div>
+            <h2>在游戏里直接用云仓库</h2>
+            <p>不想背私聊命令？装一个云仓库 mod，在游戏内打开 GUI 就能存取物品，体验和网页面板一样顺。</p>
+            <p class="muted">两个都是玩家自行开发的客户端 mod，只装在你自己的游戏里，服务器不用装任何东西。可以都下载装上试一试，好用留哪个就留哪个。</p>
+          </div>
+        </div>
+        <div id="modsGrid" class="mods-grid"></div>
       </section>
       <section id="myView" class="hidden">
         <div class="toolbar"><div class="title">我的</div><button id="myRefresh" class="primary">刷新</button></div>
@@ -5493,10 +5682,11 @@ const HTML = `<!doctype html>
 
     function subscriptionStatusText(entitlement) {
       if (!entitlement) return '尚未创建';
-      if (entitlement.quotaMode === 'custom') return '自定义版 · ' + num(entitlement.quotaSlots) + ' 格';
+      const quota = num(entitlement.quotaSlots) + ' 格' + (entitlement.referralBonusSlots ? '（含邀请奖励 +' + num(entitlement.referralBonusSlots) + ' 格）' : '');
+      if (entitlement.quotaMode === 'custom') return '自定义版 · ' + quota;
       const name = entitlement.plan?.name || (entitlement.scope === 'custom' ? '未订阅' : '免费版');
-      const expiry = entitlement.expiresAtMs ? ' · ' + dateTime(entitlement.expiresAtMs) + ' 到期' : (entitlement.scope === 'personal' ? ' · 长期有效' : '');
-      return name + ' · ' + num(entitlement.quotaSlots) + ' 格' + expiry;
+      const expiry = entitlement.expiresAtMs ? ' · 套餐 ' + dateTime(entitlement.expiresAtMs) + ' 到期' : (entitlement.scope === 'personal' && !entitlement.referralBonusSlots ? ' · 长期有效' : '');
+      return name + ' · ' + quota + expiry;
     }
 
     function renderSidebarSubscription() {
@@ -5519,6 +5709,25 @@ const HTML = `<!doctype html>
         '<ul class="plan-features">' + (plan.features || []).map(feature => '<li>' + esc(feature) + '</li>').join('') + '</ul>' +
         '<button class="' + (!isFreeBase ? 'solid' : 'ghost') + '" data-subscription-purchase data-owner="' + esc(ownerUuid || '') + '" data-plan="' + esc(plan.id) + '"' + (unavailable ? ' disabled' : '') + '>' + buttonText + '</button>' +
       '</article>';
+    }
+
+    async function loadMods() {
+      const data = await api('/api/mods');
+      const mods = data.mods || [];
+      $('modsGrid').innerHTML = mods.map(mod => {
+        const features = (mod.features || []).map(feature => '<li>' + esc(feature) + '</li>').join('');
+        const download = mod.available
+          ? '<a class="solid mod-download" href="/api/mods/download?id=' + encodeURIComponent(mod.id) + '" download>下载 ' + esc(mod.name) + '</a><span class="mod-size">' + esc(mod.sizeLabel || '') + '</span>'
+          : '<span class="mod-missing">文件还没放上去，联系管理员把它放到服务器 data/mods/ 目录。</span>';
+        return '<article class="mod-card">' +
+          '<h3>' + esc(mod.name) + '</h3>' +
+          '<div class="mod-tagline">' + esc(mod.tagline || '') + '</div>' +
+          '<div class="mod-meta">作者 ' + esc(mod.author) + ' · v' + esc(mod.version) + '<br>' + esc(mod.environment) + ' · ' + esc(mod.versions) + '</div>' +
+          '<ul>' + features + '</ul>' +
+          '<p class="muted" style="margin:0 0 14px">' + esc(mod.description) + '</p>' +
+          '<div class="mod-actions">' + download + '</div>' +
+        '</article>';
+      }).join('');
     }
 
     async function loadSubscriptions() {
@@ -5546,6 +5755,33 @@ const HTML = `<!doctype html>
         '<tr><td>' + esc(dateTime(row.createdAtMs)) + '</td><td>' + esc(state.owners.find(owner => owner.ownerUuid === row.ownerUuid)?.label || row.ownerUuid) + '</td><td>' + esc(row.planName) + '</td><td>' + money(row.priceCents) + ' TSLC</td><td>' + esc(dateTime(row.newExpiresAtMs)) + '</td></tr>'
       ), '还没有订购记录。');
       renderSidebarSubscription();
+    }
+
+    function renderReferrals(data) {
+      const progress = record => {
+        if (record.status === 'expired') return '奖励已到期';
+        if (record.status === 'active') return '奖励生效中';
+        if (record.depositedAtMs) return '已存货，待取货';
+        if (record.withdrawnAtMs) return '已取货，待存货';
+        return '待存货和取货';
+      };
+      $('referralCode').textContent = data.code;
+      $('referralCopy').disabled = false;
+      $('referralBonus').textContent = '+' + num(data.bonusSlots) + ' 格';
+      $('referralBindForm').classList.toggle('hidden', Boolean(data.incoming));
+      $('referralProgress').textContent = data.incoming
+        ? '邀请人 ' + (data.incoming.username || '未知玩家') + ' · ' + progress(data.incoming)
+        : '新老玩家都可绑定。每人只能绑定一次，请填写其他玩家的邀请码。';
+      $('referralRules').textContent = '绑定后，实际存入物品并为自己取出物品各一次，邀请人的个人仓库即增加 ' +
+        num(data.rewardSlots) + ' 格，有效 ' + num(data.rewardDays) + ' 天。多笔奖励可叠加到现有额度。';
+      renderTable('referralRecords', ['受邀玩家', '绑定时间', '状态', '奖励到期'], data.outgoing.map(record =>
+        '<tr><td>' + esc(record.username || '未知玩家') + '</td><td>' + esc(dateTime(record.boundAtMs)) + '</td><td>' +
+        esc(progress(record)) + '</td><td>' + esc(dateTime(record.expiresAtMs) || '—') + '</td></tr>'
+      ), '还没有邀请记录。');
+    }
+
+    async function loadReferrals() {
+      renderReferrals(await api('/api/referrals'));
     }
 
     async function purchaseSubscription(button) {
@@ -7544,7 +7780,7 @@ const HTML = `<!doctype html>
       if (data.overall?.overAllocated) quotaStats['超出容量格数'] = (data.overall.allocatedSlots || 0) - (data.overall.totalSlots || 0);
       renderStats('adminQuotaOverall', quotaStats);
       renderTable('adminQuotaTable', ['仓库', '使用情况', '额度模式', '额度', '操作'], (data.rows || []).map(row =>
-        '<tr data-owner="' + esc(row.ownerUuid) + '"><td>' + esc(row.label) + '<div class="muted">' + esc(row.ownerUuid) + '</div></td><td>' + num(row.usedSlots) + ' / ' + num(row.quotaSlots) + ' 格<div class="usage-track"><div class="usage-fill" style="width:' + Math.min(100, Number(row.usagePercent || 0)) + '%"></div></div><div class="muted">' + esc(row.usagePercent) + '%</div></td><td>' + (row.quotaMode === 'custom' ? '自定义额度' : '套餐额度') + '</td><td><input class="compact-input" type="number" min="0" value="' + esc(row.quotaSlots) + '" data-quota-value></td><td><button data-quota-save>设为自定义</button>' + (row.quotaMode === 'custom' ? '<button data-admin-quota-restore="' + esc(row.ownerUuid) + '">恢复套餐</button>' : '') + '</td></tr>'
+        '<tr data-owner="' + esc(row.ownerUuid) + '"><td>' + esc(row.label) + '<div class="muted">' + esc(row.ownerUuid) + '</div></td><td>' + num(row.usedSlots) + ' / ' + num(row.quotaSlots) + ' 格<div class="usage-track"><div class="usage-fill" style="width:' + Math.min(100, Number(row.usagePercent || 0)) + '%"></div></div><div class="muted">' + esc(row.usagePercent) + '%</div></td><td>' + (row.quotaMode === 'custom' ? '自定义额度' : '套餐额度') + (row.referralBonusSlots ? ' · 邀请 +' + num(row.referralBonusSlots) + ' 格' : '') + '</td><td><input class="compact-input" type="number" min="0" value="' + esc(row.quotaSlots - (row.referralBonusSlots || 0)) + '" data-quota-value aria-label="基础额度"></td><td><button data-quota-save>设为自定义</button>' + (row.quotaMode === 'custom' ? '<button data-admin-quota-restore="' + esc(row.ownerUuid) + '">恢复套餐</button>' : '') + '</td></tr>'
       ), '没有仓库额度。');
     }
 
@@ -7703,15 +7939,19 @@ const HTML = `<!doctype html>
       $('inventoryHero').classList.toggle('hidden', view !== 'inventory');
       $('transactionsView').classList.toggle('hidden', view !== 'transactions');
       $('subscriptionsView').classList.toggle('hidden', view !== 'subscriptions');
+      $('referralsView').classList.toggle('hidden', view !== 'referrals');
       $('myView').classList.toggle('hidden', view !== 'my');
       $('warehouseAdminView').classList.toggle('hidden', view !== 'warehouseAdmin');
       $('helpView').classList.toggle('hidden', view !== 'help');
+      $('modsView').classList.toggle('hidden', view !== 'mods');
       $('adminView').classList.toggle('hidden', view !== 'admin');
       if (view !== 'admin') stopAdminLogPolling();
       if (view === 'transactions') loadTransactions().catch(error => toast(error.message));
       if (view === 'subscriptions') loadSubscriptions().catch(error => toast(error.message));
+      if (view === 'referrals') loadReferrals().catch(error => toast(error.message));
       if (view === 'my') loadMyCurrent().catch(error => toast(error.message));
       if (view === 'warehouseAdmin') loadWarehouseAdminOrganizations().catch(error => toast(error.message));
+      if (view === 'mods') loadMods().catch(error => toast(error.message));
       if (view === 'admin') loadAdminCurrent().catch(error => toast(error.message));
     }
 
@@ -7890,6 +8130,19 @@ const HTML = `<!doctype html>
     });
     $('adminQuotaLoad').addEventListener('click', () => loadAdminQuotas().catch(error => toast(error.message)));
     $('subscriptionRefresh').addEventListener('click', () => loadSubscriptions().catch(error => toast(error.message)));
+    $('referralRefresh').addEventListener('click', () => loadReferrals().catch(error => toast(error.message)));
+    $('referralInventory').addEventListener('click', () => setView('inventory'));
+    $('referralCopy').addEventListener('click', () => {
+      copyText($('referralCode').textContent).then(() => toast('已复制邀请码。')).catch(() => toast('复制失败，请手动选择邀请码。'));
+    });
+    $('referralBindForm').addEventListener('submit', event => {
+      event.preventDefault();
+      runButtonTask($('referralBind'), '绑定中…', '邀请码已绑定', async () => {
+        const data = await post('/api/referrals/bind', { code: $('referralInput').value });
+        $('referralInput').value = '';
+        renderReferrals(data);
+      }).catch(error => toast(error.message));
+    });
     $('sidebarSubscription').addEventListener('click', () => setView('subscriptions'));
     $('subscriptionOrganization').addEventListener('change', event => { state.subscriptionOrganizationOwner = event.currentTarget.value; loadSubscriptions().catch(error => toast(error.message)); });
     $('subscriptionOrganizationCreateButton').addEventListener('click', () => createSubscriptionOrganization().catch(error => toast(error.message)));

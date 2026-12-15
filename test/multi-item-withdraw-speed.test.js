@@ -139,6 +139,57 @@ test('partial per-slot limits cannot turn into whole-slot fast withdrawal', asyn
   assert.ok(f.packets.every(packet => packet.mode === 0))
 })
 
+test('a silent fourth split click is checked once without repeating the transfer', async () => {
+  const f = fixture(64)
+  const key = catalog.fromPrismarineItem(f.container.slots[0]).itemKey
+  const write = f.bot._client.write
+  let reads = 0
+  f.bot._client.write = (name, packet) => {
+    if (packet.slot === -1) reads++
+    else if (f.packets.length === 3) {
+      f.packets.push(packet)
+      f.server.acceptClick({ ...packet, item: f.server.slots[packet.slot] })
+      return // the transfer succeeded, only the reply is missing
+    }
+    write(name, packet)
+  }
+  const receipts = []
+  const moved = await f.warehouse.tryWithdrawExactFrom(f.container, key, 40, [], {
+    multiItemWithdraw: true, allowedSlots: new Set([0]), slotLimits: new Map([[0, 40]]),
+    onSlotsTaken: rows => receipts.push(...rows)
+  })
+  assert.equal(moved, 40)
+  assert.equal(reads, 1)
+  assert.equal(f.server.slots[0].count, 24)
+  assert.equal(f.server.selectedItem, null)
+  assert.equal(f.bot.inventory.items()[0].count, 40)
+  assert.deepEqual(receipts, [{ slot: 0, count: 40 }])
+  assert.equal(f.events.filter(e => e.event === 'executor.window_split_snapshot_requested').length, 1)
+})
+
+test('a split snapshot with a mismatched cursor never authorizes another transfer', async () => {
+  const f = fixture()
+  const key = catalog.fromPrismarineItem(f.container.slots[0]).itemKey
+  const writes = []
+  f.bot._client.write = (name, packet) => {
+    writes.push(packet.slot)
+    if (packet.slot !== -1) return
+    if (writes.length === 2) {
+      // Right-clicking the source would yield 32 on the cursor, not 31.
+      const items = f.server.slots.map(notch)
+      items[0] = notch(item('stone', 32))
+      f.bot._client.emit('window_items', {
+        windowId: f.server.id, stateId: 2, items, carriedItem: notch(item('stone', 31))
+      })
+    }
+  }
+  await assert.rejects(f.warehouse.tryWithdrawExactFrom(f.container, key, 32, [], {
+    multiItemWithdraw: true, allowedSlots: new Set([0]), slotLimits: new Map([[0, 32]]),
+    onServerConfirmed: () => assert.fail('unverified withdrawal')
+  }), error => error.uncertainTransfer && error.withdrawalUnresolved && error.windowConfirmation.rejectedResponseCount === 1)
+  assert.deepEqual(writes, [0, -1, -1]) // one in-flight probe and the existing recovery read
+})
+
 test('an unconfirmed whole-slot transfer stops before repeating a physical click', async () => {
   const f = fixture()
   f.warehouse.config.craft.confirmTimeoutMs = 5

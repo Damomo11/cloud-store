@@ -80,9 +80,49 @@ function attachStonecutter (bot, config, warehouse) {
     if (id < 0 || id > 127) throw new Error('服务器当前切石配方与订单不一致。')
     return id
   }
-  return { graph, index, positions, status: () => ({
+  function buttons (input, result, count) {
+    const primary = index(input, result, count)
+    const menu = recipes().choices.get(input)
+    return [primary, ...menu.slice(0, 128).map((_, i) => i).filter(i => i !== primary)]
+  }
+  return { graph, index, buttons, positions, status: () => ({
     recipes: recipes().choices.size ? entries.length : 0, stations: positions().map(p => [p.x, p.y, p.z])
   }) }
+}
+
+// Only a server snapshot can authorize taking slot 1. Selecting a different
+// button is reversible. A shift-click is never retried by this search.
+async function selectPreview ({ bot, window, click, check, key, inputKey, outputKey, count, buttons, debug }) {
+  const before = window.slots.map(item => item && [key(item), item.count])
+  const unchanged = slots => slots.length === 38 && before.every((row, i) => i === 1 ||
+    (row ? slots[i] && key(slots[i]) === row[0] && slots[i].count === row[1] : !slots[i]))
+  const guard = () => {
+    check()
+    if (bot.currentWindow !== window || window.selectedItem || !before[0] || before[0][0] !== inputKey || !unchanged(window.slots)) {
+      throw Object.assign(new Error('选择切石配方时窗口、原料或背包发生变化，已停止取出。'), { recoveryRequired: true })
+    }
+  }
+  const seen = new Set()
+  for (const button of buttons) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt) await new Promise(resolve => setTimeout(resolve, 60))
+      guard()
+      // Re-select once if the server did not register the button. This never takes an item.
+      if (!attempt || !window.slots[1]) {
+        bot._client.write('enchant_item', { windowId: window.id, enchantment: button })
+      }
+      await click.inspect(window, check)
+      guard()
+      const item = window.slots[1]
+      if (item && key(item) === outputKey && item.count === count) return button
+      const sameName = item && 'minecraft:' + item.name === outputKey.split('|')[0]
+      const actual = item ? item.name + ' ×' + item.count + (sameName && key(item) !== outputKey ? '（物品数据不同）' : '') : '空'
+      seen.add(actual)
+      debug('executor.stonecutter_preview_mismatch', { button, attempt, actual, expected: outputKey.split('|')[0], count })
+    }
+  }
+  throw Object.assign(new Error('切石机未返回目标产物 ' + outputKey.split('|')[0] + ' ×' + count +
+    '，实际预览为 ' + [...seen].slice(0, 4).join('、') + '。未取出结果。'), { recoveryRequired: true })
 }
 
 // Shift-click can take one result or several, depending on the server. Accept
@@ -104,4 +144,4 @@ function verifyCut (before, slots, carried, itemKey, outputKey, perCut, key) {
   return gained === spent * perCut
 }
 
-module.exports = { attachStonecutter, verifyCut }
+module.exports = { attachStonecutter, selectPreview, verifyCut }

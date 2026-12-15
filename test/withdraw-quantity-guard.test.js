@@ -351,6 +351,50 @@ test('ambiguous same-key owner batches fail before moving physical items', async
   ]), /多个取货归属/)
 })
 
+test('parallel withdrawal executes the assigned batches without planning or splitting again', async () => {
+  const fixture = createFixture([10, 10])
+  const owner = { uuid: 'vault-1', username: 'Vault', scope: 'custom', vaultName: '测试仓库' }
+  fixture.service.planAndReserveWithdraw = async () => assert.fail('the order is already planned and reserved')
+  fixture.service.splitAllocationsIntoInventoryBatches = () => assert.fail('the worker must keep the assigned batch boundaries')
+  fixture.service.taskPool = { playerDeliveries: { acquire: async () => () => {} } }
+  const request = { ...fixture.allocation, amount: 20 }
+  const prepared = {
+    worker: fixture.service,
+    reservationId: 'existing-reservation',
+    plan: { notices: [], allocations: [request] },
+    batches: [[fixture.allocation], [fixture.allocation]]
+  }
+
+  const result = await fixture.service.handleWithdraw('Alice', '', owner, [request], 'Alice', { parallelDelivery: true, prepared })
+
+  assert.equal(result.status, 'delivered')
+  assert.equal(fixture.getWithdrawCalls(), 2)
+  assert.equal(fixture.getTeleportCalls(), 2)
+  assert.equal(result.delivered[0].amount, 20)
+})
+
+test('combined deposit starts with the same Bot still at the player after the last drop', async () => {
+  const fixture = createFixture([10])
+  const owner = { uuid: 'vault-1', username: 'Vault', scope: 'custom', vaultName: '测试仓库' }
+  const requestId = 'combined-order'
+  let collection
+  fixture.service.warehouse.goHome = async () => assert.fail('the Bot should still be with the player')
+  fixture.service.handleDeposit = async function (username, storageOwner, options) {
+    assert.equal(this, fixture.service)
+    collection = { username, storageOwner, options }
+    return { deposited: [] }
+  }
+
+  const result = await fixture.service.handleWithdraw('Alice', '', owner, [fixture.allocation], 'Alice', {
+    continueWithDeposit: true,
+    requestId
+  })
+
+  assert.equal(fixture.getTeleportCalls(), 1)
+  assert.equal(result.status, 'delivered_then_deposit')
+  assert.deepEqual(collection, { username: 'Alice', storageOwner: owner, options: { alreadyAtPlayer: true, requestId } })
+})
+
 test('post-delivery leftovers return to source owners before combined deposit overwrites recovery', async () => {
   const f = createFixture([10])
   const owner = { uuid: 'uuid-alice', username: 'Alice', scope: 'personal' }

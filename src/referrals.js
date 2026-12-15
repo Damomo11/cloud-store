@@ -1,0 +1,133 @@
+const { randomInt } = require('node:crypto')
+
+const CODE_LENGTH = 6
+const CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
+const REWARD_SLOTS = 270
+const REWARD_DAYS = 30
+const REWARD_MS = REWARD_DAYS * 24 * 60 * 60 * 1000
+
+class Referrals {
+  constructor (store) {
+    this.store = store
+    this.db = store.db
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS referral_codes (
+        code TEXT PRIMARY KEY,
+        owner_uuid TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_referral_code_owner ON referral_codes(owner_uuid);
+
+      CREATE TABLE IF NOT EXISTS referrals (
+        invitee_uuid TEXT PRIMARY KEY,
+        inviter_uuid TEXT NOT NULL,
+        bound_at_ms INTEGER NOT NULL,
+        deposited_at_ms INTEGER,
+        withdrawn_at_ms INTEGER,
+        CHECK (invitee_uuid <> inviter_uuid)
+      );
+      CREATE INDEX IF NOT EXISTS idx_referral_inviter ON referrals(inviter_uuid, bound_at_ms DESC);
+    `)
+  }
+
+  codeFor (playerUuid) {
+    const find = this.db.prepare('SELECT code FROM referral_codes WHERE owner_uuid = ? ORDER BY rowid LIMIT 1')
+    const existing = find.get(playerUuid)
+    if (existing) return existing.code
+    return this.db.transaction(() => {
+      const existing = find.get(playerUuid)
+      if (existing) return existing.code
+      const insert = this.db.prepare('INSERT INTO referral_codes (code, owner_uuid) VALUES (?, ?) ON CONFLICT(code) DO NOTHING')
+      for (let attempt = 0; attempt < 30; attempt++) {
+        let code = ''
+        for (let index = 0; index < CODE_LENGTH; index++) code += CODE_ALPHABET[randomInt(CODE_ALPHABET.length)]
+        if (insert.run(code, playerUuid).changes) return code
+      }
+      throw new Error('暂时无法生成邀请码，请稍后重试。')
+    }).immediate()
+  }
+
+  bind (playerUuid, input) {
+    const code = typeof input === 'string' ? input.trim() : ''
+    if (!/^[A-Za-z0-9]{6}$/.test(code)) throw new Error('请输入 6 位邀请码。')
+    this.db.transaction(() => {
+      const inviteeUuid = this.store.canonicalPlayerUuid(playerUuid)
+      const owner = this.db.prepare('SELECT owner_uuid AS uuid FROM referral_codes WHERE code = ?').get(code.toUpperCase())
+      if (!owner) throw new Error('邀请码不存在，请核对后重试。')
+      if (owner.uuid === inviteeUuid) throw new Error('不能填写自己的邀请码。')
+      const result = this.db.prepare(`
+        INSERT INTO referrals (invitee_uuid, inviter_uuid, bound_at_ms)
+        VALUES (?, ?, ?) ON CONFLICT(invitee_uuid) DO NOTHING
+      `).run(inviteeUuid, owner.uuid, Date.now())
+      if (!result.changes) throw new Error('已绑定邀请码，每位玩家只能绑定一次。')
+    }).immediate()
+  }
+
+  recordActivity (playerUuid, type, items, now = Date.now()) {
+    if (!playerUuid || !items.some(item => Number(item.amount) > 0)) return
+    const uuid = this.store.canonicalPlayerUuid(playerUuid)
+    const column = type === 'deposit' ? 'deposited_at_ms' : 'withdrawn_at_ms'
+    this.db.prepare(`
+      UPDATE referrals SET ${column} = ?
+      WHERE invitee_uuid = ? AND ${column} IS NULL AND bound_at_ms <= ?
+    `).run(now, uuid, now)
+  }
+
+  bonusSlots (playerUuid, now = Date.now()) {
+    const { count } = this.db.prepare(`
+      SELECT COUNT(*) AS count FROM referrals
+      WHERE inviter_uuid = ? AND MAX(deposited_at_ms, withdrawn_at_ms) > ?
+        AND MAX(deposited_at_ms, withdrawn_at_ms) <= ?
+    `).get(playerUuid, now - REWARD_MS, now)
+    return count * REWARD_SLOTS
+  }
+
+  dataFor (player, now = Date.now()) {
+    const uuid = this.store.canonicalPlayerUuid(player.uuid)
+    const code = this.codeFor(uuid)
+    const incoming = this.db.prepare(`
+      SELECT p.username, r.bound_at_ms AS boundAtMs, r.deposited_at_ms AS depositedAtMs, r.withdrawn_at_ms AS withdrawnAtMs
+      FROM referrals r LEFT JOIN players p ON p.uuid = r.inviter_uuid
+      WHERE r.invitee_uuid = ?
+    `).get(uuid)
+    const outgoing = this.db.prepare(`
+      SELECT p.username, r.bound_at_ms AS boundAtMs, r.deposited_at_ms AS depositedAtMs, r.withdrawn_at_ms AS withdrawnAtMs
+      FROM referrals r LEFT JOIN players p ON p.uuid = r.invitee_uuid
+      WHERE r.inviter_uuid = ? ORDER BY r.bound_at_ms DESC, r.invitee_uuid
+    `).all(uuid)
+    const status = row => {
+      const completedAtMs = row.depositedAtMs !== null && row.withdrawnAtMs !== null
+        ? Math.max(row.depositedAtMs, row.withdrawnAtMs)
+        : null
+      const expiresAtMs = completedAtMs === null ? null : completedAtMs + REWARD_MS
+      return {
+        ...row,
+        completedAtMs,
+        expiresAtMs,
+        status: completedAtMs === null ? 'pending' : (expiresAtMs > now ? 'active' : 'expired')
+      }
+    }
+    return {
+      code,
+      incoming: incoming ? status(incoming) : null,
+      outgoing: outgoing.map(status),
+      rewardSlots: REWARD_SLOTS,
+      rewardDays: REWARD_DAYS,
+      bonusSlots: this.bonusSlots(uuid, now)
+    }
+  }
+
+  mergePlayer (primaryUuid, secondaryUuid) {
+    // 保留已经发给别人的旧邀请码。合并后两个邀请码都解析到同一个玩家。
+    this.db.prepare('UPDATE referral_codes SET owner_uuid = ? WHERE owner_uuid = ?').run(primaryUuid, secondaryUuid)
+    this.db.prepare(`
+      DELETE FROM referrals WHERE (invitee_uuid = ? AND inviter_uuid = ?) OR (invitee_uuid = ? AND inviter_uuid = ?)
+    `).run(primaryUuid, secondaryUuid, secondaryUuid, primaryUuid)
+    this.db.prepare(`
+      DELETE FROM referrals WHERE invitee_uuid = ? AND EXISTS (SELECT 1 FROM referrals WHERE invitee_uuid = ?)
+    `).run(secondaryUuid, primaryUuid)
+    this.db.prepare('UPDATE referrals SET invitee_uuid = ? WHERE invitee_uuid = ?').run(primaryUuid, secondaryUuid)
+    this.db.prepare('UPDATE referrals SET inviter_uuid = ? WHERE inviter_uuid = ?').run(primaryUuid, secondaryUuid)
+  }
+}
+
+module.exports = Referrals

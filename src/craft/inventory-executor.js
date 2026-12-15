@@ -46,9 +46,10 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
   })
   const snapshot = () => catalog.aggregatePrismarineItems(bot.inventory.items())
 
-  function error (message, recoveryRequired = false, cause) {
+  function error (message, recoveryRequired = false, cause, playerMessage = message) {
     const result = new Error(message, cause ? { cause } : undefined)
     result.recoveryRequired = recoveryRequired
+    result.playerMessage = playerMessage
     return result
   }
 
@@ -349,7 +350,8 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
       inventory: amountSummary(items.map(item => ({ ...catalog.fromPrismarineItem(item), count: item.count }))),
       candidates
     })
-    throw error('no standard recipe matches the concrete input ids, counts, result and table requirement')
+    throw error('no standard recipe matches the concrete input ids, counts, result and table requirement', false, undefined,
+      '没有匹配当前原料、数量和产物要求的原版配方。')
   }
 
   function proportionalCells (recipe) {
@@ -1713,28 +1715,33 @@ function createInventoryExecutor (bot, catalog, config, warehouse, debugCraft = 
     if (!window || window.inventoryStart !== 2 || window.slots.length !== 38 || window.selectedItem || window.slots[0] || window.slots[1]) {
       throw error('切石机初始槽位与预期不符。', true)
     }
-    const { verifyCut } = require('./stonecutter')
+    const { selectPreview, verifyCut } = require('./stonecutter')
     let remaining = triggers
     while (remaining > 0) {
       check()
       const source = window.slots.findIndex((item, slot) => slot >= 2 && item?.type === declared.inputs[0].type)
       if (source < 0 || window.slots[source].count > remaining) throw error('切石原料与分批计划不符。', true)
       const inputKey = key(window.slots[source])
-      const index = bot._stonecutter.index(input, step.result.name, step.result.count)
+      const buttons = bot._stonecutter.buttons(input, step.result.name, step.result.count)
       await click(window, source, 0, 0, check)
       await click(window, 0, 0, 0, check)
-      bot._client.write('enchant_item', { windowId: window.id, enchantment: index })
-      await click(window, -1, 0, 0, check)
-      while (window.slots[0]) {
+      let select = true
+      do {
+        if (select || !window.slots[1]) {
+          await selectPreview({ bot, window, click, check, key, inputKey, outputKey: output.itemKey,
+            count: step.result.count, buttons, debug: emitDebug })
+          select = false
+        }
         check()
         const result = window.slots[1]
-        if (!result || key(result) !== output.itemKey || result.count !== step.result.count) throw error('服务器切石预览与目标不符。', true)
+        if (bot.currentWindow !== window || window.selectedItem || !window.slots[0] || key(window.slots[0]) !== inputKey ||
+            !result || key(result) !== output.itemKey || result.count !== step.result.count) throw error('切石机窗口或预览在取出前发生变化。', true)
         const before = window.slots.slice()
         operation.craftStarted = true
         await click(window, 1, 0, 1, check, (slots, carried) =>
           verifyCut(before, slots, carried, inputKey, output.itemKey, step.result.count, key))
         remaining -= before[0].count - (window.slots[0]?.count || 0)
-      }
+      } while (window.slots[0])
     }
     if (!await click.close(window)) throw error('服务器尚未确认切石成品进入背包。', true)
     operation.window = null
