@@ -660,7 +660,9 @@ class CraftLedger {
         if (accounted > 0) saved.push({ ownerUuid: op.owner.uuid, itemKey, amount: accounted })
       }
       if (Math.min(producedAmount, deliverable) < op.target.quantity) {
-        throw new Error(`合成成品尚未达到交货数量：请求 ${op.target.quantity}，本单净产出 ${producedAmount}，已定位且可交付 ${deliverable}。`)
+        const error = new Error(`合成成品尚未达到交货数量：请求 ${op.target.quantity}，本单净产出 ${producedAmount}，已定位且可交付 ${deliverable}。`)
+        if (producedAmount >= op.target.quantity) error.code = 'CRAFT_DELIVERY_STOCK_PENDING'
+        throw error
       }
       this.finishCraftOperation(id, 'completed')
       const part = this.db.db.prepare("UPDATE craft_parts SET state='completed', produced=? WHERE id=? AND state='running'").run(producedAmount, id)

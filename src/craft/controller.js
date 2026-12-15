@@ -1022,7 +1022,7 @@ class CraftController {
             }
           }
           this.assertCleanInventory()
-          const delivery = this.ledger.completeDelivery(id)
+          const delivery = await this.completeDelivery(id, check)
           this.debug('controller.operation_complete', { ...delivery, elapsedMs: performance.now() - requestStartedAt })
           return delivery
         } catch (error) {
@@ -1251,7 +1251,7 @@ class CraftController {
           }
         }
         this.assertCleanInventory()
-        const delivery = this.ledger.completeDelivery(id)
+        const delivery = await this.completeDelivery(id, check)
         this.debug('controller.operation_complete', { ...delivery, resumed: true, elapsedMs: performance.now() - requestStartedAt })
         return delivery
       })()
@@ -1293,6 +1293,24 @@ class CraftController {
       throw error
     } finally {
       if (this.active === lease) this.active = null
+    }
+  }
+
+  async completeDelivery (id, check) {
+    // A sibling's storing reservation also covers outputs still in its backpack.
+    // Keep our reservation and retry the full physical check after it returns.
+    const deadline = Date.now() + 30000
+    for (;;) {
+      try {
+        return this.ledger.completeDelivery(id)
+      } catch (error) {
+        if (error.code !== 'CRAFT_DELIVERY_STOCK_PENDING' || Date.now() >= deadline ||
+            !this.ledger.db.db.prepare(`SELECT 1 FROM craft_parts p JOIN craft_parts peer ON peer.group_id=p.group_id
+              WHERE p.id=? AND p.state='running' AND peer.id!=p.id AND peer.state='running' LIMIT 1`).get(id)) throw error
+        check()
+        await sleep(100)
+        check()
+      }
     }
   }
 

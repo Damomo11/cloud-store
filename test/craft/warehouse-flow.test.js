@@ -1673,3 +1673,57 @@ test('split order reserves disjoint inputs and releases all products before the 
   const receipt = f.db.db.prepare('SELECT SUM(p.produced) AS producedAmount, g.deliverable AS availableAmount FROM craft_parts p JOIN craft_groups g ON p.group_id=g.id WHERE g.id=?').get(group.groupId)
   await assertOrdinaryPickup(f, { target, ...receipt }, 132)
 })
+
+test('split delivery waits for a sibling still returning its reserved output', async t => {
+  const { CraftController } = require('../../src/craft/controller')
+  const { createGroup, reportGroups } = require('../../src/craft/groups')
+  const f = fixture(); t.after(() => f.db.close())
+  const log = f.seed('alice', 'oak_log', 50)
+  const c = new CraftController({ ...f, botId: 'worker-a' })
+  const owner = { uuid: 'alice', username: 'Alice', scope: 'personal' }
+  const target = { name: 'oak_planks', quantity: 197 }
+  const planned = planToCraftCommand({ item: target.name, quantity: target.quantity,
+    available: c.availableStock(owner.uuid), config: f.config, forceCraft: true })
+  const sent = []
+  const service = { ...f, botId: 'receiver', taskPool: { scheduledCraftParts: new Set(), craftLimit: () => 2 },
+    getCraftController: () => c, craftLedger: () => c.ledger, msg: (_user, message) => sent.push(message) }
+  const group = createGroup(service, { owner, target, player: 'Alice' }, planned)
+  const [first, peer] = f.db.db.prepare('SELECT * FROM craft_parts WHERE group_id=? ORDER BY rowid').all(group.groupId)
+  const finish = c.ledger.completeDelivery.bind(c.ledger)
+  let attempts = 0
+  let peerReturned = false
+  c.ledger.completeDelivery = id => {
+    if (++attempts === 1) {
+      const command = JSON.parse(peer.command_json)
+      c.ledger.begin({ id: peer.id, preReserved: true, botId: 'worker-b', owner, actor: 'Alice',
+        target: command.target, allocations: JSON.parse(peer.allocations_json), data: { held: [], pending: null } })
+      const consumed = [{ ...log, amount: 25 }]
+      const produced = [{ ...f.catalog.fromPrismarineItem(f.make('oak_planks', 100)), amount: 100 }]
+      f.stored.get(log.itemKey).count -= 25
+      f.refresh({ cause: 'withdraw', takes: [{ slot: 0, ownerUuid: owner.uuid, itemKey: log.itemKey, amount: 25 }] })
+      c.ledger.checkpoint(peer.id, 'crafting', { held: consumed,
+        pending: { stepId: 'peer-batch', before: consumed, expectedConsumed: consumed, expectedProduced: produced } })
+      c.ledger.confirm(peer.id, 'peer-batch', consumed, produced, { held: produced, after: produced })
+      assert.equal(c.ledger.deliverableStock(owner.uuid, produced[0].itemKey, id), 0)
+      assert.throws(() => finish(id), /已定位且可交付 0/)
+      setImmediate(() => {
+        f.addToStored(f.make('oak_planks', 100), 100)
+        f.refresh({ cause: 'craft', owner: owner.uuid })
+        c.ledger.checkpoint(peer.id, 'ready', { held: [], pending: null })
+        finish(peer.id)
+        peerReturned = true
+      })
+    }
+    return finish(id)
+  }
+  const result = await c.run({ actor: 'Alice', owner, item: target.name, quantity: 100,
+    part: { id: first.id, command: JSON.parse(first.command_json), allocations: JSON.parse(first.allocations_json) } })
+  assert.equal(result.status, 'complete')
+  assert.equal(peerReturned, true)
+  assert.equal(attempts, 2)
+  reportGroups(service)
+  assert.equal(sent.length, 1)
+  assert.match(sent[0], /合成完成.*197.*新增 200/)
+  assert.equal(c.availableStock(owner.uuid).oak_planks, 200)
+  assert.deepEqual(c.ledger.pending(), [])
+})
