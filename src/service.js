@@ -344,7 +344,7 @@ class CloudStoreService {
 
       if (context.type === 'deposit' && (context.owner || context.player)) {
         const owner = context.owner || context.player
-        const result = await this.storePlayerDeposit(owner)
+        const result = await this.storePlayerDeposit(owner, context.player?.uuid)
         if (result.deposited.length) {
           this.msg(context.username, `机器人死亡后已回仓库，已继续存入${this.ownerScopeName(owner)}：${this.formatDepositSummary(result.deposited)}。`)
         } else {
@@ -573,7 +573,8 @@ class CloudStoreService {
       if (held.length) await this.warehouse.goHome({ requireWarehouse: true })
 
       if (task.type === 'deposit') {
-        const result = await this.storePlayerDeposit(owner)
+        const referralActorUuid = this.db.getPlayerByUsername?.(task.actorUsername)?.uuid
+        const result = await this.storePlayerDeposit(owner, referralActorUuid)
         this.db.addTransaction('disconnect_recovery_deposit', result.deposited.length ? 'ok' : 'empty', owner.uuid, owner.username, result.deposited.length ? result.deposited : result.leftover, `actor=${task.actorUsername}, phase=${task.phase}`)
         if (result.leftover.length) {
           this.accountResidualAsMomo(result.leftover, `disconnect deposit leftover, actor=${task.actorUsername}, owner=${owner.uuid}, phase=${task.phase}`)
@@ -2373,10 +2374,10 @@ class CloudStoreService {
     return { uuid: owner, username, scope: 'personal' }
   }
 
-  async storePlayerDeposit (owner) {
+  async storePlayerDeposit (owner, referralActorUuid) {
     const pool = this.taskPool
     if (!pool || owner.uuid === this.config.momoOwner) {
-      return this.warehouse.depositInventoryForOwner(owner.uuid, owner.username)
+      return this.warehouse.depositInventoryForOwner(owner.uuid, owner.username, { referralActorUuid })
     }
     return pool.ownerDeposits.run(owner.uuid, async () => {
       const quota = this.getStorageQuota(owner.uuid, owner.scope)
@@ -2398,7 +2399,7 @@ class CloudStoreService {
         balances.set(item.itemKey, previous + amount)
         limits.set(item.itemKey, (limits.get(item.itemKey) || 0) + amount)
       }
-      return this.warehouse.depositInventoryForOwner(owner.uuid, owner.username, { depositLimits: limits })
+      return this.warehouse.depositInventoryForOwner(owner.uuid, owner.username, { depositLimits: limits, referralActorUuid })
     })
   }
 
@@ -2504,7 +2505,7 @@ class CloudStoreService {
             releaseCollection = null
             if (this.active) this.active.phase = 'deposit_storing'
             this.saveRecoveryTask('deposit', username, storageOwner, username, 'deposit_storing')
-            const result = await this.storePlayerDeposit(storageOwner)
+            const result = await this.storePlayerDeposit(storageOwner, player.uuid)
             const status = result.deposited.length
               ? (result.leftover.length ? 'partial_after_teleport_timeout' : 'ok_after_teleport_timeout')
               : (result.leftover.length ? 'no_space_after_teleport_timeout' : 'empty_after_teleport_timeout')
@@ -2617,7 +2618,7 @@ class CloudStoreService {
       }
       if (this.active) this.active.phase = 'deposit_storing'
       this.saveRecoveryTask('deposit', username, storageOwner, username, 'deposit_storing')
-      const result = await this.storePlayerDeposit(storageOwner)
+      const result = await this.storePlayerDeposit(storageOwner, player.uuid)
       traceEvent(trace, 'deposit', 'deposit_flow_result', {
         deposited: (result.deposited || []).map(item => ({ name: item.displayName || item.itemId, amount: item.amount })),
         leftover: (result.leftover || []).map(item => ({ name: item.displayName || item.itemId, amount: item.amount })),
@@ -2919,6 +2920,7 @@ class CloudStoreService {
 
     const runBatches = () => this.runWithdrawBatches({
       username,
+      playerUuid: player.uuid,
       storageOwner,
       deliveryTarget,
       deliveryToOther,
@@ -3101,7 +3103,8 @@ class CloudStoreService {
     }
   }
 
-  async runWithdrawBatches ({ username, storageOwner, deliveryTarget, deliveryToOther, deliveryMode, batches, multiItemWithdraw = false, continueWithDeposit, parallelDelivery, msgActor, msgTarget, trace }) {
+  async runWithdrawBatches ({ username, playerUuid, storageOwner, deliveryTarget, deliveryToOther, deliveryMode, batches, multiItemWithdraw = false, continueWithDeposit, parallelDelivery, msgActor, msgTarget, trace }) {
+    const referralActorUuid = deliveryMode === 'drop' && !deliveryToOther ? playerUuid : ''
     const allWithdrawn = []
     const allDeducted = []
     const allMissing = []
@@ -3275,7 +3278,7 @@ class CloudStoreService {
         })
 
         if (deduct.length) {
-          this.recordWithdrawDeduction(storageOwner, deduct, `actor=${username}, target=${deliveryTarget}, batch=${index + 1}/${batches.length}`, batchId)
+          this.recordWithdrawDeduction(storageOwner, deduct, `actor=${username}, target=${deliveryTarget}, batch=${index + 1}/${batches.length}`, batchId, referralActorUuid)
           this.saveRecoveryTask('withdraw', username, storageOwner, deliveryTarget, 'withdraw_return_home', [], batchId, ownersByKey)
           allDeducted.push(...deduct)
         } else {
@@ -6122,7 +6125,7 @@ class CloudStoreService {
     return excess
   }
 
-  recordWithdrawDeduction (fallbackOwner, items, message, deductionKey = '') {
+  recordWithdrawDeduction (fallbackOwner, items, message, deductionKey = '', referralActorUuid = '') {
     traceEvent(this.warehouse.activeTrace, 'ledger', 'deduct_commit', {
       deductionKey: deductionKey || '',
       message,
@@ -6150,7 +6153,7 @@ class CloudStoreService {
     }
 
     if (deductionKey && typeof this.db.applyWithdrawDeduction === 'function') {
-      return this.db.applyWithdrawDeduction(deductionKey, [...groups.values()], message)
+      return this.db.applyWithdrawDeduction(deductionKey, [...groups.values()], message, referralActorUuid)
     }
 
     this.db.transaction(() => {
@@ -6897,7 +6900,8 @@ class CloudStoreService {
     if (task?.type === 'deposit') {
       const owner = this.recoveryOwnerFromTask(task)
       console.warn(`[residual-recovery] continuing pending deposit before task: actor=${task.actorUsername}, owner=${owner.uuid}, held=${this.formatItemList(held)}`)
-      const result = await this.storePlayerDeposit(owner)
+      const referralActorUuid = this.db.getPlayerByUsername?.(task.actorUsername)?.uuid
+      const result = await this.storePlayerDeposit(owner, referralActorUuid)
       if (result.leftover?.length) {
         throw new Error(`机器人背包里还有上次 ${task.actorUsername || owner.username} 存入的物品未能入库：${this.formatItemList(result.leftover)}。请先检查仓库路径或空间。`)
       }
