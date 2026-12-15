@@ -120,6 +120,170 @@ for (const version of ['1.21.11', '26.3']) {
   })
 }
 
+function invalidateOpening (f, window) {
+  // Mineflayer mirrors this superseded player view into bot.inventory on close.
+  // The server's real backpack in the fixture is separate.
+  window.updateSlot(27, makeItem('bamboo_slab', 64))
+  window.updateSlot(28, makeItem('bamboo_slab', 14))
+  f.bot._client.emit('set_slot', { windowId: window.id, slot: 27, item: notch(window.slots[27]) })
+}
+
+test('a superseded opening rereads the server backpack and reopens the leased barrel before one take', async t => {
+  const f = fixture(t)
+  f.player.updateSlot(9, makeItem('oak_trapdoor', 8))
+  let opens = 0
+  const listeners = f.bot._client.listenerCount('window_items')
+  f.warehouse.openContainerAt = async () => {
+    assert.equal(f.warehouse.warehouseState.barrelLeases.get(f.chest.chestId), f.warehouse.leaseOwner)
+    const window = await f.open()
+    if (++opens === 1) invalidateOpening(f, window)
+    else assert.equal(f.bot.inventory.slots[9].name, 'oak_trapdoor')
+    return window
+  }
+  const take = await f.take()
+  assert.equal(take.slot, 44)
+  assert.equal(opens, 2)
+  assert.deepEqual(f.transfers().map(p => [p.windowId, p.slot, p.mode]), [[6, 1, 1]])
+  assert.equal(f.bot._client.listenerCount('window_items'), listeners)
+  assert.equal(f.balance(), 0)
+  assert.deepEqual(f.db.listSlotLedgerPending(), [])
+  const retry = f.events.find(e => e.event === 'shulker_source_snapshot_retry')
+  assert.equal(retry.containerSnapshot.reason, 'no_current_content')
+  assert.equal(retry.containerSnapshot.lastInvalidation.event, 'set_slot')
+  assert.equal(retry.containerSnapshot.lastInvalidation.slot, 27)
+})
+
+test('two short source snapshots on 26.3 produce an empty original web receipt without a second job', async t => {
+  const f = fixture(t, { version: '26.3' })
+  const { db, warehouse, bot, config } = f
+  const game = warehouse.catalog
+  const GameItem = require('prismarine-item')(bot.registry)
+  const target = game.fromPrismarineItem(new GameItem(bot.registry.itemsByName.smooth_quartz.id, 1))
+  db.upsertItem(target)
+  const allocation = { ...target, amount: 51, ownerUuid: 'alice', withdrawMode: 'shulker_extract',
+    sourceShulkerItemKey: f.info.itemKey, sourceBoxCount: 1, sourceContainedAmountPerBox: 162 }
+  let opens = 0
+  warehouse.openContainerAt = async () => {
+    const window = await f.open()
+    opens++
+    bot._client.emit('container_set_content', { containerId: window.id, slots: [], carriedItem: { itemCount: 0 } })
+    return window
+  }
+  warehouse.orderChestGroupsForWithdrawal = groups => groups
+  warehouse.goHomeIfAway = async () => {}
+  const service = new CloudStoreService(bot, db, game, warehouse, config)
+  const user = { uuid: 'alice', username: 'Alice' }
+  const requestId = require('node:crypto').randomUUID()
+  const jobs = []
+  service.getPlayer = () => user
+  service.resolveWebStorageOwner = () => user
+  service.normalizeWebWithdrawRequests = (_, requests) => requests
+  service.planAndReserveWithdraw = async () => ({ notices: [], allocations: [allocation] })
+  service.msg = () => {}
+  service.enqueueTask = (_, type, run) => { jobs.push(run); return Promise.resolve() }
+  const submit = () => service.startWebWithdrawMany(user, user.uuid, [allocation], user.username, { requestId })
+  submit()
+  await jobs[0](service)
+  submit()
+  const result = db.withdrawRequest(user.uuid, user.uuid, requestId)
+  assert.equal(opens, 2)
+  assert.equal(jobs.length, 1)
+  assert.equal(result.status, 'no_delivery')
+  assert.deepEqual(result.receipt.delivered, [])
+  assert.equal(f.transfers().length, 0)
+  assert.equal(f.balance(), 1)
+  assert.equal(db.getRecoveryTask(service.botId), null)
+})
+
+test('two failed opens never click and recovery reads the six real stacks instead of stale bamboo', async t => {
+  const f = fixture(t)
+  const stacks = [['oak_trapdoor', 8], ['diorite_wall', 10], ['smooth_quartz_stairs', 21],
+    ['lantern', 8], ['dark_oak_trapdoor', 15], ['cherry_planks', 60]]
+  stacks.forEach(([name, n], index) => f.player.updateSlot(index + 9, makeItem(name, n)))
+  let opens = 0
+  f.warehouse.openContainerAt = async () => {
+    const window = await f.open()
+    opens++
+    invalidateOpening(f, window)
+    return window
+  }
+  await assert.rejects(f.take(), /没有收到当前容器完整的服务端快照/)
+  assert.equal(opens, 2)
+  assert.equal(f.balance(), 1)
+  assert.equal(f.transfers().length, 0)
+  assert.deepEqual(f.db.listSlotLedgerPending(), [])
+  assert.equal(f.bot.playerMenuNeedsReread, true)
+  assert.equal(f.events.find(e => e.event === 'shulker_take_box_failed').containerSnapshot.windowId, 6)
+  await f.warehouse.recoverWithdrawBeforeInventory()
+  assert.deepEqual(f.bot.inventory.items().map(i => [i.name, i.count]), stacks)
+  let recorded
+  f.warehouse.recordOwnerDeposit = (type, status, owner, label, items) => { recorded = items }
+  f.warehouse.depositAllPossible = async () => {
+    const deposited = catalog.aggregatePrismarineItems(f.player.items())
+    for (const item of f.bot.inventory.items()) f.bot.inventory.updateSlot(item.slot, null)
+    return { deposited }
+  }
+  await f.warehouse.depositInventoryWithoutBalance('withdraw_residual_recovery', '', { ownerUuid: 'alice' })
+  assert.equal(recorded.reduce((sum, row) => sum + row.amount, 0), 122)
+  assert.equal(recorded.some(row => row.itemId === 'minecraft:bamboo_slab'), false)
+})
+
+for (const issue of ['none', 'different inventory', 'no final reply', 'pending ledger']) {
+  test(`returning a pre-click pick needs matching physical inventory and a clean finish: ${issue}`, async t => {
+    const f = fixture(t)
+    f.player.updateSlot(9, makeItem('oak_trapdoor', 8))
+    const picked = catalog.aggregatePrismarineItems(f.player.items())
+    if (issue === 'different inventory') f.player.updateSlot(9, makeItem('dirt', 8))
+    if (issue === 'pending ledger') f.warehouse.hasPendingOwnSlotLedger = () => true
+    f.bot.inventory.updateSlot(9, makeItem('bamboo_slab', 64))
+    f.warehouse.nextDepositChest = () => f.chest
+    if (issue === 'no final reply') {
+      const deposit = f.warehouse.depositInventoryWithoutBalance.bind(f.warehouse)
+      f.warehouse.depositInventoryWithoutBalance = async (...args) => {
+        const result = await deposit(...args)
+        f.setPlayerReply(false)
+        return result
+      }
+    }
+    const returned = f.warehouse.returnUndeliveredPick(picked, 'alice', 'original-id')
+    if (issue === 'none') {
+      await returned
+      assert.equal(f.db.getBalance('alice', picked[0].itemKey), 8)
+      assert.equal(f.player.items().length, 0)
+      assert.equal(f.bot.playerMenuNeedsReread, false)
+    } else {
+      await assert.rejects(returned)
+      if (issue === 'no final reply') assert.equal(f.bot.playerMenuNeedsReread, true)
+      else assert.equal(f.transfers().length, 0)
+    }
+    assert.equal(f.balance(), 1)
+  })
+}
+
+for (const issue of ['no player reply', 'changed offhand', 'changed cursor', 'foreign window']) {
+  test(`a failed source open stops without a take or retry on ${issue}`, async t => {
+    const f = fixture(t)
+    let opens = 0
+    f.warehouse.openContainerAt = async () => {
+      const window = await f.open()
+      opens++
+      const item = notch(makeItem('stone'))
+      if (issue === 'no player reply') f.setPlayerReply(false)
+      if (issue === 'changed offhand') f.bot._client.emit('set_slot', { windowId: 0, slot: 45, item })
+      if (issue === 'changed cursor') f.bot._client.emit('set_cursor_item', { contents: item })
+      if (issue === 'foreign window') f.bot.currentWindow = { id: 77 }
+      invalidateOpening(f, window)
+      return window
+    }
+    await assert.rejects(f.take())
+    assert.equal(opens, 1)
+    assert.equal(f.transfers().length, 0)
+    assert.equal(f.balance(), 1)
+    assert.equal(f.bot.playerMenuNeedsReread, true)
+    if (issue === 'foreign window') assert.equal(f.bot.currentWindow.id, 77)
+  })
+}
+
 test('late rejection never debits the source or reports delivery from predicted slots', async t => {
   const f = fixture(t, { timeout: 400, onMove ({ window, reply }) {
     setTimeout(() => reply(window), 285)

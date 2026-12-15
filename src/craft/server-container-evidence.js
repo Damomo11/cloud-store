@@ -115,7 +115,8 @@ async function openServerContainer (warehouse, chest, catalog, bot, options = {}
   const revision = currentRevision(warehouse, chest.chestId)
   const keepEvidence = options.keepEvidence === true
   const validateOffhand = options.validateOffhand === true
-  let openingPackets = keepEvidence ? [] : null
+  let openingPackets = keepEvidence || options.captureOpening ? [] : null
+  let unsafeCursor = false
   let lastInvalidation
   let failureReason = 'open_failed'
   let latest = null
@@ -167,6 +168,7 @@ async function openServerContainer (warehouse, chest, catalog, bot, options = {}
   const onItems = packet => {
     const id = windowId(packet)
     const items = packet?.items ?? packet?.slots
+    if (options.captureOpening && (id === 0 || opened.has(id)) && !emptyModernSlotPadding(packet.carriedItem)) unsafeCursor = true
     if (validateOffhand && id === 0 && Array.isArray(items) && items.length === 46 &&
         (!openingOffhand || !matchesExpected(items[45], openingOffhand))) offhandMismatch = true
     if (keepEvidence && id === 0) {
@@ -217,6 +219,7 @@ async function openServerContainer (warehouse, chest, catalog, bot, options = {}
   const onSlot = packet => {
     const id = windowId(packet)
     if (id === -1 || id === 255) {
+      if (packet.slot !== -1 || !emptyModernSlotPadding(packet.item)) unsafeCursor = true
       if (packet.slot !== -1) invalidate()
       else compare(packet.item, full => full.carriedItem)
     } else if (opened.has(id)) compare(packet.item, full => slotValue(full, packet.slot))
@@ -229,7 +232,10 @@ async function openServerContainer (warehouse, chest, catalog, bot, options = {}
       else compare(packet.item, full => playerSlotValue(full, slot))
     }
   }
-  const onCursor = packet => compare(packet.contents, full => full.carriedItem)
+  const onCursor = packet => {
+    if (!emptyModernSlotPadding(packet.contents)) unsafeCursor = true
+    compare(packet.contents, full => full.carriedItem)
+  }
   const onPlayerInventory = packet => {
     const slot = inventorySlot(packet.slotId)
     if (slot === 45 && validateOffhand) compareOffhand(packet.contents)
@@ -349,6 +355,11 @@ async function openServerContainer (warehouse, chest, catalog, bot, options = {}
         offhandValidationEnabled: validateOffhand,
         offhandBaselineAvailable: !validateOffhand || !!openingOffhand,
         offhandMismatch,
+        ...(options.captureOpening && {
+          canReopen: (failureReason === 'no_current_content' || failureReason === 'slot_count_mismatch') &&
+            bot.currentWindow === container && opened.has(container?.id) && !!openingOffhand && !offhandMismatch &&
+            !unsafeCursor && !container.selectedItem && !bot.inventory?.selectedItem
+        }),
         lastInvalidation,
         packets: openingPackets
       }

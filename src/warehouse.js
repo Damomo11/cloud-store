@@ -350,12 +350,35 @@ class Warehouse {
       if (amount > 0) deposited.push({ ...item, amount })
     }
 
+    if (options.requireServerEvidence && !this.sameCraftItems(deposited, depositResult.deposited)) {
+      throw new Error('回存明细与服务端确认的搬运数量不一致，保留原单。')
+    }
     if (deposited.length) {
       const owner = String(options.ownerUuid || this.config.momoOwner)
       this.recordOwnerDeposit(type, 'ok', owner, this.db.ownerLabel(owner), deposited, message, options.ownersByKey)
     }
 
     return { deposited, leftover: after, stopReason: depositResult.stopReason || '' }
+  }
+
+  async returnUndeliveredPick (picked, ownerUuid, requestId) {
+    const click = this.withdrawWindowClicker('barrel_withdraw')
+    if (!click || this.hasPendingOwnSlotLedger() || this.db.getShulkerRepackRecovery(this.botId)) {
+      throw new Error('取货还有未确认的搬运记录，保留原单。')
+    }
+    this.assertConnectionHealthy()
+    await this.readWithdrawPlayerMenu(click)
+    if (!this.sameCraftItems(picked, this.catalog.aggregatePrismarineItems(this.bot.inventory.items()))) {
+      throw new Error('机器人背包与已拣货明细不一致，保留原单。')
+    }
+    if (!picked.length) return
+    const returned = await this.depositInventoryWithoutBalance('withdraw_failed_return', `requestId=${requestId}`,
+      { ownerUuid, requireServerEvidence: true })
+    await this.readWithdrawPlayerMenu(click)
+    if (returned.leftover.length || this.bot.inventory.items().length || this.hasPendingOwnSlotLedger() ||
+        !this.sameCraftItems(picked, returned.deposited)) {
+      throw new Error('本批物品未能全部核实回库，保留原单。')
+    }
   }
 
   async depositAllPossible (options = {}) {
@@ -1861,9 +1884,19 @@ class Warehouse {
       const takeBox = box && (!stop || box.rank < looseRank || (box.rank === looseRank && box.distance <= distanceTo(stop)))
       if (takeBox) {
         box.job.done = true
-        const result = await this.withdrawFromShulkerBoxes(box.job.allocation, {
-          lease: true, firstSource: box.source, multiItemWithdraw: options.multiItemWithdraw === true
-        })
+        let result
+        try {
+          result = await this.withdrawFromShulkerBoxes(box.job.allocation, {
+            lease: true, firstSource: box.source, multiItemWithdraw: options.multiItemWithdraw === true
+          })
+        } catch (error) {
+          // Only loose items can have moved before the first and only box.
+          if (error.code === 'SHULKER_OPEN_UNCONFIRMED' && boxes.length === 1 &&
+              Number(box.job.allocation.sourceBoxCount) === 1 && !replacementSources.length) {
+            error.pickedBeforeBox = this.mergeItems(withdrawn)
+          }
+          throw error
+        }
         withdrawn.push(...result.withdrawn)
         missing.push(...result.missing)
         continue
@@ -3594,9 +3627,31 @@ class Warehouse {
     const beforePlayer = () => this.bot.inventory?.slots?.slice(9, 45) || []
     const matches = item => item?.count === 1 && this.catalog.fromPrismarineItem(item).itemKey === itemKey
     const startingAt = Date.now()
+    // Only the pre-click path may reopen. Post-click recovery must resolve
+    // its pending ledger entry without ever issuing another take.
+    let reopened = false
+    const openSource = async () => {
+      try {
+        return await this.openVerifiedShulkerBarrel(chest)
+      } catch (error) {
+        if (!confirmed || reopened || !error.containerSnapshot?.canReopen || this.bot.currentWindow ||
+            this.warehouseState.barrelLeases.get(chest.chestId) !== this.leaseOwner) throw error
+        this.assertConnectionHealthy()
+        const offhand = this.withdrawStackSignature(this.bot.inventory.slots[45])
+        await this.readWithdrawPlayerMenu(confirmed)
+        if (this.withdrawStackSignature(this.bot.inventory.slots[45]) !== offhand ||
+            this.warehouseState.barrelLeases.get(chest.chestId) !== this.leaseOwner) throw error
+        this.assertConnectionHealthy()
+        reopened = true
+        this.trace('open', 'shulker_source_snapshot_retry', {
+          chest: this.describeChest(chest), containerSnapshot: error.containerSnapshot
+        })
+        return this.openVerifiedShulkerBarrel(chest, this.withdrawPlayerSignatures())
+      }
+    }
     try {
       if (confirmed) {
-        const opened = await this.openVerifiedShulkerBarrel(chest)
+        const opened = await openSource()
         container = opened.container
         baseline = opened.playerSlots
       } else {
@@ -3607,7 +3662,7 @@ class Warehouse {
         this.closeContainerQuietly(container)
         container = null
         if (!confirmed) await sleep(Math.max(0, Number(this.config.timing?.containerSettleMs ?? 250)))
-        const opened = await this.openVerifiedShulkerBarrel(chest)
+        const opened = await openSource()
         container = opened.container
         if (confirmed) baseline = opened.playerSlots
       }
@@ -3718,10 +3773,13 @@ class Warehouse {
       chestRefreshed = true
       return item
     } catch (error) {
+      if (reopened && sourceSlot === undefined && !pendingMarked && error.containerSnapshot?.canReopen &&
+          !this.bot.currentWindow) error.code = 'SHULKER_OPEN_UNCONFIRMED'
       const occupied = new Set(baseline?.flatMap((item, index) => item ? [index + 9] : []) || [])
       const diagnostic = {
         chest: this.describeChest(chest), sourceSlot, sourceKeyTail: shortKey(itemKey), destinationSlot,
         clickMode: confirmed ? 'confirmed' : 'raw', moved, chestRefreshed,
+        ...(error.containerSnapshot && { containerSnapshot: error.containerSnapshot }),
         timeoutMs: confirmed ? Number(this.config.craft?.confirmTimeoutMs) || 5000 : Number(this.config.timing?.inventoryUpdateTimeoutMs) || 2000,
         confirmation: error.windowConfirmation || (confirmation && { stateId: confirmation.stateId, sourceEmpty: !confirmation.slots[sourceSlot] }),
         staleBotOnlySlots: attempt?.staleBotOnlySlots || [], containerOnlySlots: attempt?.containerOnlySlots || [],
@@ -3793,13 +3851,23 @@ class Warehouse {
     return { slot, itemId: normalized.itemId, keyTail: shortKey(normalized.itemKey), count: item.count, inOccupied: occupied.has(slot) }
   }
 
-  async openVerifiedShulkerBarrel (chest) {
-    const opened = await openServerContainer(this, chest, this.catalog, this.bot, { validateOffhand: true })
+  async openVerifiedShulkerBarrel (chest, rereadPlayer = null) {
+    let opened
+    try {
+      opened = await openServerContainer(this, chest, this.catalog, this.bot, { validateOffhand: true, captureOpening: true })
+    } catch (error) {
+      // Closing a rejected window can copy stale slots into bot.inventory.
+      // Never base residual ownership or the return receipt on that mirror.
+      this.bot.playerMenuNeedsReread = true
+      throw error
+    }
     const { container, chestSlots, playerSlots } = opened
     if (!this.sameCraftChestSlots(chestSlots, this.containerContentItems(container).map(item => ({
       ...this.catalog.fromPrismarineItem(item), slot: item.slot, amount: item.count
     }))) || !this.withdrawPlayerSignatures(playerSlots).every((signature, index) =>
-      signature === this.withdrawStackSignature(container.slots[container.inventoryStart + index]))) {
+      signature === this.withdrawStackSignature(container.slots[container.inventoryStart + index]) &&
+      (!rereadPlayer || signature === rereadPlayer[index]))) {
+      this.bot.playerMenuNeedsReread = true
       this.closeContainerQuietly(container)
       throw new Error('取盒重读与服务端木桶或背包快照不一致，已保留原记录。')
     }

@@ -136,6 +136,45 @@ function createFixture (withdrawAmounts) {
   }
 }
 
+for (const outcome of ['returned', 'pending', 'overage', 'wrong owner', 'other batch', 'delivery started', 'uncertain click']) {
+  test(`a single tracked pick interrupted before taking a box settles only after verified return: ${outcome}`, async () => {
+    const f = createFixture([])
+    const { service, allocation } = f
+    const owner = { uuid: 'vault-1', username: 'Vault', scope: 'custom', vaultName: '测试仓库' }
+    let cleared = 0
+    let returns = 0
+    const picked = [{ ...allocation, amount: outcome === 'overage' ? 11 : 8 }]
+    if (outcome === 'wrong owner') allocation.ownerUuid = 'vault-2'
+    if (outcome === 'other batch') service.splitAllocationsIntoInventoryBatches = () => [[allocation], [allocation]]
+    service.db.getRecoveryTask = () => {
+      const task = f.recoveryTasks.at(-1)
+      return task && outcome === 'delivery started' ? { ...task, phase: 'withdraw_dropping' } : task
+    }
+    service.db.clearRecoveryTask = () => { cleared++ }
+    service.warehouse.withdrawAllocations = async () => {
+      throw Object.assign(new Error('opening failed'), { pickedBeforeBox: picked, uncertainTransfer: outcome === 'uncertain click',
+        withdrawalUnresolved: outcome === 'uncertain click' })
+    }
+    service.warehouse.returnUndeliveredPick = async (items, ownerUuid) => {
+      assert.deepEqual(items, picked)
+      assert.equal(ownerUuid, owner.uuid)
+      returns++
+      if (outcome === 'pending') throw new Error('unconfirmed return')
+    }
+    const result = service.handleWithdraw('Alice', '', owner, [allocation], 'Alice', { requestId: 'original-id' })
+    if (outcome === 'returned') {
+      const receipt = await result
+      assert.equal(receipt.status, 'failed_no_withdraw')
+      assert.deepEqual(receipt.delivered, [])
+    } else await assert.rejects(result, /opening failed|unconfirmed return/)
+    assert.equal(returns, ['returned', 'pending'].includes(outcome) ? 1 : 0)
+    assert.equal(cleared, outcome === 'returned' ? 1 : 0)
+    assert.equal(f.getTeleportCalls(), 0)
+    assert.deepEqual(f.dropRequests, [])
+    assert.deepEqual(f.balanceChanges, [])
+  })
+}
+
 test('quantity guard return preserves the batch owner map', async () => {
   const fixture = createFixture([64, 10])
   const owner = { uuid: 'vault-1', username: 'Vault', scope: 'custom', vaultName: '测试仓库' }

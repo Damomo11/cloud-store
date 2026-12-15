@@ -2938,6 +2938,23 @@ class CloudStoreService {
     try {
       attempt = await runBatches()
     } catch (error) {
+      // Only the first, single-bot web pick can prove that delivery never
+      // began. Do not enter the ordinary shortage/replan path for this order.
+      if (error.pickBatchId && flow.returnRequestId && !flow.parallelDelivery && !deliveryToOther &&
+          deliveryMode === 'drop' && !continueWithDeposit && batches.length === 1 &&
+          !this.isActiveCancelled() && !this.connectionInvalidated &&
+          batches[0].every(item => item.ownerUuid === storageOwner.uuid) &&
+          !this.itemsExceedingPlan(error.pickedBeforeBox, batches[0]).length) {
+        const task = this.db.getRecoveryTask(this.botId)
+        if (task?.type !== 'withdraw' || task.phase !== 'withdraw_from_chests' || task.deductionKey !== error.pickBatchId ||
+            task.ownerUuid !== storageOwner.uuid || task.actorUsername !== username || task.targetUsername !== deliveryTarget) throw error
+        await this.warehouse.returnUndeliveredPick(error.pickedBeforeBox, storageOwner.uuid, flow.returnRequestId)
+        this.db.clearRecoveryTask(this.botId)
+        traceEvent(trace, 'result', 'task_undelivered_pick_returned', {
+          batchId: error.pickBatchId, returned: this.totalAmount(error.pickedBeforeBox)
+        })
+        return withShortagePlan({ status: 'failed_no_withdraw', delivered: [], missing: this.mergeItems(plan.allocations) })
+      }
       if (error.code !== 'ITEM_IDENTITY_UPDATED' || !error.identityReplanSafe || identityRetries >= 2 ||
           this.isActiveCancelled() || this.connectionInvalidated) {
         if (flow.parallelDelivery && error.confirmedDelivery?.length) {
@@ -3146,6 +3163,8 @@ class CloudStoreService {
           trace
         })
       } catch (error) {
+        if (Array.isArray(error.pickedBeforeBox) && !error.uncertainTransfer && !error.withdrawalUnresolved &&
+            !error.recoveryRequired) error.pickBatchId = batchId
         if (error.code === 'ITEM_IDENTITY_UPDATED') {
           error.identityReplanSafe = index === 0 && !error.identityTransferStarted &&
             !allWithdrawn.length && !allDeducted.length && !allMissing.length && !this.bot.inventory.items().length
