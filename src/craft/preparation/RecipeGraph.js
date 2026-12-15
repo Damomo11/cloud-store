@@ -42,6 +42,7 @@ module.exports = __toCommonJS(RecipeGraph_exports);
 var import_node_fs = __toESM(require("node:fs"));
 var import_minecraft_data = __toESM(require("minecraft-data"));
 var import_recipe_outputs = require("../recipe-outputs");
+const { withPlankVariants } = require("../live-recipes");
 var import_versionGuard = require("./versionGuard");
 const USABLE_RECIPE_TYPES = /* @__PURE__ */ new Set([
   "shaped",
@@ -165,7 +166,7 @@ function recipesFromRegistry(registry) {
   };
   for (const list of Object.values(registry.recipes ?? {})) {
     if (!Array.isArray(list)) continue;
-    for (const [index, entry] of list.entries()) {
+    for (const [index, entry] of withPlankVariants(registry, list).entries()) {
       const resultName = itemName(entry.result);
       if (!resultName) continue;
       let invalid = false;

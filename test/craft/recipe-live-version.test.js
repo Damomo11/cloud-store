@@ -5,12 +5,74 @@ const assert = require('node:assert/strict')
 const { EventEmitter } = require('node:events')
 const ItemCatalog = require('../../src/itemCatalog')
 const { createInventoryExecutor } = require('../../src/craft/inventory-executor')
+const { planShortages } = require('../../src/shortagePlanner')
+const { planToCraftCommand } = require('../../src/craft')
 
 require('../../src/via').activate()
 
 const registry = require('prismarine-registry')('26.3')
 const Item = require('prismarine-item')(registry)
 const catalog = new ItemCatalog('26.3', {}, { serverEnchantmentsFile: '/missing-test-mappings.json' })
+
+test('wooden plank quotes, orders and live recipes agree on the exact log variant', () => {
+  const config = { server: { version: '26.3' } }
+  const item = 'mangrove_planks'
+  const quantity = 24
+  for (const available of [
+    { mangrove_log: 2, stripped_mangrove_log: 65 },
+    { mangrove_log: 2, stripped_mangrove_log: 4 },
+    { mangrove_wood: 3, stripped_mangrove_wood: 3 }
+  ]) {
+    const quote = planShortages({ config, availableCraftStockByOwner: { vault: available },
+      requests: [{ itemId: item, amount: quantity }] })
+    const [entry] = quote.craft
+    assert.equal(entry.status, 'planned')
+    assert.equal(entry.ownerUuid, 'vault')
+    const result = planToCraftCommand({ config, item, quantity, available, forceCraft: true, allowMixedPlanks: true })
+    assert.equal(result.ok, true)
+    assert.deepEqual(result.command.inventoryUses, entry.plan.inventoryUses)
+    assert.deepEqual(result.command.craftSteps, entry.plan.craftSteps)
+    const remaining = { ...available }
+    let made = 0
+    for (const step of result.command.craftSteps) {
+      assert.equal(step.inputs.length, 1)
+      const [input] = step.inputs[0].names
+      assert.ok(remaining[input] >= step.times)
+      remaining[input] -= step.times
+      const stack = new Item(registry.itemsByName[input].id, step.times)
+      const bot = { registry, inventory: { items: () => [stack] } }
+      const batch = createInventoryExecutor(bot, catalog, config, {}).preview(step, step.times)
+      assert.deepEqual(batch.expectedConsumed.map(row => [row.itemId, row.amount]), [['minecraft:' + input, step.times]])
+      assert.deepEqual(batch.expectedProduced.map(row => [row.itemId, row.amount]), [['minecraft:mangrove_planks', 4 * step.times]])
+      made += 4 * step.times
+    }
+    assert.equal(made, quantity)
+  }
+  const short = planToCraftCommand({ item, quantity, available: { stripped_mangrove_log: 5, stripped_oak_log: 64 }, config })
+  assert.equal(short.reason, 'needs_collection')
+})
+
+test('plank variants keep species, recipe yields and the shared registry intact', () => {
+  const { findCraftRecipes } = require('../../src/craft/live-recipes')
+  for (const version of ['26.3', '1.21.11']) {
+    const current = version === '26.3' ? registry : require('prismarine-registry')(version)
+    const bot = { registry: current }
+    if (version !== '26.3') require('mineflayer/lib/plugins/craft')(bot)
+    for (const [species, input, count] of [['oak', 'stripped_oak_wood', 4], ['warped', 'stripped_warped_stem', 4],
+      ['crimson', 'crimson_hyphae', 4], ['bamboo', 'stripped_bamboo_block', 2]]) {
+      const name = species + '_planks'
+      const id = current.itemsByName[name].id
+      const before = JSON.stringify(current.recipes?.[id])
+      const recipes = findCraftRecipes(bot, current, id, null)
+      const recipe = recipes.find(r => r.ingredients?.[0].id === current.itemsByName[input].id)
+      assert.ok(recipe, version + ' ' + input)
+      assert.equal(recipe.result.count, count)
+      assert.equal(recipe.delta.find(e => e.count < 0).id, current.itemsByName[input].id)
+      assert.equal(JSON.stringify(current.recipes?.[id]), before)
+      assert.equal(recipes.some(r => r.ingredients?.[0].id === current.itemsByName.mangrove_log.id), false)
+    }
+  }
+})
 
 function copyItem (value) {
   if (!value) return null
