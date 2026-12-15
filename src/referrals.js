@@ -7,6 +7,13 @@ const REWARD_SLOTS = 270
 const REWARD_DAYS = 30
 const REWARD_MS = REWARD_DAYS * 24 * 60 * 60 * 1000
 
+function pagination (total, requestedPage) {
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
+  const pageNumber = Number(requestedPage)
+  const page = Number.isSafeInteger(pageNumber) && pageNumber > 0 ? Math.min(pageNumber, totalPages) : 1
+  return { page, pageSize: PAGE_SIZE, total, totalPages }
+}
+
 class Referrals {
   constructor (store) {
     this.store = store
@@ -87,22 +94,63 @@ class Referrals {
 
   dataFor (player, now = Date.now(), requestedPage = 1) {
     const uuid = this.store.canonicalPlayerUuid(player.uuid)
-    const code = this.codeFor(uuid)
+    return { code: this.codeFor(uuid), ...this.recordsFor(uuid, now, requestedPage) }
+  }
+
+  adminData ({ uuid, q, sort, page }, now = Date.now()) {
+    if (uuid) {
+      const player = this.db.prepare('SELECT uuid, username FROM players WHERE uuid = ?').get(uuid)
+      if (!player) throw Object.assign(new Error('找不到该玩家。'), { status: 404 })
+      return { player, ...this.recordsFor(uuid, now, page, true) }
+    }
+
+    const summary = this.db.prepare(`
+      SELECT COUNT(DISTINCT inviter_uuid) AS inviters, COUNT(*) AS bound,
+        COUNT(completed) AS completed,
+        COUNT(*) FILTER (WHERE completed > ? AND completed <= ?) AS active
+      FROM (SELECT inviter_uuid, MAX(deposited_at_ms, withdrawn_at_ms) AS completed FROM referrals)
+    `).get(now - REWARD_MS, now)
+    const search = String(q || '').trim().toLowerCase()
+    const filter = 'instr(lower(username), @search) OR instr(lower(uuid), @search)'
+    const { total } = this.db.prepare(`SELECT COUNT(*) AS total FROM players WHERE ${filter}`).get({ search })
+    const paging = pagination(total, page)
+    const metric = sort === 'completed' ? 'completed' : 'bound'
+    // 先算全服名次再筛选。相同人数并列，翻页顺序由另一项人数、名称和 UUID 确定。
+    const rows = this.db.prepare(`
+      WITH counts AS (
+        SELECT inviter_uuid, COUNT(*) AS bound,
+          COUNT(MAX(deposited_at_ms, withdrawn_at_ms)) AS completed,
+          COUNT(*) FILTER (WHERE MAX(deposited_at_ms, withdrawn_at_ms) > @start
+            AND MAX(deposited_at_ms, withdrawn_at_ms) <= @now) * @slots AS bonusSlots
+        FROM referrals GROUP BY inviter_uuid
+      ), totals AS (
+        SELECT p.uuid, p.username, COALESCE(c.bound, 0) AS bound,
+          COALESCE(c.completed, 0) AS completed, COALESCE(c.bonusSlots, 0) AS bonusSlots
+        FROM players p LEFT JOIN counts c ON c.inviter_uuid = p.uuid
+      ), ranked AS (
+        SELECT *, RANK() OVER (ORDER BY ${metric} DESC) AS rank FROM totals
+      )
+      SELECT * FROM ranked WHERE ${filter}
+      ORDER BY rank, completed DESC, bound DESC, username COLLATE NOCASE, uuid
+      LIMIT @limit OFFSET @offset
+    `).all({ search, start: now - REWARD_MS, now, slots: REWARD_SLOTS, limit: PAGE_SIZE, offset: (paging.page - 1) * PAGE_SIZE })
+    return { summary, rows, ...paging }
+  }
+
+  recordsFor (uuid, now, requestedPage, includePlayerIds = false) {
     const incoming = this.db.prepare(`
-      SELECT p.username, r.bound_at_ms AS boundAtMs, r.deposited_at_ms AS depositedAtMs, r.withdrawn_at_ms AS withdrawnAtMs
+      SELECT ${includePlayerIds ? 'r.inviter_uuid AS uuid,' : ''} p.username, r.bound_at_ms AS boundAtMs, r.deposited_at_ms AS depositedAtMs, r.withdrawn_at_ms AS withdrawnAtMs
       FROM referrals r LEFT JOIN players p ON p.uuid = r.inviter_uuid
       WHERE r.invitee_uuid = ?
     `).get(uuid)
     const { total } = this.db.prepare('SELECT COUNT(*) AS total FROM referrals WHERE inviter_uuid = ?').get(uuid)
-    const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
-    const pageNumber = Number(requestedPage)
-    const page = Number.isSafeInteger(pageNumber) && pageNumber > 0 ? Math.min(pageNumber, totalPages) : 1
+    const paging = pagination(total, requestedPage)
     const outgoing = this.db.prepare(`
-      SELECT p.username, r.bound_at_ms AS boundAtMs, r.deposited_at_ms AS depositedAtMs, r.withdrawn_at_ms AS withdrawnAtMs
+      SELECT ${includePlayerIds ? 'r.invitee_uuid AS uuid,' : ''} p.username, r.bound_at_ms AS boundAtMs, r.deposited_at_ms AS depositedAtMs, r.withdrawn_at_ms AS withdrawnAtMs
       FROM referrals r LEFT JOIN players p ON p.uuid = r.invitee_uuid
       WHERE r.inviter_uuid = ? ORDER BY r.bound_at_ms DESC, r.invitee_uuid
       LIMIT ? OFFSET ?
-    `).all(uuid, PAGE_SIZE, (page - 1) * PAGE_SIZE)
+    `).all(uuid, PAGE_SIZE, (paging.page - 1) * PAGE_SIZE)
     const status = row => {
       const completedAtMs = row.depositedAtMs !== null && row.withdrawnAtMs !== null
         ? Math.max(row.depositedAtMs, row.withdrawnAtMs)
@@ -116,13 +164,9 @@ class Referrals {
       }
     }
     return {
-      code,
       incoming: incoming ? status(incoming) : null,
       outgoing: outgoing.map(status),
-      page,
-      pageSize: PAGE_SIZE,
-      total,
-      totalPages,
+      ...paging,
       rewardSlots: REWARD_SLOTS,
       rewardDays: REWARD_DAYS,
       bonusSlots: this.bonusSlots(uuid, now)

@@ -95,6 +95,111 @@ test('invite page and binding use the logged-in player and allow accounts withou
   ])
 })
 
+test('admin ranking includes all players, keeps global ranks and separates bindings, completions and live rewards', async t => {
+  const config = structuredClone(DEFAULT_CONFIG)
+  const db = new StoreDb(':memory:', config)
+  const web = new Web(db, config, () => null)
+  const server = http.createServer((req, res) => web.handle(req, res))
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve))
+    db.close()
+  })
+  for (const p of [inviter, invitee, other]) {
+    db.upsertPlayer(p.uuid, p.username)
+    db.setWebLoginToken(p.uuid, p.username, 'admin-test-' + p.uuid)
+  }
+  db.addAdmin(inviter.username, inviter.uuid)
+  const base = 'http://127.0.0.1:' + server.address().port
+  const login = async p => {
+    const response = await fetch(base + '/api/login', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token: 'admin-test-' + p.uuid })
+    })
+    return response.headers.get('set-cookie').split(';')[0]
+  }
+  const alice = await login(inviter)
+  const bob = await login(invitee)
+  const get = (query = '', cookie = alice) => fetch(base + '/api/admin/referrals?' + query, { headers: { cookie } })
+  assert.equal((await get('', '')).status, 401)
+  assert.equal((await get('', bob)).status, 403)
+  assert.equal((await get('uuid=alice', bob)).status, 403)
+  assert.equal((await get('uuid=missing')).status, 404)
+  const read = async query => (await get(query)).json()
+  assert.equal((await read()).total, 3)
+  const now = Date.now()
+  const old = now - 31 * 86400000
+  const insert = db.db.prepare('INSERT INTO referrals VALUES (?, ?, ?, ?, ?)')
+  insert.run('alice', 'bob', old, old, old)
+  insert.run('chris', 'bob', old, old, now - 100)
+  for (let index = 0; index < 12; index++) {
+    db.upsertPlayer('id-' + index, 'Player_' + index)
+    insert.run('id-' + index, 'alice', old, now - 200, index ? null : now - 100)
+  }
+  const board = await read()
+  assert.deepEqual(board.summary, { inviters: 2, bound: 14, completed: 3, active: 2 })
+  assert.deepEqual([board.total, board.totalPages, board.rows.length], [15, 2, 10])
+  assert.deepEqual(board.rows.slice(0, 2).map(r => [r.username, r.bound, r.completed, r.bonusSlots]),
+    [['Alice', 12, 1, 270], ['Bob', 2, 2, 270]])
+  assert.equal((await read('sort=completed')).rows[0].username, 'Bob')
+  const search = await read('q=BOB')
+  assert.deepEqual([search.total, search.rows[0].rank], [1, 2])
+  assert.equal((await read('q=Player_')).total, 12)
+  assert.equal((await read('q=%25')).total, 0)
+  const detail = await read('uuid=alice')
+  assert.equal(detail.incoming.username, 'Bob')
+  assert.equal(detail.incoming.status, 'expired')
+  assert.equal(detail.outgoing[0].status, 'active')
+  assert.equal(detail.outgoing[1].status, 'pending')
+  const last = await read('uuid=alice&page=99')
+  assert.deepEqual([last.page, last.totalPages, last.outgoing.length], [2, 2, 2])
+  assert.equal(new Set([...detail.outgoing, ...last.outgoing].map(r => r.uuid)).size, 12)
+  assert.equal((await read('uuid=chris')).total, 0)
+  assert.equal(db.db.prepare('SELECT count(*) AS n FROM referral_codes').get().n, 0)
+})
+
+test('admin navigation maps each tab to a unique panel and ignores stale referral responses', async t => {
+  const config = structuredClone(DEFAULT_CONFIG)
+  const db = new StoreDb(':memory:', config)
+  t.after(() => db.close())
+  const web = new Web(db, config, () => null)
+  web.sendHtml = (_res, html) => html
+  const html = await web.handle({ method: 'GET', url: '/admin', headers: {} }, {})
+  const entries = [...html.matchAll(/aria-controls="([^"]+)" data-admin-tab="([^"]+)"/g)]
+  assert.equal(entries.length, 13)
+  assert.equal(new Set(entries.map(match => match[1])).size, 13)
+  for (const [, panel, tab] of entries) {
+    assert.equal(html.split('id="' + panel + '"').length, 2)
+    assert.ok(html.includes("state.adminTab === '" + tab + "'"))
+  }
+  const elements = new Map()
+  const element = id => {
+    if (!elements.has(id)) elements.set(id, { addEventListener () {}, classList: { toggle () {} } })
+    return elements.get(id)
+  }
+  const requests = []
+  const context = vm.createContext({
+    $: element,
+    api: (path, params) => new Promise(resolve => requests.push({ path, params, resolve })),
+    num: String,
+    esc: String,
+    referralError () {},
+    renderTable () {}
+  })
+  vm.runInContext(html.slice(html.indexOf('const adminRef ='), html.indexOf('async function loadAdminCurrent')), context)
+  const earlier = context.loadAdminReferrals()
+  const latest = vm.runInContext("adminRef.uuid = 'alice'; loadAdminReferrals()", context)
+  assert.equal(requests[1].path, '/api/admin/referrals')
+  assert.equal(requests[1].params.uuid, 'alice')
+  requests[1].resolve({ player: inviter, outgoing: [], page: 1, totalPages: 1, total: 0, bonusSlots: 0 })
+  await latest
+  requests[0].resolve({ summary: {}, rows: [], page: 2, totalPages: 3, total: 29 })
+  await earlier
+  assert.match(element('adminReferralProfile').innerHTML, /Alice/)
+  assert.equal(element('adminReferralPage').textContent, '共 0 人 · 1 / 1 页')
+  assert.equal(element('adminReferralNext').disabled, true)
+})
+
 test('the page reports incomplete API responses and reloads a binding whose response was lost', async t => {
   const config = structuredClone(DEFAULT_CONFIG)
   const db = new StoreDb(':memory:', config)
