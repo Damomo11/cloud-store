@@ -649,7 +649,8 @@ class SubscriptionManager {
     const active = Boolean(subscription && !Number(subscription.cancelledAtMs) && Number(subscription.expiresAtMs) > timestamp)
     let plan = active ? this.getPlan(subscription.planId) : null
     if (!plan || plan.scope !== scope) plan = scope === 'personal' ? this.getPlan('personal_free') : null
-    const quotaSlots = override ? Number(override.quotaSlots) : Number(plan?.quotaSlots || 0)
+    const referralBonusSlots = scope === 'personal' ? this.db.referrals.bonusSlots(ownerUuid, now ?? Date.now()) : 0
+    const quotaSlots = (override ? Number(override.quotaSlots) : Number(plan?.quotaSlots || 0)) + referralBonusSlots
     const status = scope === 'custom' && !active ? 'unsubscribed' : (active ? 'active' : 'free')
     return {
       ownerUuid,
@@ -661,6 +662,7 @@ class SubscriptionManager {
       cancelledAtMs: Number(subscription?.cancelledAtMs || 0),
       quotaMode: override ? 'custom' : 'plan',
       quotaSlots,
+      referralBonusSlots,
       overrideQuotaSlots: override ? Number(override.quotaSlots) : null
     }
   }

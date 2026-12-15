@@ -232,7 +232,8 @@ class Warehouse {
       barrelLease: true,
       alreadyCredited: options.alreadyCredited,
       ownersByKey: options.ownersByKey,
-      depositLimits: options.depositLimits
+      depositLimits: options.depositLimits,
+      referralActorUuid: options.referralActorUuid
     })
   }
 
@@ -294,7 +295,14 @@ class Warehouse {
       const message = after.length
         ? `leftover_items=${after.length}, leftover_amount=${after.reduce((sum, item) => sum + item.amount, 0)}`
         : ''
-      this.recordOwnerDeposit('deposit', status, ownerUuid, username, credited, message, options.ownersByKey)
+      this.db.transaction(() => {
+        this.recordOwnerDeposit('deposit', status, ownerUuid, username, credited, message, options.ownersByKey)
+        if (options.referralActorUuid && depositResult.deposited?.length) {
+          const creditedKeys = new Set(credited.map(item => item.itemKey))
+          const confirmed = depositResult.deposited.filter(item => creditedKeys.has(item.itemKey))
+          this.db.referrals.recordActivity(options.referralActorUuid, 'deposit', confirmed)
+        }
+      })
     }
 
     return { deposited, storedWithoutCredit, leftover: after, stopReason: depositResult.stopReason || '' }

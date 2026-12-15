@@ -20,6 +20,7 @@ function parseChestId (chestId) {
 }
 
 const { sameSlotName } = require('./itemUpdateIdentity')
+const Referrals = require('./referrals')
 
 class StoreDb {
   constructor (dbPath, config) {
@@ -687,6 +688,7 @@ class StoreDb {
       this.addAdmin(username)
     }
 
+    this.referrals = new Referrals(this)
     const cleanup = this.cleanupGhostOwners()
     if (cleanup.invalidQuotas || cleanup.orphanPlayers) {
       console.log(`Cleaned ghost owners: invalid quotas ${cleanup.invalidQuotas}, orphan players ${cleanup.orphanPlayers}`)
@@ -1572,6 +1574,8 @@ class StoreDb {
           AND uuid NOT IN (SELECT owner_uuid FROM player_quotas)
           AND uuid NOT IN (SELECT player_uuid FROM wallet_accounts)
           AND uuid NOT IN (SELECT payer_uuid FROM subscription_orders)
+          AND uuid NOT IN (SELECT owner_uuid FROM referral_codes)
+          AND uuid NOT IN (SELECT invitee_uuid FROM referrals)
           AND uuid NOT IN (SELECT COALESCE(uuid, '') FROM admin_users)
       `).run().changes
     })
@@ -2253,6 +2257,7 @@ class StoreDb {
       this.migrateGhostWebLoginToken(secondary, primary, username)
       this.migrateGhostPlayerQuota(secondary, primary)
       this.migrateGhostWalletIdentity(secondary, primary, username)
+      this.referrals.mergePlayer(primary, secondary)
       this.db.prepare('UPDATE web_sessions SET owner_uuid = ?, username = ? WHERE owner_uuid = ?').run(primary, username, secondary)
       this.db.prepare('UPDATE inventory_reservations SET owner_uuid = ? WHERE owner_uuid = ?').run(primary, secondary)
       this.db.prepare('UPDATE warehouse_subscriptions SET owner_uuid = ? WHERE owner_uuid = ?').run(primary, secondary)
@@ -2380,6 +2385,7 @@ class StoreDb {
       this.migrateGhostWebLoginToken(ghostUuid, uuid, username)
       this.migrateGhostPlayerQuota(ghostUuid, uuid)
       this.migrateGhostWalletIdentity(ghostUuid, uuid, username)
+      this.referrals.mergePlayer(uuid, ghostUuid)
       this.db.prepare('UPDATE web_sessions SET owner_uuid = ?, username = ? WHERE owner_uuid = ?').run(uuid, username, ghostUuid)
       this.db.prepare('UPDATE transactions SET player_uuid = ?, username = ? WHERE player_uuid = ?').run(uuid, username, ghostUuid)
       this.deleteOrphanGhostPlayer(ghostUuid)
@@ -3112,7 +3118,7 @@ class StoreDb {
     return changed
   }
 
-  applyWithdrawDeduction (deductionKey, groups, message = '') {
+  applyWithdrawDeduction (deductionKey, groups, message = '', referralActorUuid = '') {
     const key = String(deductionKey || '').trim()
     if (!key) throw new Error('取货扣账缺少幂等键。')
     return this.transaction(() => {
@@ -3149,6 +3155,7 @@ class StoreDb {
         )
         if (!result.changes) continue
         applied = true
+        if (referralActorUuid) this.referrals.recordActivity(referralActorUuid, 'withdraw', items)
         // 格子账下账目在东西取出那一刻就已跟着实物扣掉了，这里只留取货流水（幂等键防重复记）。
       }
       return { applied }
@@ -3906,7 +3913,8 @@ class StoreDb {
       FROM player_quotas
       WHERE owner_uuid = ?
     `).get(ownerUuid)
-    return row ? row.quotaSlots : defaultSlots
+    const referralBonus = this.hasPersonalWarehouse(ownerUuid) ? this.referrals.bonusSlots(ownerUuid) : 0
+    return (row ? row.quotaSlots : defaultSlots) + referralBonus
   }
 
   getQuotaOverride (ownerUuid) {

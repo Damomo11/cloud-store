@@ -129,6 +129,7 @@ class CloudStoreWebServer {
       if (req.method === 'GET' && url.pathname === '/api/transactions') return this.sendJson(res, await this.apiTransactions(session, url))
       if (req.method === 'GET' && url.pathname === '/api/my/organizations') return this.sendJson(res, this.apiMyOrganizations(session))
       if (req.method === 'GET' && url.pathname === '/api/my/aliases') return this.sendJson(res, this.apiMyAliases(session, url))
+      if (req.method === 'GET' && url.pathname === '/api/referrals') return this.sendJson(res, this.apiReferrals(session))
       if (req.method === 'GET' && url.pathname === '/api/subscriptions') return this.sendJson(res, this.apiSubscriptions(session))
       if (req.method === 'GET' && url.pathname === '/api/admin/owners') return this.sendJson(res, this.apiAdminOwners(session))
       if (req.method === 'GET' && url.pathname === '/api/admin/warehouse-provisioning') return this.sendJson(res, this.apiAdminWarehouseProvisioning(session))
@@ -227,6 +228,12 @@ class CloudStoreWebServer {
       if (req.method === 'POST' && url.pathname === '/api/subscriptions/purchase') {
         const body = await this.readBody(req)
         return this.sendJson(res, this.apiSubscriptionPurchase(session, body))
+      }
+      if (req.method === 'POST' && url.pathname === '/api/referrals/bind') {
+        const user = this.requireUser(session)
+        const body = await this.readBody(req)
+        this.db.referrals.bind(user.uuid, body?.code)
+        return this.sendJson(res, this.apiReferrals(session))
       }
       if (req.method === 'POST' && url.pathname === '/api/subscriptions/organization/create') {
         const body = await this.readBody(req)
@@ -537,7 +544,16 @@ class CloudStoreWebServer {
     const defaultSlots = isCustom
       ? (this.config.storage?.defaultCustomWarehouseQuotaSlots || this.config.storage?.defaultQuotaSlots || 270)
       : (this.config.storage?.defaultQuotaSlots || 270)
-    return { quotaSlots: this.db.getQuotaSlots(ownerUuid, defaultSlots), quotaMode: this.db.getQuotaOverride?.(ownerUuid) ? 'custom' : 'plan' }
+    return {
+      quotaSlots: this.db.getQuotaSlots(ownerUuid, defaultSlots),
+      quotaMode: this.db.getQuotaOverride?.(ownerUuid) ? 'custom' : 'plan',
+      referralBonusSlots: this.db.hasPersonalWarehouse?.(ownerUuid) ? this.db.referrals?.bonusSlots(ownerUuid) || 0 : 0
+    }
+  }
+
+  apiReferrals (session) {
+    const user = this.requireUser(session)
+    return { ok: true, ...this.db.referrals.dataFor(user) }
   }
 
   apiSubscriptions (session) {
@@ -3341,7 +3357,10 @@ GET /api/admin/inventory/slots?ownerUuid=归属UUID&itemKey=物品key
     const quotaSlots = Number.parseInt(body.quotaSlots, 10)
     if (!ownerUuid) throw new Error('缺少仓库。')
     if (!Number.isInteger(quotaSlots) || quotaSlots < 0 || quotaSlots > 1000000) throw new Error('额度必须是 0 到 1000000 的整数。')
-    if (ownerUuid !== this.config.momoOwner) this.adminQuotaCapacityCheck(ownerUuid, quotaSlots)
+    if (ownerUuid !== this.config.momoOwner) {
+      const bonusSlots = this.quotaEntitlement(ownerUuid).referralBonusSlots || 0
+      this.adminQuotaCapacityCheck(ownerUuid, quotaSlots + bonusSlots)
+    }
     this.db.setQuotaSlots(ownerUuid, quotaSlots)
     this.db.addTransaction('web_admin_quota_save', 'ok', ownerUuid, this.db.ownerLabel(ownerUuid), [], `admin=${user.username}; quota_slots=${quotaSlots}`)
     return { ok: true, message: `已把 ${this.db.ownerLabel(ownerUuid)} 的额度设置为 ${quotaSlots} 格。` }
@@ -4659,6 +4678,7 @@ const HTML = `<!doctype html>
         <button class="navbtn active" data-view="inventory">▦　库存</button>
         <button class="navbtn" data-view="transactions">▤　交易记录</button>
         <button class="navbtn" data-view="subscriptions">◇　订阅</button>
+        <button class="navbtn" data-view="referrals">✉　邀请码</button>
         <button class="navbtn" data-view="my">☺　我的</button>
         <button id="warehouseAdminLink" class="navbtn hidden" data-view="warehouseAdmin">♜　组织管理</button>
         <button class="navbtn" data-view="mods">๑　Mod 下载</button>
@@ -4737,6 +4757,36 @@ const HTML = `<!doctype html>
           <div id="organizationPlanGrid" class="subscription-grid" style="margin-top:10px"></div>
         </div>
         <div class="subscription-block"><div class="subscription-block-head"><h2>订购记录</h2></div><div id="subscriptionOrders" class="panel tablewrap"></div></div>
+      </section>
+      <section id="referralsView" class="hidden">
+        <div class="toolbar"><div class="title">邀请码</div><button id="referralRefresh" class="primary">刷新</button></div>
+        <div class="subscription-hero">
+          <div><div class="muted">我的邀请码</div><code id="referralCode" class="subscription-balance">加载中</code></div>
+          <button id="referralCopy" class="primary" disabled>复制邀请码</button>
+          <div><div class="muted">当前个人仓库邀请奖励</div><strong id="referralBonus"></strong></div>
+        </div>
+        <div class="panel">
+          <h3>绑定邀请</h3>
+          <form id="referralBindForm" class="alias-add hidden">
+            <label for="referralInput">对方的邀请码</label>
+            <input id="referralInput" placeholder="6 位邀请码" maxlength="6" autocomplete="off" required>
+            <button id="referralBind" class="solid" type="submit">确认绑定</button>
+          </form>
+          <p id="referralProgress" role="status" class="muted"></p>
+          <p id="referralRules"></p>
+          <details>
+            <summary>如何体验拆盒取货</summary>
+            <ol>
+              <li>把一种仓库里没有散装库存的物品装进潜影盒，在库存页点「远程存储」，把装好的盒子交给机器人。</li>
+              <li>刷新库存，关闭「显示潜影盒」，选中刚存入的盒内物品并取出。仓库开启快捷潜影盒取货时，散装不足的部分会从盒内取出。</li>
+            </ol>
+            <button id="referralInventory" class="primary" type="button">前往库存</button>
+          </details>
+        </div>
+        <div class="subscription-block">
+          <div class="subscription-block-head"><h2>邀请记录</h2></div>
+          <div id="referralRecords" class="panel tablewrap"></div>
+        </div>
       </section>
       <section id="helpView" class="hidden">
         <div class="toolbar">
@@ -5632,10 +5682,11 @@ const HTML = `<!doctype html>
 
     function subscriptionStatusText(entitlement) {
       if (!entitlement) return '尚未创建';
-      if (entitlement.quotaMode === 'custom') return '自定义版 · ' + num(entitlement.quotaSlots) + ' 格';
+      const quota = num(entitlement.quotaSlots) + ' 格' + (entitlement.referralBonusSlots ? '（含邀请奖励 +' + num(entitlement.referralBonusSlots) + ' 格）' : '');
+      if (entitlement.quotaMode === 'custom') return '自定义版 · ' + quota;
       const name = entitlement.plan?.name || (entitlement.scope === 'custom' ? '未订阅' : '免费版');
-      const expiry = entitlement.expiresAtMs ? ' · ' + dateTime(entitlement.expiresAtMs) + ' 到期' : (entitlement.scope === 'personal' ? ' · 长期有效' : '');
-      return name + ' · ' + num(entitlement.quotaSlots) + ' 格' + expiry;
+      const expiry = entitlement.expiresAtMs ? ' · 套餐 ' + dateTime(entitlement.expiresAtMs) + ' 到期' : (entitlement.scope === 'personal' && !entitlement.referralBonusSlots ? ' · 长期有效' : '');
+      return name + ' · ' + quota + expiry;
     }
 
     function renderSidebarSubscription() {
@@ -5704,6 +5755,33 @@ const HTML = `<!doctype html>
         '<tr><td>' + esc(dateTime(row.createdAtMs)) + '</td><td>' + esc(state.owners.find(owner => owner.ownerUuid === row.ownerUuid)?.label || row.ownerUuid) + '</td><td>' + esc(row.planName) + '</td><td>' + money(row.priceCents) + ' TSLC</td><td>' + esc(dateTime(row.newExpiresAtMs)) + '</td></tr>'
       ), '还没有订购记录。');
       renderSidebarSubscription();
+    }
+
+    function renderReferrals(data) {
+      const progress = record => {
+        if (record.status === 'expired') return '奖励已到期';
+        if (record.status === 'active') return '奖励生效中';
+        if (record.depositedAtMs) return '已存货，待取货';
+        if (record.withdrawnAtMs) return '已取货，待存货';
+        return '待存货和取货';
+      };
+      $('referralCode').textContent = data.code;
+      $('referralCopy').disabled = false;
+      $('referralBonus').textContent = '+' + num(data.bonusSlots) + ' 格';
+      $('referralBindForm').classList.toggle('hidden', Boolean(data.incoming));
+      $('referralProgress').textContent = data.incoming
+        ? '邀请人 ' + (data.incoming.username || '未知玩家') + ' · ' + progress(data.incoming)
+        : '新老玩家都可绑定。每人只能绑定一次，请填写其他玩家的邀请码。';
+      $('referralRules').textContent = '绑定后，实际存入物品并为自己取出物品各一次，邀请人的个人仓库即增加 ' +
+        num(data.rewardSlots) + ' 格，有效 ' + num(data.rewardDays) + ' 天。多笔奖励可叠加到现有额度。';
+      renderTable('referralRecords', ['受邀玩家', '绑定时间', '状态', '奖励到期'], data.outgoing.map(record =>
+        '<tr><td>' + esc(record.username || '未知玩家') + '</td><td>' + esc(dateTime(record.boundAtMs)) + '</td><td>' +
+        esc(progress(record)) + '</td><td>' + esc(dateTime(record.expiresAtMs) || '—') + '</td></tr>'
+      ), '还没有邀请记录。');
+    }
+
+    async function loadReferrals() {
+      renderReferrals(await api('/api/referrals'));
     }
 
     async function purchaseSubscription(button) {
@@ -7702,7 +7780,7 @@ const HTML = `<!doctype html>
       if (data.overall?.overAllocated) quotaStats['超出容量格数'] = (data.overall.allocatedSlots || 0) - (data.overall.totalSlots || 0);
       renderStats('adminQuotaOverall', quotaStats);
       renderTable('adminQuotaTable', ['仓库', '使用情况', '额度模式', '额度', '操作'], (data.rows || []).map(row =>
-        '<tr data-owner="' + esc(row.ownerUuid) + '"><td>' + esc(row.label) + '<div class="muted">' + esc(row.ownerUuid) + '</div></td><td>' + num(row.usedSlots) + ' / ' + num(row.quotaSlots) + ' 格<div class="usage-track"><div class="usage-fill" style="width:' + Math.min(100, Number(row.usagePercent || 0)) + '%"></div></div><div class="muted">' + esc(row.usagePercent) + '%</div></td><td>' + (row.quotaMode === 'custom' ? '自定义额度' : '套餐额度') + '</td><td><input class="compact-input" type="number" min="0" value="' + esc(row.quotaSlots) + '" data-quota-value></td><td><button data-quota-save>设为自定义</button>' + (row.quotaMode === 'custom' ? '<button data-admin-quota-restore="' + esc(row.ownerUuid) + '">恢复套餐</button>' : '') + '</td></tr>'
+        '<tr data-owner="' + esc(row.ownerUuid) + '"><td>' + esc(row.label) + '<div class="muted">' + esc(row.ownerUuid) + '</div></td><td>' + num(row.usedSlots) + ' / ' + num(row.quotaSlots) + ' 格<div class="usage-track"><div class="usage-fill" style="width:' + Math.min(100, Number(row.usagePercent || 0)) + '%"></div></div><div class="muted">' + esc(row.usagePercent) + '%</div></td><td>' + (row.quotaMode === 'custom' ? '自定义额度' : '套餐额度') + (row.referralBonusSlots ? ' · 邀请 +' + num(row.referralBonusSlots) + ' 格' : '') + '</td><td><input class="compact-input" type="number" min="0" value="' + esc(row.quotaSlots - (row.referralBonusSlots || 0)) + '" data-quota-value aria-label="基础额度"></td><td><button data-quota-save>设为自定义</button>' + (row.quotaMode === 'custom' ? '<button data-admin-quota-restore="' + esc(row.ownerUuid) + '">恢复套餐</button>' : '') + '</td></tr>'
       ), '没有仓库额度。');
     }
 
@@ -7861,6 +7939,7 @@ const HTML = `<!doctype html>
       $('inventoryHero').classList.toggle('hidden', view !== 'inventory');
       $('transactionsView').classList.toggle('hidden', view !== 'transactions');
       $('subscriptionsView').classList.toggle('hidden', view !== 'subscriptions');
+      $('referralsView').classList.toggle('hidden', view !== 'referrals');
       $('myView').classList.toggle('hidden', view !== 'my');
       $('warehouseAdminView').classList.toggle('hidden', view !== 'warehouseAdmin');
       $('helpView').classList.toggle('hidden', view !== 'help');
@@ -7869,6 +7948,7 @@ const HTML = `<!doctype html>
       if (view !== 'admin') stopAdminLogPolling();
       if (view === 'transactions') loadTransactions().catch(error => toast(error.message));
       if (view === 'subscriptions') loadSubscriptions().catch(error => toast(error.message));
+      if (view === 'referrals') loadReferrals().catch(error => toast(error.message));
       if (view === 'my') loadMyCurrent().catch(error => toast(error.message));
       if (view === 'warehouseAdmin') loadWarehouseAdminOrganizations().catch(error => toast(error.message));
       if (view === 'mods') loadMods().catch(error => toast(error.message));
@@ -8050,6 +8130,19 @@ const HTML = `<!doctype html>
     });
     $('adminQuotaLoad').addEventListener('click', () => loadAdminQuotas().catch(error => toast(error.message)));
     $('subscriptionRefresh').addEventListener('click', () => loadSubscriptions().catch(error => toast(error.message)));
+    $('referralRefresh').addEventListener('click', () => loadReferrals().catch(error => toast(error.message)));
+    $('referralInventory').addEventListener('click', () => setView('inventory'));
+    $('referralCopy').addEventListener('click', () => {
+      copyText($('referralCode').textContent).then(() => toast('已复制邀请码。')).catch(() => toast('复制失败，请手动选择邀请码。'));
+    });
+    $('referralBindForm').addEventListener('submit', event => {
+      event.preventDefault();
+      runButtonTask($('referralBind'), '绑定中…', '邀请码已绑定', async () => {
+        const data = await post('/api/referrals/bind', { code: $('referralInput').value });
+        $('referralInput').value = '';
+        renderReferrals(data);
+      }).catch(error => toast(error.message));
+    });
     $('sidebarSubscription').addEventListener('click', () => setView('subscriptions'));
     $('subscriptionOrganization').addEventListener('change', event => { state.subscriptionOrganizationOwner = event.currentTarget.value; loadSubscriptions().catch(error => toast(error.message)); });
     $('subscriptionOrganizationCreateButton').addEventListener('click', () => createSubscriptionOrganization().catch(error => toast(error.message)));
