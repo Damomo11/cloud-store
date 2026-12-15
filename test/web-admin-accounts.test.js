@@ -56,6 +56,7 @@ test('player roster separates warehouse use, entitlement, payment and plan state
   assert.equal((await request('view=payments&uuid=missing')).status, 404)
   sub.adjustBalance('alice', 'Alice', 1000, { type: 'server_payment' })
   sub.adjustBalance('bob', 'Bob', 450, { type: 'server_payment' })
+  sub.updatePlan('personal_pro', { ...sub.getPlan('personal_pro'), priceCents: 299 })
   sub.purchase({ uuid: 'alice', username: 'Alice' }, 'alice', 'personal_pro')
   store.setQuotaSlots('alice', 120)
   store.db.prepare('INSERT INTO referrals VALUES (?, ?, ?, ?, ?)').run('bob', 'alice', now, now, now)
@@ -74,7 +75,7 @@ test('player roster separates warehouse use, entitlement, payment and plan state
   assert.equal((await request('view=storage')).status, 400)
   const alice = (await read('view=players&plan=paid&usage=recent')).rows[0]
   assert.equal(alice.uuid, 'alice')
-  assert.deepEqual([alice.warehouse.quotaSlots, alice.warehouse.bonus, alice.warehouse.used], [390, 270, 2])
+  assert.deepEqual([alice.warehouse.quotaSlots, alice.warehouse.bonus, alice.warehouse.used], [147, 27, 2])
   assert.equal((await read('view=players&usage=stored')).total, 1)
   assert.equal((await read('view=players&usage=idle&plan=free')).rows[0].uuid, 'carol')
   assert.equal((await read('view=players&plan=none&q=BOB')).rows[0].balanceCents, 450)

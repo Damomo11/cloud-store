@@ -3,9 +3,7 @@ const { randomInt } = require('node:crypto')
 const CODE_LENGTH = 6
 const CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
 const PAGE_SIZE = 10
-const REWARD_SLOTS = 270
-const REWARD_DAYS = 30
-const REWARD_MS = REWARD_DAYS * 24 * 60 * 60 * 1000
+const REWARD_SLOTS = 27
 
 function pagination (total, requestedPage) {
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
@@ -86,9 +84,8 @@ class Referrals {
   bonusSlots (playerUuid, now = Date.now()) {
     const { count } = this.db.prepare(`
       SELECT COUNT(*) AS count FROM referrals
-      WHERE inviter_uuid = ? AND MAX(deposited_at_ms, withdrawn_at_ms) > ?
-        AND MAX(deposited_at_ms, withdrawn_at_ms) <= ?
-    `).get(playerUuid, now - REWARD_MS, now)
+      WHERE inviter_uuid = ? AND MAX(deposited_at_ms, withdrawn_at_ms) <= ?
+    `).get(playerUuid, now)
     return count * REWARD_SLOTS
   }
 
@@ -107,9 +104,9 @@ class Referrals {
     const summary = this.db.prepare(`
       SELECT COUNT(DISTINCT inviter_uuid) AS inviters, COUNT(*) AS bound,
         COUNT(completed) AS completed,
-        COUNT(*) FILTER (WHERE completed > ? AND completed <= ?) AS active
+        COUNT(*) FILTER (WHERE completed <= ?) AS active
       FROM (SELECT inviter_uuid, MAX(deposited_at_ms, withdrawn_at_ms) AS completed FROM referrals)
-    `).get(now - REWARD_MS, now)
+    `).get(now)
     const search = String(q || '').trim().toLowerCase()
     const filter = 'instr(lower(username), @search) OR instr(lower(uuid), @search)'
     const { total } = this.db.prepare(`SELECT COUNT(*) AS total FROM players WHERE ${filter}`).get({ search })
@@ -120,8 +117,7 @@ class Referrals {
       WITH counts AS (
         SELECT inviter_uuid, COUNT(*) AS bound,
           COUNT(MAX(deposited_at_ms, withdrawn_at_ms)) AS completed,
-          COUNT(*) FILTER (WHERE MAX(deposited_at_ms, withdrawn_at_ms) > @start
-            AND MAX(deposited_at_ms, withdrawn_at_ms) <= @now) * @slots AS bonusSlots
+          COUNT(*) FILTER (WHERE MAX(deposited_at_ms, withdrawn_at_ms) <= @now) * @slots AS bonusSlots
         FROM referrals GROUP BY inviter_uuid
       ), totals AS (
         SELECT p.uuid, p.username, COALESCE(c.bound, 0) AS bound,
@@ -133,8 +129,8 @@ class Referrals {
       SELECT * FROM ranked WHERE ${filter}
       ORDER BY rank, completed DESC, bound DESC, username COLLATE NOCASE, uuid
       LIMIT @limit OFFSET @offset
-    `).all({ search, start: now - REWARD_MS, now, slots: REWARD_SLOTS, limit: PAGE_SIZE, offset: (paging.page - 1) * PAGE_SIZE })
-    return { summary, rows, ...paging }
+    `).all({ search, now, slots: REWARD_SLOTS, limit: PAGE_SIZE, offset: (paging.page - 1) * PAGE_SIZE })
+    return { summary, rows, ...paging, rewardSlots: REWARD_SLOTS }
   }
 
   recordsFor (uuid, now, requestedPage, includePlayerIds = false) {
@@ -155,12 +151,11 @@ class Referrals {
       const completedAtMs = row.depositedAtMs !== null && row.withdrawnAtMs !== null
         ? Math.max(row.depositedAtMs, row.withdrawnAtMs)
         : null
-      const expiresAtMs = completedAtMs === null ? null : completedAtMs + REWARD_MS
       return {
         ...row,
         completedAtMs,
-        expiresAtMs,
-        status: completedAtMs === null ? 'pending' : (expiresAtMs > now ? 'active' : 'expired')
+        expiresAtMs: null,
+        status: completedAtMs === null || completedAtMs > now ? 'pending' : 'active'
       }
     }
     return {
@@ -168,7 +163,7 @@ class Referrals {
       outgoing: outgoing.map(status),
       ...paging,
       rewardSlots: REWARD_SLOTS,
-      rewardDays: REWARD_DAYS,
+      rewardDays: null,
       bonusSlots: this.bonusSlots(uuid, now)
     }
   }

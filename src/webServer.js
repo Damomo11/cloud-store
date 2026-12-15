@@ -235,6 +235,12 @@ class CloudStoreWebServer {
         const body = await this.readBody(req)
         return this.sendJson(res, this.apiDefaultOwner(session, body))
       }
+      if (req.method === 'POST' && url.pathname === '/api/subscriptions/quote') {
+        const user = this.requireUser(session)
+        const body = await this.readBody(req)
+        const quote = this.requireSubscriptions().quote(user, String(body.ownerUuid || '').trim(), String(body.planId || '').trim())
+        return this.sendJson(res, { ok: true, ...quote })
+      }
       if (req.method === 'POST' && url.pathname === '/api/subscriptions/purchase') {
         const body = await this.readBody(req)
         return this.sendJson(res, this.apiSubscriptionPurchase(session, body))
@@ -579,11 +585,12 @@ class CloudStoreWebServer {
 
   apiSubscriptionPurchase (session, body) {
     const user = this.requireUser(session)
-    const result = this.requireSubscriptions().purchase(user, String(body.ownerUuid || '').trim(), String(body.planId || '').trim())
+    if (!body.version) throw new Error('请刷新订阅页面并确认最新报价。')
+    const result = this.requireSubscriptions().purchase(user, String(body.ownerUuid || '').trim(), String(body.planId || '').trim(), body.version)
     return {
       ok: true,
       ...result,
-      message: `订阅成功，已扣除 ${result.plan.price} TSLC，到期时间 ${this.formatTimestampMs(result.newExpiresAtMs)}。`
+      message: `订阅成功，已扣除 ${this.requireSubscriptions().formatCents(result.priceCents)} TSLC，到期时间 ${this.formatTimestampMs(result.newExpiresAtMs)}。`
     }
   }
 
@@ -2000,7 +2007,7 @@ GET /api/admin/inventory/slots?ownerUuid=归属UUID&itemKey=物品key
   apiAdminSubscriptionPlanSave (session, body) {
     this.requireAdmin(session)
     const plan = this.requireSubscriptions().updatePlan(String(body.id || ''), body)
-    return { ok: true, plan, message: `${plan.name} 已热更新，使用套餐额度的仓库已立即同步。` }
+    return { ok: true, plan, message: `${plan.name} 已更新。` }
   }
 
   apiAdminSubscriptionRegexTest (session, body) {
@@ -4558,6 +4565,27 @@ const HTML = `<!doctype html>
     .subscription-balance { color: var(--gold); font-size: 30px; font-weight: 850; }
     .subscription-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 300px)); gap: 14px; justify-content: start; align-items: stretch; }
     .plan-card { width: 100%; border: 1px solid var(--line); border-radius: 14px; background: linear-gradient(160deg, #202024, #151518); padding: 20px; display: flex; flex-direction: column; min-height: 310px; }
+    #subscriptionsView .subscription-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    @media (max-width: 1080px) { #subscriptionsView .subscription-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); } }
+    .plan-card { min-width: 0; overflow-wrap: anywhere; }
+    .plan-card .plan-quota { font-size: 16px; color: var(--text); margin-bottom: 8px; }
+    .plan-card .plan-price { font-size: 22px; }
+    .plan-card .plan-price small, .plan-card .muted, .plan-guide { color: #b8b5b0; }
+    .plan-guide { font-size: 14px; line-height: 1.7; }
+    #bespokePlan { background: linear-gradient(110deg, #282117, var(--panel)); border: 1px solid #59452c; border-radius: 14px; padding: 20px 24px; overflow-wrap: anywhere; }
+    #bespokePlan h2 { margin: 0; font-size: 21px; color: var(--gold); }
+    #bespokePlan ul { margin-bottom: 0; }
+    #planQuote { width: min(430px, 92vw); padding: 22px; background: var(--panel); color: var(--text); border: 1px solid #554329; border-radius: 14px; }
+    #planQuote::backdrop { background: #0009; }
+    #planQuote h2 { margin: 0 0 14px; font-size: 21px; }
+    #planQuote p { display: flex; justify-content: space-between; gap: 14px; }
+    #planQuote strong { color: var(--gold); font-size: 20px; }
+    #planQuote footer { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }
+    .plan-edit { border-top: 1px solid var(--line); }
+    .plan-edit summary { cursor: pointer; padding: 12px 0; color: var(--gold); }
+    .plan-edit label { display: grid; font-size: 14px; gap: 5px; }
+    .plan-edit .plan-editor { border: none; padding-top: 0; }
+    .plan-edit [role=status] { overflow-wrap: anywhere; color: var(--gold); }
     .plan-card.featured { border-color: #765c2d; box-shadow: 0 14px 38px rgba(0,0,0,.28); }
     .plan-card h3 { color: #fff; font-size: 22px; margin: 0 0 5px; }
     .plan-price { color: var(--gold); font-size: 27px; font-weight: 850; margin: 14px 0; }
@@ -4811,6 +4839,7 @@ const HTML = `<!doctype html>
           <div><div class="muted">TSLC 可用余额</div><div id="subscriptionBalance" class="subscription-balance">0.00 TSLC</div><div id="subscriptionTimeStatus" class="muted"></div></div>
           <div><strong>游戏内充值</strong><div id="subscriptionTopupBots" class="muted">正在获取在线 Bot...</div><div class="muted">使用服务器命令 /pay Bot名称 金额</div></div>
         </div>
+        <p class="plan-guide">升级立即生效，原套餐未用部分可抵扣。剩余不足 30 天，按新套餐从今天起买满 30 天。剩余超过 30 天，按原到期日补差价。到期后可换低档套餐。</p>
         <div class="subscription-block">
           <div class="subscription-block-head"><h2>个人仓库</h2><div id="personalSubscriptionStatus" class="subscription-status">加载中</div></div>
           <div id="personalPlanGrid" class="subscription-grid"></div>
@@ -4821,6 +4850,13 @@ const HTML = `<!doctype html>
           <div id="organizationSubscriptionStatus" class="subscription-status">未选择仓库</div>
           <div id="organizationPlanGrid" class="subscription-grid" style="margin-top:10px"></div>
         </div>
+        <section id="bespokePlan" class="subscription-block hidden"></section>
+        <dialog id="planQuote" aria-labelledby="planQuoteTitle">
+          <h2 id="planQuoteTitle">确认订阅</h2>
+          <div id="planQuoteBody"></div>
+          <div id="planQuoteMessage" class="plan-guide" role="status"></div>
+          <footer><button id="planQuoteClose">关闭</button><button id="planQuotePay" class="solid">确认扣款</button></footer>
+        </dialog>
         <div class="subscription-block"><div class="subscription-block-head"><h2>订购记录</h2></div><div id="subscriptionOrders" class="panel tablewrap"></div></div>
       </section>
       <section id="referralsView" class="referrals-page hidden" aria-labelledby="referralsTitle">
@@ -5128,7 +5164,7 @@ const HTML = `<!doctype html>
                 <div class="alias-add" style="margin-top:12px"><button id="adminSubscriptionSettingsSave" class="solid">保存并热更新</button><button id="adminSubscriptionTimeSync" class="primary">同步网络时间</button></div>
                 <div id="adminSubscriptionTime" class="muted" style="margin-top:10px"></div>
               </div>
-              <div class="panel"><h3>套餐配置</h3><div id="adminSubscriptionPlans"></div></div>
+              <div class="panel"><h3>套餐配置</h3><p class="muted">付费套餐设为 999 TSLC 时暂停购买、续费和升级。改为正式售价并保存后开放。升级要求两档均已定价，且新档价格和容量更高。</p><div id="adminSubscriptionPlans"></div></div>
             </div>
             <h3 class="section-title">充值正则测试</h3>
             <div class="panel"><div class="settings-grid"><label class="wide">测试日志<textarea id="adminPaymentRegexSample">✔ 收到「AMU471」转来的 5.00 TSLC，当前余额 29.00</textarea></label></div><div class="alias-add"><button id="adminPaymentRegexTest" class="primary">测试当前正则</button><span id="adminPaymentRegexResult" class="muted"></span></div></div>
@@ -5792,7 +5828,7 @@ const HTML = `<!doctype html>
       const quota = num(entitlement.quotaSlots) + ' 格' + (entitlement.referralBonusSlots ? '（含邀请奖励 +' + num(entitlement.referralBonusSlots) + ' 格）' : '');
       if (entitlement.quotaMode === 'custom') return '自定义版 · ' + quota;
       const name = entitlement.plan?.name || (entitlement.scope === 'custom' ? '未订阅' : '免费版');
-      const expiry = entitlement.expiresAtMs ? ' · 套餐 ' + dateTime(entitlement.expiresAtMs) + ' 到期' : (entitlement.scope === 'personal' && !entitlement.referralBonusSlots ? ' · 长期有效' : '');
+      const expiry = entitlement.expiresAtMs ? ' · 套餐 ' + dateTime(entitlement.expiresAtMs) + ' 到期' : (entitlement.scope === 'personal' ? ' · 长期有效' : '');
       return name + ' · ' + quota + expiry;
     }
 
@@ -5804,16 +5840,21 @@ const HTML = `<!doctype html>
     }
 
     function subscriptionPlanCard(plan, ownerUuid, entitlement) {
-      const active = entitlement?.activePlanId === plan.id && entitlement?.status === 'active';
+      const current = entitlement?.status === 'active' ? entitlement.plan : null;
+      const active = current?.id === plan.id;
       const isFreeBase = plan.id === 'personal_free';
-      const insufficient = Number(state.subscriptionData?.wallet?.balanceCents || 0) < Number(plan.priceCents || 0);
-      const unavailable = !ownerUuid || isFreeBase || insufficient;
-      const buttonText = !ownerUuid ? '尚未创建仓库' : (isFreeBase ? '默认套餐' : (insufficient ? '余额不足' : (active ? '续费 30 天' : '订阅 30 天')));
+      const lower = current && current.tier > plan.tier;
+      const upgrade = current && !active && !lower;
+      const paused = plan.paused || (upgrade && current.paused);
+      const unavailable = !ownerUuid || isFreeBase || lower || paused;
+      const buttonText = isFreeBase ? '默认套餐' : paused ? '暂未开放' : !ownerUuid ? '尚未创建仓库' : lower ? '到期后可换档' :
+        upgrade ? '查看升级差价' : active ? '续费 30 天' : '订阅 30 天';
       return '<article class="plan-card' + (!isFreeBase ? ' featured' : '') + '">' +
         '<div class="muted">' + esc(plan.scope === 'personal' ? '个人仓库' : '组织仓库') + '</div>' +
         '<h3>' + esc(plan.name) + '</h3><div class="muted">' + esc(plan.description) + '</div>' +
         '<div class="plan-price">' + (!isFreeBase ? money(plan.priceCents) + ' TSLC <small>/ 30天</small>' : '免费 <small>/ 长期</small>') + '</div>' +
-        '<ul class="plan-features">' + (plan.features || []).map(feature => '<li>' + esc(feature) + '</li>').join('') + '</ul>' +
+        '<div class="plan-quota">' + num(plan.quotaSlots) + ' 格</div>' +
+        '<ul class="plan-features">' + (plan.features || []).filter(feature => !/^\\d+ 格(个人|组织)仓库$/.test(feature)).map(feature => '<li>' + esc(feature) + '</li>').join('') + '</ul>' +
         '<button class="' + (!isFreeBase ? 'solid' : 'ghost') + '" data-subscription-purchase data-owner="' + esc(ownerUuid || '') + '" data-plan="' + esc(plan.id) + '"' + (unavailable ? ' disabled' : '') + '>' + buttonText + '</button>' +
       '</article>';
     }
@@ -5857,17 +5898,20 @@ const HTML = `<!doctype html>
       const organization = organizations.find(row => row.ownerUuid === state.subscriptionOrganizationOwner);
       $('organizationSubscriptionStatus').textContent = organization ? subscriptionStatusText(organization.entitlement) : '未选择仓库';
       $('organizationSubscriptionStatus').classList.toggle('active', organization?.entitlement?.status === 'active');
-      $('organizationPlanGrid').innerHTML = (data.plans || []).filter(plan => plan.scope === 'custom').map(plan => subscriptionPlanCard(plan, organization?.ownerUuid || '', organization?.entitlement)).join('');
+      $('organizationPlanGrid').innerHTML = (data.plans || []).filter(plan => plan.scope === 'custom' && !plan.inquiryOnly).map(plan => subscriptionPlanCard(plan, organization?.ownerUuid || '', organization?.entitlement)).join('');
+      const bespoke = data.plans.find(plan => plan.inquiryOnly);
+      $('bespokePlan').classList.toggle('hidden', !bespoke);
+      $('bespokePlan').innerHTML = bespoke ? '<h2>' + esc(bespoke.name) + '</h2><p>' + esc(bespoke.description) +
+        '</p><ul class="plan-features">' + bespoke.features.map(text => '<li>' + esc(text) + '</li>').join('') + '</ul>' : '';
       renderTable('subscriptionOrders', ['时间', '仓库', '套餐', '实付', '到期日'], (data.orders || []).map(row =>
-        '<tr><td>' + esc(dateTime(row.createdAtMs)) + '</td><td>' + esc(state.owners.find(owner => owner.ownerUuid === row.ownerUuid)?.label || row.ownerUuid) + '</td><td>' + esc(row.planName) + '</td><td>' + money(row.priceCents) + ' TSLC</td><td>' + esc(dateTime(row.newExpiresAtMs)) + '</td></tr>'
+        '<tr><td>' + esc(dateTime(row.createdAtMs)) + '</td><td>' + esc(state.owners.find(owner => owner.ownerUuid === row.ownerUuid)?.label || row.ownerUuid) + '</td><td>' + esc(row.planName) + (row.creditCents != null ? ' · 升级抵扣 ' + money(row.creditCents) : '') + '</td><td>' + money(row.priceCents) + ' TSLC</td><td>' + esc(dateTime(row.newExpiresAtMs)) + '</td></tr>'
       ), '还没有订购记录。');
       renderSidebarSubscription();
     }
 
     function referralStatus(record) {
       let label = '待存货和取货';
-      if (record.status === 'active') label = '奖励生效中';
-      else if (record.status === 'expired') label = '奖励已到期';
+      if (record.status === 'active') label = '已达标 · 永久奖励';
       else if (record.depositedAtMs) label = '已存货，待取货';
       else if (record.withdrawnAtMs) label = '已取货，待存货';
       const kind = record.status === 'active' || record.status === 'expired' ? record.status : 'pending';
@@ -5896,8 +5940,7 @@ const HTML = `<!doctype html>
       $('referralCode').textContent = data.code;
       $('referralCopy').disabled = false;
       $('referralBonus').textContent = '+' + num(data.bonusSlots);
-      $('referralRules').textContent = '每位好友达标 +' + num(data.rewardSlots) + ' 格，有效 ' + num(data.rewardDays) +
-        ' 天，可叠加到个人仓库现有额度。';
+      $('referralRules').textContent = '每位好友达标后永久增加 ' + num(data.rewardSlots) + ' 格，可叠加到现有个人仓库额度。';
       $('referralBindForm').classList.toggle('hidden', Boolean(data.incoming));
       $('referralProgress').classList.toggle('hidden', !data.incoming);
       $('referralProgress').innerHTML = data.incoming
@@ -5906,10 +5949,10 @@ const HTML = `<!doctype html>
       $('referralCount').textContent = '共 ' + num(data.total ?? data.outgoing.length) + ' 条';
       $('referralPage').textContent = '第 ' + num(referralState.page) + ' / ' + num(referralState.totalPages) + ' 页';
       $('referralPager').classList.toggle('hidden', referralState.totalPages <= 1);
-      renderTable('referralRecords', ['受邀玩家', '绑定时间', '状态', '奖励到期'], data.outgoing.map(record =>
+      renderTable('referralRecords', ['受邀玩家', '绑定时间', '状态', '达标时间'], data.outgoing.map(record =>
         '<tr><td>' + esc(record.username || '未知玩家') + '</td><td data-label="绑定时间">' +
         esc(dateTime(record.boundAtMs)) + '</td><td>' + referralStatus(record) +
-        '</td><td data-label="奖励到期">' + esc(dateTime(record.expiresAtMs) || '—') + '</td></tr>'
+        '</td><td data-label="达标时间">' + esc(dateTime(record.completedAtMs) || '—') + '</td></tr>'
       ), '还没有邀请记录。');
     }
 
@@ -5960,17 +6003,60 @@ const HTML = `<!doctype html>
     }
 
     async function purchaseSubscription(button) {
-      const plan = state.subscriptionData?.plans?.find(row => row.id === button.dataset.plan);
       const ownerUuid = button.dataset.owner;
-      if (!plan || !ownerUuid) return;
-      const ownerLabel = state.owners.find(owner => owner.ownerUuid === ownerUuid)?.label || ownerUuid;
-      const balanceAfter = Number(state.subscriptionData?.wallet?.balanceCents || 0) - Number(plan.priceCents || 0);
-      if (!confirm('确认订阅？\\n仓库：' + ownerLabel + '\\n套餐：' + plan.name + '\\n扣款：' + money(plan.priceCents) + ' TSLC\\n购买后余额：' + money(balanceAfter) + ' TSLC\\n有效期：30天')) return;
-      const result = await post('/api/subscriptions/purchase', { ownerUuid, planId: plan.id });
-      toast(result.message);
-      await loadSubscriptions();
-      await loadMe();
+      const planId = button.dataset.plan;
+      const dialog = $('planQuote');
+      if (!ownerUuid || dialog.open) return;
+      const pay = $('planQuotePay');
+      const message = $('planQuoteMessage');
+      $('planQuoteTitle').textContent = '核算费用';
+      $('planQuoteBody').replaceChildren();
+      pay.disabled = true;
+      pay.onclick = null;
+      message.textContent = '正在获取最新报价…';
+      dialog.showModal();
+      const request = Symbol();
+      dialog.quoteRequest = request;
+      let quote;
+      try {
+        quote = await post('/api/subscriptions/quote', { ownerUuid, planId });
+      } catch (error) {
+        if (dialog.quoteRequest === request) message.textContent = error.message;
+        return;
+      }
+      if (!dialog.open || dialog.quoteRequest !== request) return;
+      const after = quote.balanceCents - quote.priceCents;
+      const owner = state.owners.find(row => row.ownerUuid === ownerUuid)?.label || ownerUuid;
+      const action = { purchase: '订阅', renew: '续费', upgrade: '升级' }[quote.kind];
+      const line = (name, value) => '<p><span>' + name + '</span><b>' + esc(value) + '</b></p>';
+      $('planQuoteTitle').textContent = action + ' · ' + quote.plan.name;
+      $('planQuoteBody').innerHTML = line('仓库', owner) + line('套餐容量', num(quote.plan.quotaSlots) + ' 格') +
+        (quote.kind === 'upgrade' ? line('原到期时间', dateTime(quote.previousExpiresAtMs)) +
+          line('新套餐费用', money(quote.grossCents) + ' TSLC') + line('剩余价值抵扣', '−' + money(quote.creditCents) + ' TSLC') : '') +
+        line('新到期时间', dateTime(quote.newExpiresAtMs)) + '<p>本次应付<strong>' + money(quote.priceCents) + ' TSLC</strong></p>' +
+        line(after < 0 ? '还需充值' : '扣款后余额', money(Math.abs(after)) + ' TSLC');
+      message.textContent = after < 0 ? '余额不足，请充值后再试。' : quote.overrideQuotaSlots != null ?
+        '当前自定义额度仍优先于套餐额度。' : quote.kind === 'upgrade' ? '升级立即生效，至少 30 天。按原订单剩余实付价值抵扣，最高抵扣原套餐现价对应的剩余价值。' : '';
+      pay.disabled = after < 0;
+      pay.onclick = async () => {
+        pay.disabled = true;
+        $('planQuoteClose').disabled = true;
+        message.textContent = '正在处理…';
+        try {
+          const result = await post('/api/subscriptions/purchase', { ownerUuid, planId, version: quote.version });
+          message.textContent = result.message;
+          $('planQuoteTitle').textContent = action + '成功';
+        } catch (error) {
+          message.textContent = error.message + ' 请核对订单后再操作。';
+        } finally {
+          $('planQuoteClose').disabled = false;
+        }
+        try { await loadSubscriptions(); await loadMe(); } catch (error) { toast(error.message); }
+      };
     }
+
+    $('planQuoteClose').addEventListener('click', () => $('planQuote').close());
+    $('planQuote').addEventListener('cancel', event => { if ($('planQuoteClose').disabled) event.preventDefault(); });
 
     async function createSubscriptionOrganization() {
       const name = $('subscriptionOrganizationName').value.trim();
@@ -7978,12 +8064,18 @@ const HTML = `<!doctype html>
         '<label><span>网络时间同步间隔 ms</span><input type="number" data-sub-setting="networkTimeSyncIntervalMs" value="' + esc(settings.networkTimeSyncIntervalMs) + '"></label>' +
         '<label class="wide"><span>到账正则（每行一条，按顺序匹配；识别不到时自动使用内置格式与关键词识别）</span><textarea data-sub-setting="paymentRegex" rows="4">' + esc(settings.paymentRegex) + '</textarea></label>' +
         '<label class="wide"><span>NTP 时间源（每行一个）</span><textarea data-sub-setting="networkTimeSources">' + esc((settings.networkTimeSources || []).join('\\n')) + '</textarea></label>';
-      $('adminSubscriptionPlans').innerHTML = (data.plans || []).map(plan =>
-        '<div class="plan-editor" data-plan-editor="' + esc(plan.id) + '"><strong>' + esc(plan.id) + '</strong>' +
-        '<input data-plan-name value="' + esc(plan.name) + '" placeholder="套餐名"><input data-plan-description value="' + esc(plan.description) + '" placeholder="简介">' +
-        '<div class="alias-add"><input type="number" min="0" data-plan-quota value="' + esc(plan.quotaSlots) + '" placeholder="额度格数"><input type="number" min="0" step="0.01" data-plan-price value="' + money(plan.priceCents) + '" placeholder="价格（TSLC）"><label class="check-label"><input type="checkbox" data-plan-visible' + (plan.visible ? ' checked' : '') + (plan.id === 'personal_free' ? ' disabled' : '') + '> 展示</label></div>' +
-        '<textarea data-plan-features placeholder="每行一条权益">' + esc((plan.features || []).join('\\n')) + '</textarea><button class="primary" data-plan-save>保存此套餐</button></div>'
-      ).join('');
+      $('adminSubscriptionPlans').innerHTML = data.plans.map(plan => {
+        const label = plan.inquiryOnly ? '定制服务' : plan.scope === 'personal' ? '个人' : '组织';
+        return '<details class="plan-edit"><summary>' + label + ' · <span data-plan-title>' + esc(plan.name) + (plan.paused ? ' · 暂停销售' : '') + '</span></summary>' +
+          '<div class="plan-editor" data-plan-editor="' + esc(plan.id) + '">' +
+          '<label>显示名称<input data-plan-name value="' + esc(plan.name) + '"></label>' +
+          '<label>简介<input data-plan-description value="' + esc(plan.description) + '"></label>' +
+          '<label>权益与说明（每行一条，最多 5 条）<textarea data-plan-features>' + esc(plan.features.join('\\n')) + '</textarea></label>' +
+          (plan.inquiryOnly ? '' : '<div class="alias-add"><label>容量（格）<input type="number" min="0" data-plan-quota value="' + Number(plan.quotaSlots) + '"></label>' +
+            '<label>每 30 天价格（TSLC）<input type="number" min="0" step="0.01" data-plan-price value="' + money(plan.priceCents) + '"' + (plan.id === 'personal_free' ? ' disabled' : '') + '></label></div>') +
+          '<div class="alias-add"><label class="check-label"><input type="checkbox" data-plan-visible' + (plan.visible ? ' checked' : '') +
+          (plan.id === 'personal_free' ? ' disabled' : '') + '> 展示</label><button class="primary" data-plan-save>保存此套餐</button><span role="status"></span></div></div></details>';
+      }).join('');
       $('adminSubscriptionTime').textContent = data.time?.trusted
         ? (data.time.sampleState === 'cached' ? '使用上次校时：' : '网络时间：') + dateTime(data.time.now) + ' · 来源 ' + data.time.source + ' · 偏差 ' + data.time.offsetMs + 'ms · 上次同步 ' + dateTime(data.time.lastSyncedAt)
         : '网络时间未同步：' + (data.time?.lastError || '等待同步');
@@ -8013,16 +8105,32 @@ const HTML = `<!doctype html>
     }
 
     async function saveAdminSubscriptionPlan(editor) {
-      const data = await post('/api/admin/subscription/plan', {
-        id: editor.dataset.planEditor,
-        name: editor.querySelector('[data-plan-name]').value,
-        description: editor.querySelector('[data-plan-description]').value,
-        quotaSlots: editor.querySelector('[data-plan-quota]').value,
-        priceCents: Math.round(Number(editor.querySelector('[data-plan-price]').value || 0) * 100),
-        visible: editor.querySelector('[data-plan-visible]').checked,
-        features: editor.querySelector('[data-plan-features]').value.split(/\\r?\\n/)
-      });
-      toast(data.message); await loadAdminSubscriptionConfig();
+      const status = editor.querySelector('[role=status]');
+      const button = editor.querySelector('[data-plan-save]');
+      const price = editor.querySelector('[data-plan-price]');
+      const quota = editor.querySelector('[data-plan-quota]');
+      if ((price && !price.reportValidity()) || (quota && !quota.reportValidity())) return;
+      const features = editor.querySelector('[data-plan-features]').value.split(/\\r?\\n/).filter(value => value.trim());
+      if (features.length > 5) { status.textContent = '最多填写 5 条说明。'; return; }
+      button.disabled = true;
+      status.textContent = '正在保存…';
+      try {
+        const data = await post('/api/admin/subscription/plan', {
+          id: editor.dataset.planEditor,
+          name: editor.querySelector('[data-plan-name]').value,
+          description: editor.querySelector('[data-plan-description]').value,
+          quotaSlots: quota?.value || 0,
+          priceCents: Math.round(Number(price?.value || 0) * 100),
+          visible: editor.querySelector('[data-plan-visible]').checked,
+          features
+        });
+        editor.closest('details').querySelector('[data-plan-title]').textContent = data.plan.name + (data.plan.paused ? ' · 暂停销售' : '');
+        status.textContent = '已保存';
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        button.disabled = false;
+      }
     }
 
     async function loadAdminWarehouses() {

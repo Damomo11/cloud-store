@@ -137,10 +137,10 @@ test('admin ranking includes all players, keeps global ranks and separates bindi
     insert.run('id-' + index, 'alice', old, now - 200, index ? null : now - 100)
   }
   const board = await read()
-  assert.deepEqual(board.summary, { inviters: 2, bound: 14, completed: 3, active: 2 })
+  assert.deepEqual(board.summary, { inviters: 2, bound: 14, completed: 3, active: 3 })
   assert.deepEqual([board.total, board.totalPages, board.rows.length], [15, 2, 10])
   assert.deepEqual(board.rows.slice(0, 2).map(r => [r.username, r.bound, r.completed, r.bonusSlots]),
-    [['Alice', 12, 1, 270], ['Bob', 2, 2, 270]])
+    [['Alice', 12, 1, 27], ['Bob', 2, 2, 54]])
   assert.equal((await read('sort=completed')).rows[0].username, 'Bob')
   const search = await read('q=BOB')
   assert.deepEqual([search.total, search.rows[0].rank], [1, 2])
@@ -148,7 +148,7 @@ test('admin ranking includes all players, keeps global ranks and separates bindi
   assert.equal((await read('q=%25')).total, 0)
   const detail = await read('uuid=alice')
   assert.equal(detail.incoming.username, 'Bob')
-  assert.equal(detail.incoming.status, 'expired')
+  assert.equal(detail.incoming.status, 'active')
   assert.equal(detail.outgoing[0].status, 'active')
   assert.equal(detail.outgoing[1].status, 'pending')
   const last = await read('uuid=alice&page=99')
@@ -244,7 +244,7 @@ test('the page reports incomplete API responses and reloads a binding whose resp
   assert.equal(input.value, 'ABC234')
 })
 
-test('confirmed deposits and self deliveries grant independent 30-day bonuses on top of the plan', async t => {
+test('confirmed deposits and self deliveries grant permanent bonuses on top of the plan', async t => {
   const config = structuredClone(DEFAULT_CONFIG)
   const db = new StoreDb(':memory:', config)
   const subscriptions = new SubscriptionManager(db, config, { disableNetworkTime: true })
@@ -308,29 +308,29 @@ test('confirmed deposits and self deliveries grant independent 30-day bonuses on
   assert.equal(progress().withdrawnAtMs, null)
   await withdraw()
   assert.equal(progress().status, 'active')
-  assert.equal(quota(), 297)
+  assert.equal(quota(), 54)
   const { completedAtMs, expiresAtMs } = progress()
-  assert.equal(expiresAtMs - completedAtMs, 30 * 24 * 60 * 60 * 1000)
+  assert.equal(expiresAtMs, null)
   await withdraw()
   assert.equal(progress().expiresAtMs, expiresAtMs)
 
   subscriptions.networkTime.trusted = true
   subscriptions.networkTime.now = () => completedAtMs + 1000
   subscriptions.adjustBalance(inviter.uuid, inviter.username, 500)
+  subscriptions.updatePlan('personal_pro', { ...subscriptions.getPlan('personal_pro'), priceCents: 299 })
   subscriptions.purchase(inviter, inviter.uuid, 'personal_pro')
-  assert.equal(quota(), 540)
-  assert.equal(service.getStorageQuota(inviter.uuid).quotaSlots, 540)
-  assert.equal(subscriptions.getOwnerEntitlement(inviter.uuid).referralBonusSlots, 270)
+  assert.equal(quota(), 297)
+  assert.equal(service.getStorageQuota(inviter.uuid).quotaSlots, 297)
+  assert.equal(subscriptions.getOwnerEntitlement(inviter.uuid).referralBonusSlots, 27)
 
   db.referrals.bind(other.uuid, code)
   const second = Math.max(Date.now(), completedAtMs + 2000)
   db.referrals.recordActivity(other.uuid, 'withdraw', [content], second)
   db.referrals.recordActivity(other.uuid, 'deposit', [box], second)
-  assert.equal(quota(second), 810)
-  assert.equal(quota(expiresAtMs - 1), 810)
-  assert.equal(quota(expiresAtMs), 540, 'one of the two independent bonuses expired')
-  assert.equal(db.referrals.dataFor(inviter, expiresAtMs).outgoing.find(row => row.username === invitee.username).status, 'expired')
-  assert.equal(quota(second + 30 * 24 * 60 * 60 * 1000), 27)
+  assert.equal(quota(second), 324)
+  const nextYear = second + 365 * 86400000
+  assert.equal(quota(nextYear), 81, 'the plan expired but both referrals remain')
+  assert.equal(db.referrals.dataFor(inviter, nextYear).outgoing.every(row => row.status === 'active'), true)
 })
 
 test('invite codes, binding and progress survive a database restart and identity merge', t => {
@@ -355,5 +355,5 @@ test('invite codes, binding and progress survive a database restart and identity
   assert.throws(() => db.referrals.bind(other.uuid, code), /自己的邀请码/)
   assert.equal(db.referrals.dataFor(invitee).incoming.username, other.username)
   db.referrals.recordActivity(invitee.uuid, 'withdraw', [content])
-  assert.equal(db.referrals.dataFor(other).bonusSlots, 270)
+  assert.equal(db.referrals.dataFor(other).bonusSlots, 27)
 })

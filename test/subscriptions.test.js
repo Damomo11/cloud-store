@@ -77,6 +77,7 @@ test('payments, purchases, renewals, hot plan changes and cancellation use integ
   assert.equal(paymentRecords.rows[0].amountCents, 500)
   assert.equal(paymentRecords.rows[0].botName, 'BotOne')
 
+  manager.updatePlan('personal_pro', { ...manager.getPlan('personal_pro'), priceCents: 299 })
   const first = manager.purchase({ uuid: 'uuid-alice', username: 'Alice' }, 'uuid-alice', 'personal_pro')
   assert.equal(first.priceCents, 299)
   assert.equal(first.wallet.balanceCents, 201)
@@ -301,4 +302,140 @@ test('重复读取同名钱包不写库，玩家改名时更新一次并保留�
   assert.equal(manager.ensureWallet('alice', 'Muyu').username, 'Muyu')
   assert.equal(changes(), initial + 1)
   assert.equal(manager.getWallet('alice').balanceCents, 123)
+})
+
+const day = 86400000
+const alice = { uuid: 'alice', username: 'Alice' }
+
+function upgradeFixture (t) {
+  const context = createContext()
+  const { db, config } = context
+  const manager = new SubscriptionManager(db, config, { disableNetworkTime: true })
+  t.after(() => context.close(manager))
+  const start = Date.now()
+  manager.networkTime.trusted = true
+  manager.networkTime.now = () => start
+  db.upsertPlayer(alice.uuid, alice.username)
+  db.createPersonalWarehouse(alice.uuid, alice.username)
+  db.createCustomWarehouse('Team', alice.uuid, alice.username)
+  for (const [id, priceCents] of Object.entries({
+    personal_plus: 149, personal_pro: 299, organization_pro: 799, organization_pro_x5: 1495, organization_pro_x20: 5980
+  })) manager.updatePlan(id, { ...manager.getPlan(id), priceCents })
+  manager.adjustBalance(alice.uuid, alice.username, 20000)
+  return { db, manager, start }
+}
+
+test('last-day upgrade buys a full 30 days, checks the quote and charges only the difference', t => {
+  const { manager, start, db } = upgradeFixture(t)
+  const Web = require('../src/webServer')
+  const web = new Web(db, db.config, () => null, null, manager)
+  const session = { user: alice }
+  const ownerUuid = alice.uuid
+  const planId = 'personal_pro'
+  manager.purchase(alice, ownerUuid, 'personal_plus')
+  const original = manager.quote(alice, ownerUuid, planId)
+  assert.equal(original.priceCents, 150)
+  manager.networkTime.now = () => start + 29 * day
+  const quote = manager.quote(alice, ownerUuid, planId)
+  assert.equal(quote.creditCents, 4)
+  assert.equal(quote.priceCents, 295)
+  assert.equal(quote.newExpiresAtMs, start + 59 * day)
+  assert.throws(() => web.apiSubscriptionPurchase(session, { ownerUuid, planId }), /确认最新报价/)
+  assert.throws(() => web.apiSubscriptionPurchase(session, { ownerUuid, planId, version: original.version }), /重新确认/)
+  const body = { ownerUuid, planId, version: quote.version }
+  const result = web.apiSubscriptionPurchase(session, body)
+  assert.match(result.message, /2\.95 TSLC/)
+  assert.equal(result.entitlement.quotaSlots, 270)
+  assert.equal(result.newExpiresAtMs, quote.newExpiresAtMs)
+  assert.throws(() => web.apiSubscriptionPurchase(session, body), /重新确认/)
+  assert.throws(() => manager.purchase(alice, ownerUuid, 'personal_plus'), /低档/)
+  assert.equal(manager.getWallet(ownerUuid).balanceCents, 20000 - 149 - 295)
+  const history = manager.mySubscriptionData(alice).orders
+  assert.equal(history.length, 2)
+  assert.equal(history[0].creditCents, 4)
+  assert.equal(history[0].priceCents, 295)
+  manager.networkTime.now = () => start + 59 * day
+  assert.equal(manager.purchase(alice, ownerUuid, 'personal_plus').kind, 'purchase')
+})
+
+test('multiple prepaid months retain their end date and chained organization upgrades credit each segment once', t => {
+  const { manager, start } = upgradeFixture(t)
+  const owner = 'vault:team'
+  manager.purchase(alice, owner, 'organization_pro')
+  manager.purchase(alice, owner, 'organization_pro')
+  manager.networkTime.now = () => start + 15 * day
+  const mid = manager.purchase(alice, owner, 'organization_pro_x5')
+  assert.equal(mid.newExpiresAtMs, start + 60 * day)
+  assert.equal(mid.creditCents, 1198)
+  assert.equal(mid.priceCents, 2243 - 1198)
+  assert.equal(mid.entitlement.quotaSlots, 1350)
+  manager.networkTime.now = () => start + 30 * day
+  const high = manager.purchase(alice, owner, 'organization_pro_x20')
+  assert.equal(high.creditCents, 1495)
+  assert.equal(high.priceCents, 5980 - 1495)
+  assert.equal(high.entitlement.quotaSlots, 5400)
+  assert.equal(high.newExpiresAtMs, start + 60 * day)
+  assert.throws(() => manager.purchase(alice, owner, 'organization_pro'), /低档/)
+  assert.throws(() => manager.quote({ uuid: 'guest' }, owner, 'organization_pro_x20'), /管理员/)
+})
+
+test('plan edits cannot inflate prepaid credit or turn the bespoke service into a purchasable plan', t => {
+  const { manager, db } = upgradeFixture(t)
+  const plus = manager.getPlan('personal_plus')
+  manager.purchase(alice, alice.uuid, plus.id)
+  manager.updatePlan(plus.id, { ...plus, priceCents: 250 })
+  assert.equal(manager.quote(alice, alice.uuid, 'personal_pro').priceCents, 150)
+  manager.updatePlan(plus.id, { ...plus, priceCents: 100 })
+  assert.equal(manager.quote(alice, alice.uuid, 'personal_pro').priceCents, 199)
+  manager.setBalance(alice.uuid, alice.username, 10)
+  assert.throws(() => manager.purchase(alice, alice.uuid, 'personal_pro'), /余额/)
+  assert.equal(manager.getOwnerEntitlement(alice.uuid).activePlanId, plus.id)
+  db.setQuotaSlots(alice.uuid, 500)
+  assert.throws(() => manager.purchase(alice, alice.uuid, 'personal_pro'), /自定义/)
+  const bespoke = manager.updatePlan('bespoke', { name: '专属仓库', description: '联系管理员', features: ['自备 Bot'], visible: true })
+  assert.equal(bespoke.inquiryOnly, true)
+  assert.equal(manager.mySubscriptionData(alice).plans.find(row => row.id === 'bespoke').name, '专属仓库')
+  assert.throws(() => manager.purchase(alice, 'vault:team', 'bespoke'), /不可购买/)
+  assert.equal(manager.mySubscriptionData(alice).orders.length, 1)
+})
+
+test('tier migration preserves custom prices, names and existing active subscriptions', t => {
+  const { manager, db } = upgradeFixture(t)
+  manager.purchase(alice, 'vault:team', 'organization_pro')
+  const legacy = manager.getPlan('organization_pro')
+  manager.updatePlan(legacy.id, { ...legacy, name: '旧版团队套餐', quotaSlots: 620, priceCents: 900 })
+  db.db.prepare("UPDATE subscription_plans SET name = '高级版' WHERE id = 'personal_pro'").run()
+  db.db.prepare("DELETE FROM subscription_settings WHERE key = 'tierNamesMigrated'").run()
+  manager.initDefaults()
+  assert.equal(manager.getPlan('personal_pro').name, 'Pro')
+  const current = manager.getOwnerEntitlement('vault:team')
+  assert.equal(current.plan.name, '旧版团队套餐')
+  assert.equal(current.plan.priceCents, 900)
+  assert.equal(current.quotaSlots, 620)
+  assert.equal(current.status, 'active')
+  assert.equal(manager.quote(alice, 'vault:team', 'organization_pro_x5').creditCents, 799)
+})
+
+test('launch price pauses all paid tiers even with ample funds and only migrates old prices once', t => {
+  const { manager, db } = upgradeFixture(t)
+  const first = manager.purchase(alice, alice.uuid, 'personal_plus')
+  manager.adjustBalance(alice.uuid, alice.username, 500000)
+  const before = manager.getWallet(alice.uuid).balanceCents
+  db.db.prepare("DELETE FROM subscription_settings WHERE key = 'tierLaunchPricesInitialized'").run()
+  manager.initDefaults()
+  const paid = manager.listPlans().filter(plan => !plan.inquiryOnly && plan.id !== 'personal_free')
+  assert.deepEqual(paid.map(plan => plan.quotaSlots), [135, 270, 540, 1350, 5400])
+  for (const plan of paid) {
+    assert.equal(plan.priceCents, 99900)
+    assert.equal(plan.paused, true)
+    assert.throws(() => manager.purchase(alice, plan.scope === 'personal' ? alice.uuid : 'vault:team', plan.id), /暂未开放/)
+  }
+  assert.equal(manager.getWallet(alice.uuid).balanceCents, before)
+  assert.equal(manager.getOwnerEntitlement(alice.uuid).expiresAtMs, first.newExpiresAtMs)
+  assert.equal(manager.mySubscriptionData(alice).orders[0].priceCents, 149)
+  manager.updatePlan('personal_pro', { ...manager.getPlan('personal_pro'), priceCents: 299 })
+  assert.throws(() => manager.purchase(alice, alice.uuid, 'personal_pro'), /原套餐/)
+  manager.updatePlan('personal_plus', { ...manager.getPlan('personal_plus'), priceCents: 149 })
+  manager.initDefaults()
+  assert.equal(manager.purchase(alice, alice.uuid, 'personal_pro').priceCents, 150)
 })
