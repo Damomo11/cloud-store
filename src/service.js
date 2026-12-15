@@ -2159,6 +2159,7 @@ class CloudStoreService {
     // Web 端取货输入记录：谁在网页上取了什么、交给谁、从哪个仓库取。
     traceStandalone('command', 'input', 'web_withdraw_request', {
       bot: this.botId,
+      requestId: id,
       actor: user.username,
       source: 'web',
       owner,
@@ -2199,7 +2200,7 @@ class CloudStoreService {
         ...this.webStorageTaskOptions(user, ownerUuid, id, withdrawBotLimit, (count, prepared) =>
           this.createParallelWithdrawBatch(prepared, owner, requests, count,
             (worker, part) => worker.handleWithdraw(user.username, '', owner, part.requests, target,
-              { ...options, requestId: undefined, parallelDelivery: true, prepared: part }))),
+              { ...options, requestId: undefined, traceRequestId: id, parallelDelivery: true, prepared: part }))),
         rejectOnError: id !== undefined,
         onCancelled: () => record('no_delivery', { outcome: 'cancelled', delivered: [], deposited: [] })
       }).then(result => this.completeParallelStorage(user.username, 'withdraw', result, record)).catch(failed)
@@ -2757,6 +2758,7 @@ class CloudStoreService {
       ownerLabel: this.ownerScopeName(storageOwner),
       mode: deliveryMode,
       source: prebuiltRequests ? 'web' : 'chat',
+      requestId: options.traceRequestId ?? options.requestId,
       commandText: prebuiltRequests ? '' : String(text || ''),
       commandLogId: this.db.currentCommandLogId?.() || 0,
       enqueuedAt: this.active?.enqueuedAt || null,
@@ -3129,6 +3131,7 @@ class CloudStoreService {
         }))
       })
       let physical
+      const pickingStarted = Date.now()
       try {
         physical = await this.withdrawBatchWithQuantityGuard(batch, {
           username,
@@ -3151,6 +3154,7 @@ class CloudStoreService {
       if (physical.replacementSources?.length) sourceReservations?.release(this.warehouse.leaseOwner, physical.replacementSources)
       traceEvent(trace, 'batch', 'batch_physical_result', {
         batchId,
+        pickingMs: Date.now() - pickingStarted,
         withdrawn: (physical.withdrawn || []).map(item => ({ name: item.displayName || item.itemId, amount: item.amount })),
         missing: (physical.missing || []).map(item => ({ name: item.displayName || item.itemId, amount: item.amount }))
       })
@@ -3174,6 +3178,7 @@ class CloudStoreService {
       allWithdrawn.push(...delivered)
 
       let releaseHandoff
+      const handoffStarted = Date.now()
       if (parallelDelivery) {
         this.setWithdrawBatchProgress(index + 1, batches.length, 'withdraw_wait_handoff')
         try {
@@ -3190,9 +3195,12 @@ class CloudStoreService {
           break
         }
         this.setWithdrawBatchProgress(index + 1, batches.length, 'withdraw_teleport_to_player')
+        const teleportStarted = Date.now()
         const teleported = await this.teleportToPlayer(deliveryTarget, { notify: false })
         traceEvent(trace, 'delivery', 'teleport_to_player', {
           batchId,
+          handoffWaitMs: parallelDelivery ? teleportStarted - handoffStarted : 0,
+          teleportMs: Date.now() - teleportStarted,
           target: deliveryTarget,
           ok: Boolean(teleported)
         })
@@ -3240,6 +3248,7 @@ class CloudStoreService {
         const deliveryPhase = deliveryMode === 'repair' ? 'withdraw_repairing' : 'withdraw_dropping'
         this.setWithdrawBatchProgress(index + 1, batches.length, deliveryPhase)
         this.saveRecoveryTask('withdraw', username, storageOwner, deliveryTarget, deliveryPhase, delivered, batchId, ownersByKey)
+        const deliveryStarted = Date.now()
         const dropped = deliveryMode === 'repair'
           ? await this.warehouse.repairPlayerWithExperienceBottles(deliveryTarget, {
               itemId: REPAIR_BOTTLE_ITEM_ID,
@@ -3248,6 +3257,7 @@ class CloudStoreService {
           : await this.dropWithdrawItemsToPlayer(deliveryTarget, delivered)
         traceEvent(trace, 'delivery', 'deliver_to_player', {
           batchId,
+          deliveryMs: Date.now() - deliveryStarted,
           target: deliveryTarget,
           mode: deliveryMode,
           dropped: (dropped || []).map(item => ({ name: item.displayName || item.itemId, amount: item.amount }))

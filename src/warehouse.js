@@ -4588,7 +4588,7 @@ class Warehouse {
         (event, details) => this.trace('take', event, details), {
           allowContainer: true,
           resyncInvalidatedConfirmation: true,
-          ...(ordinary ? { contextLabel: 'barrel_withdraw', markRecoveryRequired: false } : {}),
+          ...(ordinary ? { contextLabel: 'barrel_withdraw', markRecoveryRequired: false, resyncSilentSplit: true } : {}),
           ...(options.quickSourceSlot === undefined ? {} : { quickSourceSlot: options.quickSourceSlot, contextLabel: 'quick_shulker' }),
           ...(typeof options.foreignSlotCheck === 'function' ? { toleratedSlot: options.foreignSlotCheck } : {})
         })

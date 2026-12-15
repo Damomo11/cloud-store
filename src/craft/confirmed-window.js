@@ -294,14 +294,8 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
       wakeConfirmation = null
       resolve()
     }
-    const invalidate = (reason = 'unknown', details = {}) => {
-      if (!confirmed) return
-      invalidationCount++
-      lastInvalidation = { reason, confirmationMs, ...details }
-      debug('executor.window_confirmation_invalidated', lastInvalidation)
-      confirmed = null
-      if (!options.resyncInvalidatedConfirmation || resyncRequestCount) return
-      if ((bot.currentWindow || bot.inventory) !== window) return
+    const requestSnapshot = () => {
+      if (resyncRequestCount || closedByServer || (bot.currentWindow || bot.inventory) !== window) return
       resyncRequestCount++
       resyncRequestedMs = performance.now() - startedAt
       try {
@@ -311,6 +305,14 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
         resyncError = error
         wake()
       }
+    }
+    const invalidate = (reason = 'unknown', details = {}) => {
+      if (!confirmed) return
+      invalidationCount++
+      lastInvalidation = { reason, confirmationMs, ...details }
+      debug('executor.window_confirmation_invalidated', lastInvalidation)
+      confirmed = null
+      if (options.resyncInvalidatedConfirmation) requestSnapshot()
     }
     const onContent = packet => {
       if (windowId(packet) !== window.id) {
@@ -376,6 +378,10 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
     ].map(([name, listener]) => [name, AsyncResource.bind(listener)])
     for (const [name, listener] of listeners) bot._client.on(name, listener)
     const expires = Date.now() + timeoutMs
+    // A split can leave items on the cursor. Ask for content once within
+    // the original deadline, never replay the transfer or accept a prediction.
+    const probeAt = options.resyncSilentSplit && allowedContainer && mode === 0 && slot >= 0
+      ? Date.now() + Math.min(1000, Math.ceil(timeoutMs / 2)) : Infinity
     try {
       bot._client.write('window_click', { windowId: window.id, stateId: -1, slot, mouseButton, mode,
         changedSlots: [], cursorItem: emptyClickCursor })
@@ -389,6 +395,12 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
         if (Date.now() >= expires) {
           debug('executor.window_confirmation_timeout', diagnostics)
           throw failure('server did not confirm the craft window click and cursor', '服务端未确认槽位变化和光标状态。')
+        }
+        if (!resyncRequestCount && responseCount === 0 && Date.now() >= probeAt &&
+            !closedByServer && bot.currentWindow === window) {
+          requestSnapshot()
+          debug('executor.window_split_snapshot_requested', diagnostics)
+          continue
         }
         await new Promise(resolve => {
           const timer = setTimeout(() => {
