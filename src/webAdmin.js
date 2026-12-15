@@ -67,7 +67,7 @@ const referrals = `
           <option value="bound">按绑定人数</option>
           <option value="completed">按达标人数</option>
         </select>
-        <span class="muted">完成存货和取货即达标，奖励到期后仍计入达标人数。</span>
+        <span class="muted">好友完成存货和取货后，邀请人永久增加 27 格。</span>
       </div>
     </div>
     <div id="adminReferralDetail" class="hidden">
@@ -97,7 +97,7 @@ const client = `
       const stats = data.summary;
       $('adminReferralMetrics').innerHTML = [
         ['邀请人总数', stats.inviters], ['累计绑定人数', stats.bound],
-        ['累计达标人数', stats.completed], ['生效中的奖励', stats.active]
+        ['累计达标人数', stats.completed], ['永久奖励总格数', stats.active * data.rewardSlots]
       ].map(([title, n]) => '<div><span>' + title + '</span><strong>' + num(n) + '</strong></div>').join('');
       renderTable('adminReferralRows', ['全服排名', '玩家', '绑定人数', '达标人数', '当前奖励', '操作'], data.rows.map(row =>
         '<tr><td class="admin-rank">' + (row[adminRef.sort] ? num(row.rank) : '—') +
@@ -114,10 +114,10 @@ const client = `
       $('adminReferralProfile').innerHTML = '<h2>' + esc(data.player.username) + '</h2><div class="muted">' + esc(data.player.uuid) +
         '</div><p>邀请人　' + (from ? referralPlayerLink(from) + '　' + referralStatus(from) : '尚未绑定') +
         '</p><div>已邀请 <strong>' + num(data.total) + '</strong> 人　当前奖励 <strong>+' + num(data.bonusSlots) + ' 格</strong></div>';
-      renderTable('adminReferralRows', ['玩家', '绑定时间', '存取进度', '达标时间', '奖励到期'], data.outgoing.map(row =>
+      renderTable('adminReferralRows', ['玩家', '绑定时间', '存取进度', '达标时间', '永久奖励'], data.outgoing.map(row =>
         '<tr><td>' + referralPlayerLink(row) + '</td><td data-label="绑定时间">' + esc(dateTime(row.boundAtMs)) +
         '</td><td>' + referralStatus(row) + '</td><td data-label="达标时间">' + esc(dateTime(row.completedAtMs) || '—') +
-        '</td><td data-label="奖励到期">' + esc(dateTime(row.expiresAtMs) || '—') + '</td></tr>'
+        '</td><td data-label="永久奖励">' + (row.status === 'active' ? '+' + num(data.rewardSlots) + ' 格' : '—') + '</td></tr>'
       ), '该玩家还没有邀请记录。');
     }
 

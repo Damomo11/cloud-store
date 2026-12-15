@@ -81,6 +81,7 @@ const DEFAULT_SETTINGS = {
   networkTimeSyncIntervalMs: 60 * 60 * 1000
 }
 
+const PAUSED_PRICE_CENTS = 99900
 const DEFAULT_PLANS = [
   {
     id: 'personal_free',
@@ -94,28 +95,39 @@ const DEFAULT_PLANS = [
     sortOrder: 10
   },
   {
-    id: 'personal_pro',
-    scope: 'personal',
-    name: '高级版',
-    description: '为高频玩家提供更充裕的个人空间',
-    quotaSlots: 270,
-    priceCents: 299,
-    features: ['270 格个人仓库', '固定 30 天有效期', '支持提前续费'],
-    visible: true,
-    sortOrder: 20
+    id: 'personal_plus', scope: 'personal', name: 'Plus',
+    description: '适合日常收集与小型工程', quotaSlots: 135, priceCents: PAUSED_PRICE_CENTS,
+    features: ['支持提前续费', '可补差价升级至 Pro'], visible: true, sortOrder: 15
   },
   {
-    id: 'organization_pro',
-    scope: 'custom',
-    name: '高级版',
-    description: '适合团队共同管理和共享物资',
-    quotaSlots: 540,
-    priceCents: 799,
-    features: ['540 格组织仓库', '多管理员共同续费', '固定 30 天有效期'],
-    visible: true,
-    sortOrder: 30
+    id: 'personal_pro', scope: 'personal', name: 'Pro',
+    description: '为高频玩家提供更充裕的个人空间', quotaSlots: 270, priceCents: PAUSED_PRICE_CENTS,
+    features: ['支持提前续费', '邀请奖励永久叠加'], visible: true, sortOrder: 20
+  },
+  {
+    // 沿用旧组织版 ID，已有订阅和管理员配置继续生效。
+    id: 'organization_pro', scope: 'custom', name: 'Plus',
+    description: '适合团队共同管理和共享物资', quotaSlots: 540, priceCents: PAUSED_PRICE_CENTS,
+    features: ['多管理员共同续费', '可补差价升级'], visible: true, sortOrder: 30
+  },
+  {
+    id: 'organization_pro_x5', scope: 'custom', name: 'Pro ×5',
+    description: '适合多人长期协作', quotaSlots: 1350, priceCents: PAUSED_PRICE_CENTS,
+    features: ['多管理员共同续费', '可补差价升级至 Pro ×20'], visible: true, sortOrder: 40
+  },
+  {
+    id: 'organization_pro_x20', scope: 'custom', name: 'Pro ×20',
+    description: '适合大型工程与集中备料', quotaSlots: 5400, priceCents: PAUSED_PRICE_CENTS,
+    features: ['多管理员共同续费', '支持提前续费'], visible: true, sortOrder: 50
+  },
+  {
+    id: 'bespoke', scope: 'custom', name: '定制版',
+    description: '我们提供服务器，并在你规划的地点建造仓库。', quotaSlots: 0, priceCents: 0,
+    features: ['你需要提供至少一个 Bot 账号', '联系管理员沟通选址、容量和报价'], visible: true, sortOrder: 60
   }
 ]
+
+const tier = id => DEFAULT_PLANS.find(plan => plan.id === id)?.sortOrder
 
 class SubscriptionManager {
   constructor (db, config = {}, options = {}) {
@@ -168,6 +180,25 @@ class SubscriptionManager {
           features_json, visible, sort_order
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(plan.id, plan.scope, plan.name, plan.description, plan.quotaSlots, plan.priceCents, JSON.stringify(plan.features), plan.visible ? 1 : 0, plan.sortOrder)
+    }
+    // 只在首次上线时暂停旧库付费档位。后续重启保留管理员设置的正式售价。
+    if (!this.getSetting('tierLaunchPricesInitialized', false)) {
+      this.db.transaction(() => {
+        const pause = this.db.db.prepare('UPDATE subscription_plans SET price_cents = ? WHERE id = ?')
+        for (const plan of DEFAULT_PLANS) {
+          if (plan.priceCents === PAUSED_PRICE_CENTS) pause.run(PAUSED_PRICE_CENTS, plan.id)
+        }
+        this.setSetting('tierLaunchPricesInitialized', true)
+      })
+    }
+    if (!this.getSetting('tierNamesMigrated', false)) {
+      this.db.transaction(() => {
+        for (const id of ['personal_pro', 'organization_pro']) {
+          this.db.db.prepare("UPDATE subscription_plans SET name = ? WHERE id = ? AND name = '高级版'")
+            .run(DEFAULT_PLANS.find(plan => plan.id === id).name, id)
+        }
+        this.setSetting('tierNamesMigrated', true)
+      })
     }
     if (!this.getSetting('legacyQuotaMigrationComplete', false)) {
       const personalDefault = Number(this.config.storage?.defaultQuotaSlots || 270)
@@ -252,6 +283,9 @@ class SubscriptionManager {
     try { features = JSON.parse(row.featuresJson || '[]') } catch {}
     return {
       id: row.id,
+      tier: tier(row.id),
+      inquiryOnly: row.id === 'bespoke',
+      paused: row.priceCents === PAUSED_PRICE_CENTS,
       scope: row.scope,
       name: row.name,
       description: row.description,
@@ -289,12 +323,13 @@ class SubscriptionManager {
     if (!existing) throw new Error('找不到套餐。')
     const name = String(input.name || '').trim()
     const description = String(input.description || '').trim()
-    const quotaSlots = this.integer(input.quotaSlots, 0, 1000000, '套餐额度')
-    const priceCents = this.integer(input.priceCents, 0, 100000000, '套餐价格')
+    const quotaSlots = existing.inquiryOnly ? 0 : this.integer(input.quotaSlots, 0, 1000000, '套餐额度')
+    const priceCents = existing.inquiryOnly ? 0 : this.integer(input.priceCents, 0, 100000000, '套餐价格')
     const features = (Array.isArray(input.features) ? input.features : String(input.features || '').split('\n'))
       .map(value => String(value || '').trim()).filter(Boolean).slice(0, 5)
     const visible = id === 'personal_free' ? true : Boolean(input.visible)
     if (!name) throw new Error('套餐名称不能为空。')
+    if (!existing.inquiryOnly && id !== 'personal_free' && (!priceCents || !quotaSlots)) throw new Error('付费套餐价格和额度必须大于 0。')
     if (id === 'personal_free' && priceCents !== 0) throw new Error('个人免费版价格必须为 0。')
     this.db.db.prepare(`
       UPDATE subscription_plans
@@ -667,10 +702,34 @@ class SubscriptionManager {
     }
   }
 
-  purchase (payer, ownerUuid, planId) {
-    const now = this.networkTime.assertTrusted()
+  // 从当前到期日倒推连续的已付周期。升级单包含已抵扣的旧价值，
+  // 因此再次升级时只折算新周期，不能把旧订单再抵扣一次。
+  remainingCredit (ownerUuid, current, now) {
+    const orders = this.db.db.prepare(`
+      SELECT o.new_expires_at_ms AS end, o.duration_ms AS duration,
+             o.price_cents + COALESCE(u.credit_cents, 0) AS value
+      FROM subscription_orders o LEFT JOIN subscription_upgrades u ON u.order_id = o.id
+      WHERE o.owner_uuid = ? AND o.plan_id = ? AND o.status = 'paid'
+        AND o.new_expires_at_ms > ? AND o.new_expires_at_ms <= ?
+      ORDER BY o.new_expires_at_ms DESC, o.rowid DESC
+    `).all(ownerUuid, current.planId, now, current.expiresAtMs)
+    let end = current.expiresAtMs
+    let credit = 0
+    for (const order of orders) {
+      if (end <= now) break
+      if (order.end !== end || order.duration <= 0) continue
+      const unused = Math.min(order.duration, end - now)
+      credit += Number(BigInt(order.value) * BigInt(unused) / BigInt(order.duration))
+      end -= order.duration
+    }
+    if (end > now) throw new Error('无法核实原套餐剩余价值，请联系管理员核对订单。')
+    return credit
+  }
+
+  quote (payer, ownerUuid, planId, now = this.networkTime.assertTrusted()) {
     const plan = this.getPlan(planId)
-    if (!plan || plan.id === 'personal_free' || !plan.visible) throw new Error('这个套餐当前不可购买。')
+    if (plan?.paused) throw new Error('该套餐暂未开放购买、续费或升级。')
+    if (!plan || plan.inquiryOnly || plan.id === 'personal_free' || !plan.visible || !plan.priceCents || !plan.quotaSlots) throw new Error('这个套餐当前不可购买。')
     const scope = this.ownerScope(ownerUuid)
     if (plan.scope !== scope) throw new Error('套餐与仓库类型不匹配。')
     if (scope === 'personal') {
@@ -680,17 +739,49 @@ class SubscriptionManager {
       if (!warehouse) throw new Error('找不到组织仓库。')
       if (!this.db.isCustomWarehouseAdmin(warehouse.name, payer.uuid)) throw new Error('只有仓库管理员可以购买或续费。')
     }
+    const current = this.db.db.prepare(`
+      SELECT plan_id AS planId, expires_at_ms AS expiresAtMs FROM warehouse_subscriptions
+      WHERE owner_uuid = ? AND cancelled_at_ms = 0 AND expires_at_ms > ?
+    `).get(ownerUuid, now)
+    const previousExpiresAtMs = current?.expiresAtMs || now
+    const kind = !current ? 'purchase' : current.planId === planId ? 'renew' : 'upgrade'
+    let creditCents = 0
+    let durationMs = THIRTY_DAYS_MS
+    let newExpiresAtMs = previousExpiresAtMs + durationMs
+    let grossCents = plan.priceCents
+    const override = this.db.getQuotaOverride(ownerUuid)
+    if (kind === 'upgrade') {
+      const old = this.getPlan(current.planId)
+      if (!old || !(plan.tier > old.tier)) throw new Error('当前套餐到期后才能改为低档套餐。')
+      if (old.paused) throw new Error('原套餐尚未恢复正式价格，暂时无法升级。')
+      if (override) throw new Error('当前使用自定义额度，请先联系管理员恢复套餐额度。')
+      if (plan.priceCents <= old.priceCents || plan.quotaSlots <= old.quotaSlots) throw new Error('升级套餐的价格和容量必须高于原套餐，请联系管理员。')
+      const remainingMs = previousExpiresAtMs - now
+      durationMs = Math.max(remainingMs, THIRTY_DAYS_MS)
+      newExpiresAtMs = now + durationMs
+      const month = BigInt(THIRTY_DAYS_MS)
+      grossCents = Number((BigInt(plan.priceCents) * BigInt(durationMs) + month - 1n) / month)
+      const cap = Number(BigInt(old.priceCents) * BigInt(remainingMs) / month)
+      creditCents = Math.min(this.remainingCredit(ownerUuid, current, now), cap)
+    }
+    const priceCents = grossCents - creditCents
+    const version = JSON.stringify([ownerUuid, planId, plan.name, plan.quotaSlots, plan.priceCents,
+      kind, current?.planId, current?.expiresAtMs, priceCents, creditCents, override?.quotaSlots])
+    return {
+      kind, plan, previousPlanId: current?.planId || '', previousExpiresAtMs, newExpiresAtMs, durationMs,
+      grossCents, creditCents, priceCents, version, overrideQuotaSlots: override?.quotaSlots ?? null,
+      balanceCents: this.getWallet(payer.uuid).balanceCents
+    }
+  }
+
+  purchase (payer, ownerUuid, planId, expectedVersion) {
     return this.db.transaction(() => {
-      const current = this.db.db.prepare(`
-        SELECT expires_at_ms AS expiresAtMs, cancelled_at_ms AS cancelledAtMs
-        FROM warehouse_subscriptions WHERE owner_uuid = ?
-      `).get(ownerUuid)
-      const previousExpiresAtMs = current && !Number(current.cancelledAtMs) && Number(current.expiresAtMs) > now
-        ? Number(current.expiresAtMs)
-        : now
-      const newExpiresAtMs = previousExpiresAtMs + THIRTY_DAYS_MS
+      const now = this.networkTime.assertTrusted()
+      const quote = this.quote(payer, ownerUuid, planId, now)
+      if (expectedVersion !== undefined && quote.version !== expectedVersion) throw new Error('套餐或应付金额已变化，请刷新后重新确认。')
+      const { plan, previousExpiresAtMs, newExpiresAtMs, durationMs, priceCents, kind, creditCents } = quote
       const orderId = crypto.randomUUID()
-      this.adjustBalanceInTransaction(payer.uuid, payer.username, -plan.priceCents, {
+      this.adjustBalanceInTransaction(payer.uuid, payer.username, -priceCents, {
         type: 'subscription_purchase',
         referenceType: 'subscription_order',
         referenceId: orderId,
@@ -703,8 +794,12 @@ class SubscriptionManager {
           duration_ms, previous_expires_at_ms, new_expires_at_ms,
           plan_name_snapshot, quota_slots_snapshot, created_at_ms
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(orderId, ownerUuid, plan.id, payer.uuid, payer.username, plan.priceCents,
-        THIRTY_DAYS_MS, previousExpiresAtMs, newExpiresAtMs, plan.name, plan.quotaSlots, now)
+      `).run(orderId, ownerUuid, plan.id, payer.uuid, payer.username, priceCents,
+        durationMs, previousExpiresAtMs, newExpiresAtMs, plan.name, plan.quotaSlots, now)
+      if (kind === 'upgrade') {
+        this.db.db.prepare('INSERT INTO subscription_upgrades (order_id, previous_plan_id, credit_cents) VALUES (?, ?, ?)')
+          .run(orderId, quote.previousPlanId, creditCents)
+      }
       this.db.db.prepare(`
         INSERT INTO warehouse_subscriptions (owner_uuid, plan_id, expires_at_ms, cancelled_at_ms, updated_at_ms, updated_at)
         VALUES (?, ?, ?, 0, ?, CURRENT_TIMESTAMP)
@@ -719,7 +814,9 @@ class SubscriptionManager {
         orderId,
         ownerUuid,
         plan,
-        priceCents: plan.priceCents,
+        kind,
+        creditCents,
+        priceCents,
         newExpiresAtMs,
         wallet: this.getWallet(payer.uuid, payer.username),
         entitlement: this.getOwnerEntitlement(ownerUuid, now)
@@ -781,8 +878,8 @@ class SubscriptionManager {
              payer_username AS payerUsername, price_cents AS priceCents,
              duration_ms AS durationMs, previous_expires_at_ms AS previousExpiresAtMs,
              new_expires_at_ms AS newExpiresAtMs, plan_name_snapshot AS planName,
-             quota_slots_snapshot AS quotaSlots, status, created_at_ms AS createdAtMs
-      FROM subscription_orders
+             quota_slots_snapshot AS quotaSlots, status, created_at_ms AS createdAtMs, credit_cents AS creditCents
+      FROM subscription_orders LEFT JOIN subscription_upgrades ON order_id = subscription_orders.id
       WHERE payer_uuid = ? OR owner_uuid IN (${[...permittedOwners].map(() => '?').join(',')})
       ORDER BY created_at_ms DESC LIMIT 200
     `).all(user.uuid, ...permittedOwners)

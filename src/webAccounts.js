@@ -133,7 +133,7 @@ const client = `
         } else if (orders) {
           headers = ['订购时间', ...who, '目标仓库', '订购套餐', '实付 · TSLC', '该单到期日', '仓库当前状态'];
           rows = data.rows.map(row => [...common(row), esc(row.owner.startsWith('vault:') ? '组织 · ' + row.owner.slice(6) : '个人仓库'),
-            esc(row.plan) + accountNote(num(row.slots) + ' 格'), money(row.amountCents), accountTime(row.newExpiry),
+            esc(row.plan) + accountNote(num(row.slots) + ' 格'), money(row.amountCents) + (row.creditCents != null ? accountNote('升级抵扣 ' + money(row.creditCents)) : ''), accountTime(row.newExpiry),
             accountPlan(row.warehouse) + accountQuota(row.warehouse)]);
         } else if (ledger) {
           const types = { server_payment: '充值', subscription_purchase: '订购套餐', admin_set_balance: '设置余额', admin_balance_add: '管理员增加', admin_balance_subtract: '管理员扣除' };

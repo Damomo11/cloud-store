@@ -167,7 +167,7 @@ class AdminAccounts {
       ${conditions.length ? 'WHERE ' + conditions.join(' AND ') : ''}`
     const columns = `r.id, p.uuid, ${name} AS username, ${amount} AS amountCents, r.created_at_ms AS createdAtMs, ` +
       (orders
-        ? 'r.owner_uuid AS owner, r.plan_name_snapshot AS plan, r.new_expires_at_ms AS newExpiry, r.quota_slots_snapshot AS slots'
+        ? 'r.owner_uuid AS owner, r.plan_name_snapshot AS plan, r.new_expires_at_ms AS newExpiry, r.quota_slots_snapshot AS slots, (SELECT credit_cents FROM subscription_upgrades WHERE order_id = r.id) AS creditCents'
         : 'r.balance_after_cents AS balanceAfterCents, r.type, r.reference_id AS reference, r.message, r.admin_username AS admin')
     const result = paged(this.db, options, params, source, columns, 'r.created_at_ms DESC, r.id DESC',
       `, COALESCE(SUM(${amount}), 0) AS amountCents, COUNT(DISTINCT ${account}) AS people`)

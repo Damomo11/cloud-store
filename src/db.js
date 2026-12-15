@@ -475,6 +475,12 @@ class StoreDb {
         created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
       );
 
+      CREATE TABLE IF NOT EXISTS subscription_upgrades (
+        order_id TEXT PRIMARY KEY REFERENCES subscription_orders(id) ON DELETE CASCADE,
+        previous_plan_id TEXT NOT NULL,
+        credit_cents INTEGER NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS subscription_cancellations (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         owner_uuid TEXT NOT NULL,
@@ -2273,6 +2279,7 @@ class StoreDb {
       this.db.prepare('UPDATE shulker_repack_recovery SET owner_uuid = ?, owner_username = ? WHERE owner_uuid = ?').run(primary, username, secondary)
       this.db.prepare('UPDATE transactions SET player_uuid = ?, username = ? WHERE player_uuid = ?').run(primary, username, secondary)
       this.db.prepare('UPDATE custom_warehouses SET creator_uuid = ?, creator_username = ? WHERE creator_uuid = ?').run(primary, username, secondary)
+      this.db.prepare('UPDATE subscription_orders SET owner_uuid = ? WHERE owner_uuid = ?').run(primary, secondary)
       this.db.prepare('UPDATE subscription_orders SET payer_uuid = ?, payer_username = ? WHERE payer_uuid = ?').run(primary, username, secondary)
       this.db.prepare('UPDATE wallet_ledger SET player_uuid = ?, username = ? WHERE player_uuid = ?').run(primary, username, secondary)
       this.db.prepare(`
@@ -2575,6 +2582,7 @@ class StoreDb {
       this.db.prepare('DELETE FROM wallet_accounts WHERE player_uuid = ?').run(ghostUuid)
     }
     this.db.prepare('UPDATE wallet_ledger SET player_uuid = ?, username = ? WHERE player_uuid = ?').run(uuid, username, ghostUuid)
+    this.db.prepare('UPDATE subscription_orders SET owner_uuid = ? WHERE owner_uuid = ?').run(uuid, ghostUuid)
     this.db.prepare('UPDATE subscription_orders SET payer_uuid = ?, payer_username = ? WHERE payer_uuid = ?').run(uuid, username, ghostUuid)
     const ghostSubscription = this.db.prepare(`
       SELECT plan_id AS planId, expires_at_ms AS expiresAtMs, cancelled_at_ms AS cancelledAtMs,
