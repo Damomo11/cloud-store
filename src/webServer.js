@@ -131,6 +131,10 @@ class CloudStoreWebServer {
       if (req.method === 'GET' && url.pathname === '/api/my/aliases') return this.sendJson(res, this.apiMyAliases(session, url))
       if (req.method === 'GET' && url.pathname === '/api/referrals') return this.sendJson(res, this.apiReferrals(session, url.searchParams.get('page')))
       if (req.method === 'GET' && url.pathname === '/api/subscriptions') return this.sendJson(res, this.apiSubscriptions(session))
+      if (req.method === 'GET' && url.pathname === '/api/admin/referrals') {
+        this.requireAdmin(session)
+        return this.sendJson(res, { ok: true, ...this.db.referrals.adminData(Object.fromEntries(url.searchParams)) })
+      }
       if (req.method === 'GET' && url.pathname === '/api/admin/owners') return this.sendJson(res, this.apiAdminOwners(session))
       if (req.method === 'GET' && url.pathname === '/api/admin/warehouse-provisioning') return this.sendJson(res, this.apiAdminWarehouseProvisioning(session))
       if (req.method === 'GET' && url.pathname === '/api/admin/organization-warehouse/detail') return this.sendJson(res, this.apiAdminOrganizationWarehouseDetail(session, url))
@@ -4019,6 +4023,7 @@ function parseCookies (header) {
   return result
 }
 
+const adminUI = require('./webAdmin')
 const HTML = `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -4688,6 +4693,7 @@ const HTML = `<!doctype html>
       .litematicbar { grid-template-columns: 1fr; }
       .command-row { grid-template-columns: 1fr; }
     }
+    ${adminUI.styles}
   </style>
 </head>
 <body>
@@ -4724,7 +4730,7 @@ const HTML = `<!doctype html>
   <div id="app" class="app hidden">
     <aside>
       <div class="brand"><span>云</span>仓库</div>
-      <nav>
+      <nav id="playerNav">
         <button class="navbtn active" data-view="inventory">▦　库存</button>
         <button class="navbtn" data-view="transactions">▤　交易记录</button>
         <button class="navbtn" data-view="subscriptions">◇　订阅</button>
@@ -4736,6 +4742,7 @@ const HTML = `<!doctype html>
         <button id="botPlatformLink" class="navbtn" type="button">⌘　Bot 自托管平台</button>
         <button id="adminLink" class="navbtn hidden" data-view="admin">▣　管理</button>
       </nav>
+      ${adminUI.navigation}
       <div class="userbox">
         <div><span class="dot"></span><span id="username">-</span></div>
         <div id="sidebarSubscription" class="user-subscription"><strong>0.00 TSLC</strong><span>套餐信息加载中</span></div>
@@ -5084,24 +5091,8 @@ const HTML = `<!doctype html>
         <div id="warehouseAdminOrganizationList" class="organization-list"></div>
       </section>
       <section id="adminView" class="hidden">
-        <div class="toolbar">
-          <div class="title">管理面板</div>
-          <button id="adminRefresh" class="primary">刷新</button>
-        </div>
-        <div class="subnav">
-          <button class="primary" data-admin-tab="bots">机器人账号</button>
-          <button class="primary" data-admin-tab="admins">系统管理员</button>
-          <button class="primary" data-admin-tab="players">玩家管理</button>
-          <button class="primary" data-admin-tab="subscriptions">订阅管理</button>
-          <button class="primary active" data-admin-tab="inventory">库存</button>
-          <button class="primary" data-admin-tab="warehouses">仓库管理</button>
-          <button class="primary" data-admin-tab="mismatches">库存异常</button>
-          <button class="primary" data-admin-tab="chests">木桶视图</button>
-          <button class="primary" data-admin-tab="transactions">交易记录</button>
-          <button class="primary" data-admin-tab="commands">命令记录</button>
-          <button class="primary" data-admin-tab="aliases">全局别名</button>
-          <button class="primary" data-admin-tab="logs">运行日志</button>
-        </div>
+        ${adminUI.heading}
+        ${adminUI.referrals}
         <section id="adminBots" class="hidden">
           <div class="panel" style="padding:14px;margin-bottom:14px">
             <h3>添加微软机器人账号</h3>
@@ -5120,26 +5111,33 @@ const HTML = `<!doctype html>
         </section>
         <section id="adminPlayers" class="hidden">
           <div class="toolbar"><input id="adminPlayerQ" placeholder="搜索玩家或 UUID"><button id="adminPlayerLoad" class="primary">查询</button></div>
-          <div id="adminPlayerTable" class="panel tablewrap"></div>
+          <div id="adminPlayerTable" class="panel tablewrap admin-stack"></div>
           <div id="adminPlayerDetail" class="panel alias-detail-panel"><p class="muted">点击玩家右侧的“管理”查看余额、订阅和记录。</p></div>
         </section>
         <section id="adminSubscriptions" class="hidden">
-          <div class="admin-subscription-layout">
-            <div class="panel">
-              <h3>自动注册与系统设置</h3>
-              <div id="adminSubscriptionSettings" class="settings-grid"></div>
-              <div class="alias-add" style="margin-top:12px"><button id="adminSubscriptionSettingsSave" class="solid">保存并热更新</button><button id="adminSubscriptionTimeSync" class="primary">同步网络时间</button></div>
-              <div id="adminSubscriptionTime" class="muted" style="margin-top:10px"></div>
+          ${adminUI.sections([['adminPlansPane', '套餐与设置'], ['adminPaymentsPane', '充值记录'], ['adminConflictPane', '身份冲突']])}
+          <div id="adminPlansPane">
+            <div class="admin-subscription-layout">
+              <div class="panel">
+                <h3>自动注册与系统设置</h3>
+                <div id="adminSubscriptionSettings" class="settings-grid"></div>
+                <div class="alias-add" style="margin-top:12px"><button id="adminSubscriptionSettingsSave" class="solid">保存并热更新</button><button id="adminSubscriptionTimeSync" class="primary">同步网络时间</button></div>
+                <div id="adminSubscriptionTime" class="muted" style="margin-top:10px"></div>
+              </div>
+              <div class="panel"><h3>套餐配置</h3><div id="adminSubscriptionPlans"></div></div>
             </div>
-            <div class="panel"><h3>套餐配置</h3><div id="adminSubscriptionPlans"></div></div>
+            <h3 class="section-title">充值正则测试</h3>
+            <div class="panel"><div class="settings-grid"><label class="wide">测试日志<textarea id="adminPaymentRegexSample">✔ 收到「AMU471」转来的 5.00 TSLC，当前余额 29.00</textarea></label></div><div class="alias-add"><button id="adminPaymentRegexTest" class="primary">测试当前正则</button><span id="adminPaymentRegexResult" class="muted"></span></div></div>
           </div>
-          <h3 class="section-title">充值正则测试</h3>
-          <div class="panel"><div class="settings-grid"><label class="wide">测试日志<textarea id="adminPaymentRegexSample">✔ 收到「AMU471」转来的 5.00 TSLC，当前余额 29.00</textarea></label></div><div class="alias-add"><button id="adminPaymentRegexTest" class="primary">测试当前正则</button><span id="adminPaymentRegexResult" class="muted"></span></div></div>
-          <h3 class="section-title">全部充值记录</h3><div id="adminPaymentRecords" class="panel tablewrap"></div>
-          <div class="pager"><button id="adminPaymentPrev">上一页</button><span id="adminPaymentPage" class="muted"></span><button id="adminPaymentNext">下一页</button></div>
-          <h3 class="section-title">未识别到账日志</h3><div id="adminPaymentLogs" class="panel tablewrap"></div>
-          <h3 class="section-title">用户名合并异常</h3><div id="adminIdentityConflicts" class="panel tablewrap"></div>
-          <h3 class="section-title">玩家双 UUID 冲突（同一玩家两个正版身份，库存分裂）</h3><div id="adminPlayerIdentityConflicts" class="panel tablewrap"></div>
+          <div id="adminPaymentsPane" class="hidden">
+            <h3 class="section-title">全部充值记录</h3><div id="adminPaymentRecords" class="panel tablewrap"></div>
+            <div class="pager"><button id="adminPaymentPrev">上一页</button><span id="adminPaymentPage" class="muted"></span><button id="adminPaymentNext">下一页</button></div>
+            <h3 class="section-title">未识别到账日志</h3><div id="adminPaymentLogs" class="panel tablewrap"></div>
+          </div>
+          <div id="adminConflictPane" class="hidden">
+            <h3 class="section-title">用户名合并异常</h3><div id="adminIdentityConflicts" class="panel tablewrap"></div>
+            <h3 class="section-title">玩家双 UUID 冲突（同一玩家两个正版身份，库存分裂）</h3><div id="adminPlayerIdentityConflicts" class="panel tablewrap"></div>
+          </div>
         </section>
         <section id="adminInventory">
           <div class="toolbar">
@@ -5162,17 +5160,24 @@ const HTML = `<!doctype html>
           <div id="adminInvGrid" class="panel admin-grid-panel"></div>
         </section>
         <section id="adminWarehouses" class="hidden">
-          <div class="warehouse-create-grid">
-            <div class="panel warehouse-create-card"><h3>创建个人仓库</h3><p class="muted">填写玩家 ID。创建后该玩家可以立即使用个人仓库。</p><div class="alias-add"><input id="adminPersonalWarehousePlayer" placeholder="玩家 ID"><button id="adminPersonalWarehouseCreate" class="solid">创建个人仓库</button></div></div>
-            <div class="panel warehouse-create-card"><h3>创建组织仓库</h3><p class="muted">指定仓库名和首位仓库管理员。</p><div class="alias-add"><input id="adminOrganizationWarehouseName" placeholder="组织仓库名"><input id="adminOrganizationWarehouseCreator" placeholder="仓库管理员玩家 ID"><button id="adminOrganizationWarehouseCreate" class="solid">创建组织仓库</button></div></div>
+          ${adminUI.sections([['adminWarehouseListPane', '仓库列表'], ['adminCapacityPane', '容量与额度'], ['adminCreatePane', '新建仓库']])}
+          <div id="adminWarehouseListPane">
+            <h3 class="section-title">已创建的个人仓库</h3><div id="adminPersonalWarehouseList" class="panel tablewrap admin-stack"></div>
+            <h3 class="section-title">已有组织仓库</h3><div id="adminOrganizationWarehouseList" class="panel tablewrap admin-stack"></div>
+            <div id="adminOrganizationWarehouseDetail" class="panel alias-detail-panel"><p class="muted">点击组织仓库右侧的“查看”管理详情、成员与管理员。</p></div>
           </div>
-          <h3 class="section-title">已创建的个人仓库</h3><div id="adminPersonalWarehouseList" class="panel tablewrap"></div>
-          <h3 class="section-title">已有组织仓库</h3><div id="adminOrganizationWarehouseList" class="panel tablewrap"></div>
-          <div id="adminOrganizationWarehouseDetail" class="panel alias-detail-panel"><p class="muted">点击组织仓库右侧的“查看”管理详情、成员与管理员。</p></div>
-          <h3 class="section-title">仓库容量与额度</h3>
-          <div class="toolbar"><input id="adminQuotaQ" placeholder="筛选仓库"><button id="adminQuotaLoad" class="primary">查询</button></div>
-          <div id="adminQuotaOverall" class="stats"></div>
-          <div id="adminQuotaTable" class="panel tablewrap"></div>
+          <div id="adminCapacityPane" class="hidden">
+            <h3 class="section-title">仓库容量与额度</h3>
+            <div class="toolbar"><input id="adminQuotaQ" placeholder="筛选仓库"><button id="adminQuotaLoad" class="primary">查询</button></div>
+            <div id="adminQuotaOverall" class="stats"></div>
+            <div id="adminQuotaTable" class="panel tablewrap admin-stack"></div>
+          </div>
+          <div id="adminCreatePane" class="hidden">
+            <div class="warehouse-create-grid">
+              <div class="panel warehouse-create-card"><h3>创建个人仓库</h3><p class="muted">填写玩家 ID。创建后该玩家可以立即使用个人仓库。</p><div class="alias-add"><input id="adminPersonalWarehousePlayer" placeholder="玩家 ID"><button id="adminPersonalWarehouseCreate" class="solid">创建个人仓库</button></div></div>
+              <div class="panel warehouse-create-card"><h3>创建组织仓库</h3><p class="muted">指定仓库名和首位仓库管理员。</p><div class="alias-add"><input id="adminOrganizationWarehouseName" placeholder="组织仓库名"><input id="adminOrganizationWarehouseCreator" placeholder="仓库管理员玩家 ID"><button id="adminOrganizationWarehouseCreate" class="solid">创建组织仓库</button></div></div>
+            </div>
+          </div>
         </section>
         <section id="adminMismatches" class="hidden">
           <div class="toolbar">
@@ -5581,6 +5586,8 @@ const HTML = `<!doctype html>
     async function loadMe() {
       const data = await api('/api/me');
       if (!data.loggedIn) {
+        if (state.view === 'admin') setView('inventory');
+        state.user = null;
         $('app').classList.add('hidden');
         $('login').classList.remove('hidden');
         const botName = data.botName || 'bot';
@@ -5594,6 +5601,7 @@ const HTML = `<!doctype html>
       $('login').classList.add('hidden');
       $('app').classList.remove('hidden');
       state.user = data.user;
+      if (state.view === 'admin' && !state.user.isAdmin) setView('inventory');
       state.owners = data.owners || [];
       state.defaultOwnerUuid = data.defaultOwnerUuid || '';
       state.subscriptionData = data.subscriptions || state.subscriptionData;
@@ -6556,6 +6564,9 @@ const HTML = `<!doctype html>
         return;
       }
       $(target).innerHTML = '<table><thead><tr>' + headers.map(header => '<th>' + esc(header) + '</th>').join('') + '</tr></thead><tbody>' + rows.join('') + '</tbody></table>';
+      if ($(target).classList.contains('admin-stack')) {
+        $(target).querySelectorAll('tbody td').forEach(cell => { cell.dataset.label = headers[cell.cellIndex]; });
+      }
     }
 
     function tableMarkup(headers, rows, emptyText = '没有数据。') {
@@ -7943,7 +7954,7 @@ const HTML = `<!doctype html>
     async function loadAdminSubscriptionUsers() {
       const data = await api('/api/admin/subscription/users', { q: $('adminPlayerQ').value });
       renderTable('adminPlayerTable', ['玩家', '余额', '个人仓库', '当前套餐', '操作'], (data.rows || []).map(row =>
-        '<tr><td>' + esc(row.username) + '<div class="muted">' + esc(row.uuid) + '</div></td><td>' + money(row.balanceCents) + ' TSLC</td><td>' + (row.hasPersonalWarehouse ? '已创建' : '无') + '</td><td>' + esc(subscriptionStatusText(row.personal)) + '</td><td><button data-admin-sub-user="' + esc(row.uuid) + '">管理</button></td></tr>'
+        '<tr><td>' + esc(row.username) + '<div class="muted">' + esc(row.uuid) + '</div></td><td>' + money(row.balanceCents) + ' TSLC</td><td>' + (row.hasPersonalWarehouse ? '已创建' : '无') + '</td><td>' + esc(subscriptionStatusText(row.personal)) + '</td><td><button data-admin-sub-user="' + esc(row.uuid) + '">管理</button> <button data-ref-player="' + esc(row.uuid) + '">邀请明细</button></td></tr>'
       ), '没有玩家。');
       if (state.adminSubscriptionUserUuid && data.rows?.some(row => row.uuid === state.adminSubscriptionUserUuid)) await loadAdminSubscriptionUser(state.adminSubscriptionUserUuid);
     }
@@ -8048,10 +8059,13 @@ const HTML = `<!doctype html>
       await Promise.all([loadAdminWarehouseProvisioning(), loadAdminQuotas()]);
     }
 
+    ${adminUI.client}
+
     async function loadAdminCurrent() {
       if (!state.user?.isAdmin) return;
       if (state.adminTab === 'bots') return loadAdminBots();
       if (state.adminTab === 'admins') return loadAdminUsers();
+      if (state.adminTab === 'referrals') return loadAdminReferrals();
       if (state.adminTab === 'players') return loadAdminSubscriptionUsers();
       if (state.adminTab === 'subscriptions') return loadAdminSubscriptionConfig();
       if (state.adminTab === 'inventory') return loadAdminInventory();
@@ -8064,26 +8078,38 @@ const HTML = `<!doctype html>
       if (state.adminTab === 'logs') { await loadAdminConsoleLogs(true); await loadAdminLogFiles(); loadAdminAiPrompt(false).catch(() => {}); }
     }
 
-    function setAdminTab(tab) {
-      if (tab !== 'inventory' && state.adminAliasMode) setAdminAliasMode(false);
-      state.adminTab = tab;
-      document.querySelectorAll('[data-admin-tab]').forEach(btn => btn.classList.toggle('active', btn.dataset.adminTab === tab));
-      $('adminInventory').classList.toggle('hidden', tab !== 'inventory');
-      $('adminBots').classList.toggle('hidden', tab !== 'bots');
-      $('adminUsers').classList.toggle('hidden', tab !== 'admins');
-      $('adminPlayers').classList.toggle('hidden', tab !== 'players');
-      $('adminSubscriptions').classList.toggle('hidden', tab !== 'subscriptions');
-      $('adminWarehouses').classList.toggle('hidden', tab !== 'warehouses');
-      $('adminMismatches').classList.toggle('hidden', tab !== 'mismatches');
-      $('adminChests').classList.toggle('hidden', tab !== 'chests');
-      $('adminTransactions').classList.toggle('hidden', tab !== 'transactions');
-      $('adminCommands').classList.toggle('hidden', tab !== 'commands');
-      $('adminAliases').classList.toggle('hidden', tab !== 'aliases');
-      $('adminLogs').classList.toggle('hidden', tab !== 'logs');
-      loadAdminCurrent().catch(error => toast(error.message));
+    function toggleAdminMenu(open) {
+      $('app').classList.toggle('menu-open', open);
+      $('adminMenuToggle').setAttribute('aria-expanded', String(open));
+      $('adminMenuToggle').textContent = open ? '收起菜单' : '管理菜单';
+    }
+
+    function updateAdminPolling(tab) {
       if (state.adminBotsTimer) { clearInterval(state.adminBotsTimer); state.adminBotsTimer = null; }
       if (tab === 'bots') state.adminBotsTimer = setInterval(() => { if (!document.hidden) loadAdminBots().catch(() => {}); }, 2000);
-      if (tab !== 'logs') stopAdminLogPolling(); else startAdminLogPolling();
+      if (tab === 'logs') startAdminLogPolling();
+      else stopAdminLogPolling();
+    }
+
+    function setAdminTab(tab) {
+      if (!state.user?.isAdmin || state.view !== 'admin') return;
+      if (tab !== 'inventory' && state.adminAliasMode) setAdminAliasMode(false);
+      state.adminTab = tab;
+      toggleAdminMenu(false);
+      document.querySelectorAll('[data-admin-tab]').forEach(btn => {
+        const active = btn.dataset.adminTab === tab;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-current', active ? 'page' : 'false');
+        $(btn.getAttribute('aria-controls')).classList.toggle('hidden', !active);
+        if (active) {
+          $('adminGroup').textContent = btn.closest('.admin-group').querySelector('.admin-group-name').textContent;
+          $('adminTitle').textContent = btn.textContent;
+        }
+      });
+      document.querySelector('main').scrollTop = 0;
+      if (window.matchMedia('(max-width: 860px)').matches) window.scrollTo(0, 0);
+      loadAdminCurrent().catch(error => toast(error.message));
+      updateAdminPolling(tab);
     }
 
     function setView(view) {
@@ -8101,7 +8127,10 @@ const HTML = `<!doctype html>
       $('helpView').classList.toggle('hidden', view !== 'help');
       $('modsView').classList.toggle('hidden', view !== 'mods');
       $('adminView').classList.toggle('hidden', view !== 'admin');
-      if (view !== 'admin') stopAdminLogPolling();
+      $('app').classList.toggle('admin-mode', view === 'admin');
+      $('playerNav').classList.toggle('hidden', view === 'admin');
+      $('adminNav').classList.toggle('hidden', view !== 'admin');
+      if (view !== 'admin') updateAdminPolling(null);
       if (view === 'transactions') loadTransactions().catch(error => toast(error.message));
       if (view === 'subscriptions') loadSubscriptions().catch(error => toast(error.message));
       if (view === 'referrals') {
@@ -8111,7 +8140,7 @@ const HTML = `<!doctype html>
       if (view === 'my') loadMyCurrent().catch(error => toast(error.message));
       if (view === 'warehouseAdmin') loadWarehouseAdminOrganizations().catch(error => toast(error.message));
       if (view === 'mods') loadMods().catch(error => toast(error.message));
-      if (view === 'admin') loadAdminCurrent().catch(error => toast(error.message));
+      if (view === 'admin') setAdminTab(state.adminTab);
     }
 
     $('owner').addEventListener('change', () => {
@@ -8420,7 +8449,26 @@ const HTML = `<!doctype html>
         closeNbtModal();
       }
     });
-    document.querySelectorAll('[data-admin-tab]').forEach(btn => btn.addEventListener('click', () => setAdminTab(btn.dataset.adminTab)));
+    $('adminExit').addEventListener('click', () => {
+      setView('inventory');
+      document.querySelector('main').scrollTop = 0;
+      window.scrollTo(0, 0);
+    });
+    $('adminMenuToggle').addEventListener('click', () => toggleAdminMenu(!$('app').classList.contains('menu-open')));
+    document.querySelectorAll('[data-admin-tab]').forEach(btn => btn.addEventListener('click', () => {
+      if (btn.dataset.adminTab === 'referrals') adminRef.uuid = '';
+      setAdminTab(btn.dataset.adminTab);
+    }));
+    document.querySelectorAll('.admin-sections').forEach(group => {
+      group.addEventListener('click', event => {
+        const selected = event.target.closest('button');
+        if (!selected) return;
+        group.querySelectorAll('button').forEach(button => {
+          button.setAttribute('aria-pressed', String(button === selected));
+          $(button.getAttribute('aria-controls')).classList.toggle('hidden', button !== selected);
+        });
+      });
+    });
     document.querySelectorAll('[data-my-tab]').forEach(btn => btn.addEventListener('click', () => setMyTab(btn.dataset.myTab)));
     $('loginCodeTab').addEventListener('click', () => setLoginMode('code'));
     $('loginTokenTab').addEventListener('click', () => setLoginMode('token'));
