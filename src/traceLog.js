@@ -120,6 +120,22 @@ function traceSummary (trace, data = {}) {
   traceEvent(trace, 'end', 'task_summary', data)
 }
 
+async function measureTracePhase (trace, phase, data, action) {
+  if (!trace || !state.enabled) return action()
+  const startedAt = new Date().toISOString()
+  const started = performance.now()
+  let outcome = 'error'
+  try {
+    const result = await action()
+    outcome = result === false ? 'unconfirmed' : 'ok'
+    return result
+  } finally {
+    traceEvent(trace, phase, 'phase_timing', {
+      ...data, startedAt, durationMs: Math.round(performance.now() - started), outcome
+    })
+  }
+}
+
 // 任务上下文之外的独立单条记录（如机器人空闲时的回复）：每条自带 traceId，只写一行。
 function traceStandalone (kind, phase, event, data = {}) {
   if (!state.enabled) return null
@@ -152,6 +168,7 @@ module.exports = {
   isTraceEnabled,
   startTrace,
   traceEvent,
+  measureTracePhase,
   traceSummary,
   traceStandalone,
   traceFileFor,

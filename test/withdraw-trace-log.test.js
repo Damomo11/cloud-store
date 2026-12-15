@@ -7,6 +7,8 @@ const { configureTraceLog, startTrace, traceEvent, traceSummary, traceFileFor, s
 const Warehouse = require('../src/warehouse')
 const CloudStoreService = require('../src/service')
 const { DEFAULT_CONFIG } = require('../src/config')
+const { CraftController } = require('../src/craft/controller')
+const { startRuntimeStatsLog } = require('../src/runtimeStats')
 
 const ITEM = {
   itemKey: 'minecraft:stone|plain',
@@ -73,6 +75,59 @@ test('traceLog writes nothing when disabled or when trace is null', () => {
   const lines = readTraceLines(directory)
   assert.equal(lines.length, 1, 'a null trace stays silent once the logger is enabled again')
   assert.equal(lines[0].event, 'trace_start')
+})
+
+test('withdraw teleport logs arrival and chunk readiness separately under its trace', async () => {
+  const directory = makeTempDir()
+  configureTraceLog({ enabled: true, directory })
+  const trace = startTrace({ bot: 'bot-a', kind: 'withdraw' })
+  const sent = []
+  const service = {
+    config: { commands: {}, timing: {}, debug: false },
+    bot: { chat: command => sent.push(command) },
+    waitForPlayerNearby: () => true,
+    waitForTeleportChunksReady: () => false
+  }
+  assert.equal(await CloudStoreService.prototype.teleportToPlayer.call(service, 'Steve', { notify: false, trace, batchId: 'batch-a' }), true)
+  assert.deepEqual(sent, ['/tsl tpa Steve'])
+  const phases = readTraceLines(directory).filter(line => line.event === 'phase_timing')
+  assert.deepEqual(phases.map(line => [line.traceId, line.batchId, line.phase, line.outcome]), [
+    [trace.traceId, 'batch-a', 'tpa_arrival', 'ok'], [trace.traceId, 'batch-a', 'tpa_chunks', 'unconfirmed']
+  ])
+  assert.ok(phases.every(line => line.durationMs >= 0 && Date.parse(line.startedAt) <= Date.parse(line.ts)))
+})
+
+test('craft phase timing is available without enabling packet debug', async () => {
+  const directory = makeTempDir()
+  configureTraceLog({ enabled: true, directory })
+  const craft = new CraftController({ botId: 'bot-a', ledger: {} })
+  const tags = { operationId: 'craft:a', stepId: '0:0+8' }
+  assert.equal(await craft.measurePhase('execute', tags, () => 8), 8)
+  const failure = new Error('missing server snapshot')
+  await assert.rejects(craft.measurePhase('return', tags, () => { throw failure }), error => error === failure)
+  const phases = readTraceLines(directory)
+  assert.deepEqual(phases.map(line => [line.kind, line.bot, line.operationId, line.stepId, line.phase, line.outcome]), [
+    ['craft', 'bot-a', 'craft:a', '0:0+8', 'execute', 'ok'],
+    ['craft', 'bot-a', 'craft:a', '0:0+8', 'return', 'error']
+  ])
+})
+
+test('runtime logging records CPU, event loop and active work in a common sampling window', async t => {
+  const directory = makeTempDir()
+  configureTraceLog({ enabled: true, directory })
+  const context = { queued: 1, activeTasks: [{ botId: 'bot-a', type: 'craft', phase: 'crafting' }] }
+  const { stop } = startRuntimeStatsLog({ intervalMs: 1000, getContext: () => context })
+  t.after(stop)
+  await new Promise(resolve => setTimeout(resolve, 1150))
+  const [sample] = readTraceLines(directory)
+  assert.equal(sample.event, 'runtime_sample')
+  assert.equal(sample.pid, process.pid)
+  assert.ok(sample.windowMs > 0 && sample.timerOverrunMs >= 0)
+  assert.ok(sample.processCpuPercent >= 0)
+  assert.ok(sample.eventLoopUtilizationPercent >= 0 && sample.eventLoopUtilizationPercent <= 100)
+  assert.ok(sample.eventLoopDelayMaxMs === null || sample.eventLoopDelayMaxMs >= sample.eventLoopDelayP95Ms)
+  assert.deepEqual(sample.activeTasks, context.activeTasks)
+  assert.equal(sample.queued, context.queued)
 })
 
 test('shortKey keeps the fingerprint tail of an itemKey', () => {
