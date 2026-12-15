@@ -626,6 +626,11 @@ class StoreDb {
       CREATE INDEX IF NOT EXISTS idx_inventory_reservations_item ON inventory_reservations(owner_uuid, item_key);
       CREATE INDEX IF NOT EXISTS idx_command_logs_created ON command_logs(id DESC);
       CREATE INDEX IF NOT EXISTS idx_command_log_replies_command ON command_log_replies(command_log_id, id);
+      CREATE INDEX IF NOT EXISTS idx_recent_storage ON transactions(player_uuid, created_at DESC, id DESC)
+        WHERE type IN ('deposit','withdraw') AND status IN ('ok','partial');
+      CREATE INDEX IF NOT EXISTS idx_payment_by_player ON wallet_ledger(player_uuid, created_at_ms DESC, id DESC) WHERE type = 'server_payment';
+      CREATE INDEX IF NOT EXISTS idx_payment_time ON wallet_ledger(created_at_ms DESC, id DESC) WHERE type = 'server_payment';
+      CREATE INDEX IF NOT EXISTS idx_order_time ON subscription_orders(created_at_ms DESC, id DESC);
       CREATE INDEX IF NOT EXISTS idx_wallet_ledger_player ON wallet_ledger(player_uuid, id DESC);
       CREATE INDEX IF NOT EXISTS idx_wallet_ledger_created ON wallet_ledger(created_at_ms DESC);
       CREATE INDEX IF NOT EXISTS idx_subscription_orders_payer ON subscription_orders(payer_uuid, created_at_ms DESC);
