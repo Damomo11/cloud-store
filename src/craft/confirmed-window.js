@@ -378,9 +378,10 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
     ].map(([name, listener]) => [name, AsyncResource.bind(listener)])
     for (const [name, listener] of listeners) bot._client.on(name, listener)
     const expires = Date.now() + timeoutMs
-    // A split can leave items on the cursor. Ask for content once within
+    // A transfer can receive no full reply. Ask for content once within
     // the original deadline, never replay the transfer or accept a prediction.
-    const probeAt = options.resyncSilentSplit && allowedContainer && mode === 0 && slot >= 0
+    const silentRead = (options.resyncSilentSplit && mode === 0) || (options.resyncSilentShift && mode === 1)
+    const probeAt = silentRead && allowedContainer && slot >= 0
       ? Date.now() + Math.min(1000, Math.ceil(timeoutMs / 2)) : Infinity
     try {
       bot._client.write('window_click', { windowId: window.id, stateId: -1, slot, mouseButton, mode,

@@ -35,6 +35,8 @@ function fixture (options = {}) {
   let opens = 0
   const openedChestIds = []
   let withdrawals = 0
+  let transfers = 0
+  let probes = 0
   let current
   let serverSlots
   bot.clickWindow = async (slot, mouseButton, mode) => {
@@ -51,18 +53,23 @@ function fixture (options = {}) {
       assert.equal(name, 'window_click')
       assert.equal(packet.stateId, -1)
       if (packet.slot === -1) {
+        probes++
+        if (options.ignoreProbe) return
         bot._client.emit('window_items', {
           windowId: current.id,
           stateId: 2,
           items: current.slots.map(item => Item.toNotch(item)),
-          carriedItem: Item.toNotch(null)
+          carriedItem: Item.toNotch(options.cursorOnProbe ? make(1) : null)
         })
         return
       }
+      transfers++
+      if (options.ignoreTransferAt === transfers) return
       current.acceptClick({ ...packet, item: current.slots[packet.slot] })
       server.chest = make(4)
       server.player = null
       if (options.depositAmounts) serverSlots = [...current.slots]
+      if (options.lostReplyAt === transfers) return
       const response = { windowId: current.id, stateId: 1,
         items: current.slots.map(item => Item.toNotch(item)), carriedItem: Item.toNotch(null) }
       if (options.transferMode === 'old') {
@@ -134,7 +141,8 @@ function fixture (options = {}) {
     return current
   }
   return { db, bot, warehouse, catalog, config, chest, server, opens: () => opens, openedChestIds,
-    withdrawals: () => withdrawals, setPacketMode: value => { packetMode = value }, close: () => db.close() }
+    withdrawals: () => withdrawals, transfers: () => transfers, probes: () => probes,
+    setPacketMode: value => { packetMode = value }, close: () => db.close() }
 }
 
 function storingOperation (f, emitDebug) {
@@ -216,6 +224,37 @@ test('craft return stores nine stacks in one barrel and opens it once more for i
   assert.equal(f.db.getBalance('alice', item.itemKey), 576)
   assert.deepEqual([...f.db.listSlotOwners(f.chest.chestId).values()], Array(9).fill('alice'))
 })
+
+for (const stacks of [1, 9]) {
+  test(`silent craft return confirms ${stacks} stacks with one read and no repeated shift`, async t => {
+    const f = fixture({ modern: true, depositAmounts: Array(stacks).fill(64), lostReplyAt: stacks })
+    t.after(() => f.close())
+    const item = f.catalog.fromPrismarineItem(f.bot.inventory.items()[0])
+    const result = await f.warehouse.depositAllPossible({
+      requireServerEvidence: true, craftBatch: true, barrelLease: true, ownerUuid: 'alice'
+    })
+    assert.deepEqual(result.deposited, [{ ...item, amount: 64 * stacks }])
+    assert.equal(f.transfers(), stacks, 'the uncertain shift must never be repeated')
+    assert.equal(f.probes(), 1)
+    assert.equal(f.db.getBalance('alice', item.itemKey), 64 * stacks)
+    assert.deepEqual(f.bot.inventory.items(), [])
+    assert.equal(f.opens(), 2, 'the final independent verification must still run')
+    assert.deepEqual([...f.db.listSlotOwners(f.chest.chestId).values()], Array(stacks).fill('alice'))
+  })
+}
+
+for (const change of ['ignoreTransferAt', 'cursorOnProbe', 'ignoreProbe']) {
+  test(`silent craft return stays stopped for ${change}`, async t => {
+    const f = fixture({ modern: true, lostReplyAt: 1, [change]: change === 'ignoreTransferAt' ? 1 : true })
+    t.after(() => f.close())
+    await assert.rejects(f.warehouse.depositAllPossible({
+      requireServerEvidence: true, craftBatch: true, barrelLease: true, ownerUuid: 'alice'
+    }), error => error.uncertainTransfer === true)
+    assert.equal(f.transfers(), 1, 'fresh evidence cannot authorize replaying a transfer')
+    assert.equal(f.probes(), 1)
+    if (change === 'ignoreTransferAt') assert.equal(f.bot.inventory.items()[0]?.count, 4)
+  })
+}
 
 test('craft withdrawal cannot attribute a peer unconfirmed return to its own slot receipt', async () => {
   const f = fixture({ withdraw: true })

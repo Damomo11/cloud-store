@@ -17,6 +17,7 @@ function createConfirmedDepositor (warehouse, check = () => {}, container, emitD
     : null
   const click = createConfirmedWindowClicker(bot, catalog, config, emitDebug, {
     allowContainer: true,
+    resyncSilentShift: true,
     resyncInvalidatedConfirmation: options.resyncInvalidatedConfirmation === true,
     ...(foreignSlot ? { toleratedSlot: foreignSlot } : {})
   })
