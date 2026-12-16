@@ -42,16 +42,22 @@ function fixture (t, options = {}) {
     inventory, currentWindow: window, _client: client,
     clickWindow: async () => { throw new Error('raw predicted clicks are forbidden in this fixture') } }
   let clicks = 0
+  let probes = 0
   let stateId = 0
   client.write = (name, packet) => {
     assert.equal(name, 'window_click')
     if (packet.slot >= 0) {
       clicks++
+      if (options.ignoreClickAt === clicks) return
       server.acceptClick({ slot: packet.slot, mouseButton: packet.mouseButton, mode: packet.mode, item: server.slots[packet.slot] })
       updateBox(options.changedOwner ? 'Another owner' : 'Owned box')
       if (options.unrelatedDelta) server.updateSlot(30, make('stone', 1))
       if (options.movedBox) { server.updateSlot(55, server.slots[54]); server.updateSlot(54, null) }
       if (options.wrongCursor) server.selectedItem = make('spruce_planks', 63)
+      if (options.lostReplyAt === clicks) return
+    } else {
+      probes++
+      if (options.changedOwnerOnProbe) updateBox('Another owner')
     }
     const timer = setTimeout(() => {
       timers.delete(timer)
@@ -62,7 +68,7 @@ function fixture (t, options = {}) {
   }
   const click = createConfirmedWindowClicker(bot, catalog, config, undefined,
     { allowContainer: true, ...(options.strictOrdinary ? {} : { quickSourceSlot: 54 }) })
-  return { bot, window, inventory, config, catalog, click, get clicks () { return clicks },
+  return { bot, window, server, inventory, config, catalog, click, get clicks () { return clicks }, get probes () { return probes },
     changeBoundShell () { updateBox('Another owner'); window.updateSlot(54, copy(server.slots[54])) } }
 }
 
@@ -104,6 +110,61 @@ test('multi-item quick-box withdrawal uses native splitting and confirms the cha
   assert.equal(warehouse.inventoryCountByItemKey(key), 32)
   assert.equal(f.window.selectedItem, null)
   assert.equal(f.window.slots[54].name, 'shulker_box')
+})
+
+for (const type of ['minecraft:generic_9x3', 'minecraft:shulker_box']) {
+  test(`silent quick-box split re-reads server state on ${type}`, async t => {
+    const f = fixture(t, { type, lostReplyAt: 11 })
+    const warehouse = new Warehouse(f.bot, {}, f.catalog, f.config)
+    const key = f.catalog.fromItemIdAmount('minecraft:spruce_planks', 1).itemKey
+    const moved = await warehouse.tryWithdrawExactFrom(f.window, key, 18, [], {
+      multiItemWithdraw: true, quickSourceSlot: 54
+    })
+    assert.equal(moved, 18)
+    assert.equal(f.probes, 1, 'the silent click requires one read, without replaying the transfer')
+    assert.equal(warehouse.countContainerItem(f.server, key), 110)
+    assert.equal(warehouse.inventoryCountByItemKey(key), 18)
+    assert.equal(f.server.selectedItem, null)
+    assert.equal(f.window.selectedItem, null)
+  })
+}
+
+test('silent quick-box split rejects changed source identity on its refresh', async t => {
+  const f = fixture(t, { lostReplyAt: 11, changedOwnerOnProbe: true })
+  const warehouse = new Warehouse(f.bot, {}, f.catalog, f.config)
+  const key = f.catalog.fromItemIdAmount('minecraft:spruce_planks', 1).itemKey
+  await assert.rejects(warehouse.tryWithdrawExactFrom(f.window, key, 18, [], {
+    multiItemWithdraw: true, quickSourceSlot: 54
+  }), error => error.recoveryRequired)
+  assert.equal(f.probes, 1)
+  assert.equal(f.clicks, 11, 'a mismatched refresh cannot authorize another transfer')
+})
+
+test('silent quick-box split keeps an unapplied click stopped after a fresh snapshot', async t => {
+  const f = fixture(t, { ignoreClickAt: 11 })
+  const warehouse = new Warehouse(f.bot, {}, f.catalog, f.config)
+  const key = f.catalog.fromItemIdAmount('minecraft:spruce_planks', 1).itemKey
+  await assert.rejects(warehouse.tryWithdrawExactFrom(f.window, key, 18, [], {
+    multiItemWithdraw: true, quickSourceSlot: 54
+  }), error => error.recoveryRequired)
+  assert.equal(f.probes, 1)
+  assert.equal(f.clicks, 11, 'a snapshot of the previous state cannot authorize replaying the click')
+  assert.equal(f.server.selectedItem.count, 23)
+  assert.equal(warehouse.countContainerItem(f.server, key), 105)
+  assert.equal(warehouse.inventoryCountByItemKey(key), 0)
+})
+
+test('silent quick-box strict extraction also confirms the refreshed split', async t => {
+  const f = fixture(t, { lostReplyAt: 11 })
+  const warehouse = new Warehouse(f.bot, {}, f.catalog, f.config)
+  const key = f.catalog.fromItemIdAmount('minecraft:spruce_planks', 1).itemKey
+  assert.equal(await warehouse.tryWithdrawExactFrom(f.window, key, 18, [], {
+    requireServerEvidence: true, quickSourceSlot: 54, packStacks: true
+  }), 18)
+  assert.equal(f.probes, 1)
+  assert.equal(warehouse.countContainerItem(f.server, key), 110)
+  assert.equal(warehouse.inventoryCountByItemKey(key), 18)
+  assert.equal(f.server.selectedItem, null)
 })
 
 for (const change of ['changedOwner', 'unrelatedDelta', 'movedBox', 'wrongCursor', 'strictOrdinary']) {

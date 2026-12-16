@@ -4666,7 +4666,7 @@ class Warehouse {
           allowContainer: true,
           resyncInvalidatedConfirmation: true,
           ...(ordinary ? { contextLabel: 'barrel_withdraw', markRecoveryRequired: false, resyncSilentSplit: true } : {}),
-          ...(options.quickSourceSlot === undefined ? {} : { quickSourceSlot: options.quickSourceSlot, contextLabel: 'quick_shulker' }),
+          ...(options.quickSourceSlot === undefined ? {} : { quickSourceSlot: options.quickSourceSlot, contextLabel: 'quick_shulker', resyncSilentSplit: true }),
           ...(typeof options.foreignSlotCheck === 'function' ? { toleratedSlot: options.foreignSlotCheck } : {})
         })
       : null
