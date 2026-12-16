@@ -5344,12 +5344,26 @@ class StoreDb {
 
   accumulateInventoryMismatch (kind, ownerUuid, username, item, amount, note = '', balanceAdjusted = 0) {
     return this.transaction(() => {
-      const row = this.db.prepare(`SELECT id, amount, balance_adjusted AS adjusted FROM inventory_mismatches
+      if (!Number.isSafeInteger(amount) || amount <= 0 || !Number.isSafeInteger(balanceAdjusted) ||
+          balanceAdjusted < 0 || balanceAdjusted > amount) throw new Error('异常累计数量无效。')
+      const row = this.db.prepare(`SELECT id, amount, balance_adjusted AS adjusted, note FROM inventory_mismatches
         WHERE status = 'open' AND kind = ? AND owner_uuid = ? AND item_key = ? ORDER BY id DESC LIMIT 1`).get(kind, ownerUuid || '', item.itemKey)
       if (!row) return this.addInventoryMismatch(kind, ownerUuid, username, item, amount, note, balanceAdjusted)
       const nextAmount = Number(row.amount) + amount
       const nextAdjusted = Number(row.adjusted) + balanceAdjusted
-      if (!Number.isSafeInteger(nextAmount) || !Number.isSafeInteger(nextAdjusted) || nextAdjusted > nextAmount) throw new Error('异常累计数量无效。')
+      if (!Number.isSafeInteger(nextAmount) || nextAmount <= 0 || !Number.isSafeInteger(nextAdjusted) || nextAdjusted < 0) throw new Error('异常累计数量无效。')
+      if (nextAdjusted > nextAmount || Number(row.adjusted) > Number(row.amount)) {
+        const paired = [...String(row.note || '').matchAll(/已回配 (\d+)，剩余留待人工复核/g)]
+          .reduce((sum, match) => sum + Number(match[1]), 0)
+        // Older partial repairs reduced amount without reducing its credited
+        // counter. Keep that evidence open instead of rewriting old quantities.
+        if (kind === 'extra' && ownerUuid === this.momoOwner && Number.isSafeInteger(row.amount) && row.amount > 0 &&
+            Number.isSafeInteger(row.adjusted) && Number.isSafeInteger(paired) && paired > 0 && row.adjusted - row.amount === paired) {
+          this.db.prepare("UPDATE inventory_mismatches SET note = note || '；历史回配计数不一致，原数量保留，新增变化另列复核' WHERE id = ?").run(row.id)
+          return this.addInventoryMismatch(kind, ownerUuid, username, item, amount, note, balanceAdjusted)
+        }
+        throw new Error('异常累计数量无效。')
+      }
       this.db.prepare(`UPDATE inventory_mismatches SET amount = ?, balance_adjusted = ?,
         note = CASE WHEN note = '' THEN ? ELSE note || '；' || ? END WHERE id = ?`).run(nextAmount, nextAdjusted, note, note, row.id)
     })
@@ -5546,8 +5560,10 @@ class StoreDb {
       if (left === undefined || left === Number(row.amount)) continue
       const suffix = left <= 0
         ? '；已按跨目录内容签名回配给对应 missing 记录的归属者，本条闭环'
-        : `；已回配 ${Number(row.amount) - left}，剩余留待人工复核`
+        : `；已回配 ${Number(row.amount) - left}（剩余计数已同步），剩余留待人工复核`
       note.run(`${row.note || ''}${suffix}`, left, left <= 0 ? 'resolved' : 'open', left <= 0 ? new Date().toISOString() : null, row.id)
+      this.db.prepare('UPDATE inventory_mismatches SET balance_adjusted = MAX(0, balance_adjusted - ?) WHERE id = ?')
+        .run(Number(row.amount) - left, row.id)
     }
     for (const row of missings) {
       const left = missingLeft.get(row.id)
