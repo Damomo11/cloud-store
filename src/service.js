@@ -3096,7 +3096,7 @@ class CloudStoreService {
     }
 
     if (continueWithDeposit) {
-      const deposit = await this.handleDeposit(username, storageOwner, { alreadyAtPlayer: attempt.stayedWithPlayerForDeposit, requestId: flow.returnRequestId })
+      const deposit = await this.handleDeposit(username, storageOwner, { requestId: flow.returnRequestId })
       return withShortagePlan({ status: 'delivered_then_deposit', delivered: deliveredTotal, missing: attempt.allMissing || [], deposit })
     }
     this.db.clearRecoveryTask(this.botId)
@@ -3127,7 +3127,6 @@ class CloudStoreService {
     const allMissing = []
     const allUnlocated = []
     let searchedUnlocatedBarrels = 0
-    let stayedWithPlayerForDeposit = false
     let cancelled = false
     let aborted = false
     let ownersByKey = new Map()
@@ -3310,12 +3309,7 @@ class CloudStoreService {
           cancelled = true
           break
         }
-        const finalBatch = index === batches.length - 1
-        if (continueWithDeposit && finalBatch && !this.bot.inventory.items().length) {
-          stayedWithPlayerForDeposit = true
-          continue
-        }
-
+        // 存取也先离开交货现场，再单独传送收货，避免收集器追捡刚送出的材料。
         this.setWithdrawBatchProgress(index + 1, batches.length, 'withdraw_return_home')
         await measureTracePhase(trace, 'return_home', { batchId },
           () => this.warehouse.goHome({ requireWarehouse: true }))
@@ -3342,7 +3336,7 @@ class CloudStoreService {
       }
     }
 
-    return { allWithdrawn, allDeducted, allMissing, allUnlocated, searchedUnlocatedBarrels, stayedWithPlayerForDeposit, cancelled, aborted, ownersByKey }
+    return { allWithdrawn, allDeducted, allMissing, allUnlocated, searchedUnlocatedBarrels, cancelled, aborted, ownersByKey }
   }
 
   async dropWithdrawItemsToPlayer (username, requestedItems) {

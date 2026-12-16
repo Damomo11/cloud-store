@@ -412,16 +412,31 @@ test('parallel withdrawal executes the assigned batches without planning or spli
   assert.equal(result.delivered[0].amount, 20)
 })
 
-test('combined deposit starts with the same Bot still at the player after the last drop', async () => {
+test('combined deposit leaves outgoing drops before starting a separate collection visit', async () => {
   const fixture = createFixture([10])
   const owner = { uuid: 'vault-1', username: 'Vault', scope: 'custom', vaultName: '测试仓库' }
   const requestId = 'combined-order'
   let collection
-  fixture.service.warehouse.goHome = async () => assert.fail('the Bot should still be with the player')
+  let atDelivery = true
+  let collected = false
+  fixture.service.bot.inventory.emptySlotCount = () => 36
+  fixture.service.getStorageQuota = () => ({ quotaSlots: 270, usedSlots: 0 })
+  fixture.service.warehouse.collectNearbyDropsUntil = async () => {
+    assert.equal(fixture.getTeleportCalls(), 2, 'collection needs its own accepted teleport')
+    collected = true
+  }
+  fixture.service.warehouse.waitForPickupSettle = async () => {}
+  fixture.service.storePlayerDeposit = async () => ({ deposited: [], leftover: [] })
+  fixture.service.warehouse.goHome = async options => {
+    assert.deepEqual(options, { requireWarehouse: true })
+    atDelivery = false
+  }
   fixture.service.handleDeposit = async function (username, storageOwner, options) {
     assert.equal(this, fixture.service)
+    assert.equal(atDelivery, false, 'collection must not chase the items just dropped to the player')
+    assert.equal(fixture.service.bot.inventory.items().length, 0)
     collection = { username, storageOwner, options }
-    return { deposited: [] }
+    return CloudStoreService.prototype.handleDeposit.call(this, username, storageOwner, options)
   }
 
   const result = await fixture.service.handleWithdraw('Alice', '', owner, [fixture.allocation], 'Alice', {
@@ -429,9 +444,23 @@ test('combined deposit starts with the same Bot still at the player after the la
     requestId
   })
 
-  assert.equal(fixture.getTeleportCalls(), 1)
+  assert.equal(fixture.getTeleportCalls(), 2)
+  assert.equal(collected, true)
   assert.equal(result.status, 'delivered_then_deposit')
-  assert.deepEqual(collection, { username: 'Alice', storageOwner: owner, options: { alreadyAtPlayer: true, requestId } })
+  assert.deepEqual(collection, { username: 'Alice', storageOwner: owner, options: { requestId } })
+})
+
+test('combined deposit does not start if leaving the delivery position fails', async () => {
+  const fixture = createFixture([10])
+  const owner = { uuid: 'vault-1', username: 'Vault', scope: 'custom', vaultName: '测试仓库' }
+  fixture.service.warehouse.goHome = async () => { throw new Error('home unconfirmed') }
+  fixture.service.handleDeposit = async () => assert.fail('delivery and collection must remain separate')
+
+  await assert.rejects(fixture.service.handleWithdraw('Alice', '', owner, [fixture.allocation], 'Alice', {
+    continueWithDeposit: true, requestId: 'combined-order'
+  }), /home unconfirmed/)
+  assert.equal(fixture.getWithdrawCalls(), 1)
+  assert.equal(fixture.dropRequests.length, 1)
 })
 
 test('post-delivery leftovers return to source owners before combined deposit overwrites recovery', async () => {
@@ -449,7 +478,7 @@ test('post-delivery leftovers return to source owners before combined deposit ov
     msgActor: () => {}, msgTarget: () => {}, trace: null
   })
   assert.equal(residualOptions.ownersByKey.get(f.allocation.itemKey), 'vault-1')
-  assert.equal(result.stayedWithPlayerForDeposit, false)
+  assert.equal(result.cancelled, false)
   assert.ok(f.recoveryTasks.every(task => task.ownersByKey[0][1] === 'vault-1'))
 })
 
