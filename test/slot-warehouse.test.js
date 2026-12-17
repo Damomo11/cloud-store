@@ -57,6 +57,91 @@ function fixture (t) {
   return { db, warehouse, chest, window }
 }
 
+function quotaFixture (t, count) {
+  const { db, warehouse, chest, window } = fixture(t)
+  chest(1, [])
+  chest(2, [])
+  const box = { ...stone, itemId: 'minecraft:shulker_box', itemKey: 'minecraft:shulker_box|test', stackSize: 1, count: 1 }
+  let backpack = Array.from({ length: count }, () => ({ ...box }))
+  warehouse.bot.clickWindow = async slot => {
+    const container = warehouse.bot.currentWindow
+    const cursor = container.selectedItem
+    container.selectedItem = container.slots[slot]
+    container.slots[slot] = cursor || null
+  }
+  warehouse.bot.inventory.items = () => backpack
+  warehouse.catalog.aggregatePrismarineItems = items => warehouse.mergeItems(items.map(warehouse.catalog.fromPrismarineItem))
+  warehouse.catalog.getStackSize = () => 1
+  const barrels = new Map()
+  warehouse.openContainerAt = async chest => {
+    const container = window(barrels.get(chest.chestId) || [])
+    warehouse.bot.currentWindow = container
+    container.inventoryEnd = 63
+    container.slots.splice(27, backpack.length, ...backpack)
+    container.close = () => {
+      warehouse.bot.currentWindow = null
+      backpack = container.slots.slice(27).filter(Boolean)
+      barrels.set(chest.chestId, container.slots.slice(0, 27))
+    }
+    return container
+  }
+  const deposit = limit => warehouse.depositInventoryForOwner('owner', 'Owner', { depositLimits: new Map([[box.itemKey, limit]]) })
+  const balance = () => db.getBalance('owner', box.itemKey)
+  return { warehouse, deposit, balance, box }
+}
+
+test('quota follows settled barrel slots when predicted box moves roll back', async t => {
+  const { warehouse, deposit, balance, box } = quotaFixture(t, 29)
+  let returned = 0
+  warehouse.withdrawWindowClicker = () => ({
+    async inspect (container) {
+      if (returned) return
+      // The server puts three boxes back, leaving only 24 in this barrel.
+      for (let slot = 24; slot < 27; slot++) {
+        container.slots[slot] = null
+        container.slots[27 + slot] = { ...box }
+        returned++
+      }
+    }
+  })
+  const result = await deposit(29)
+  assert.equal(returned, 3)
+  assert.equal(result.stopReason, '')
+  assert.deepEqual(result.leftover, [])
+  assert.equal(result.deposited[0].amount, 29)
+  assert.equal(balance(), 29)
+})
+
+test('a corrected prediction cannot spend the protected part of a real quota', async t => {
+  const { warehouse, deposit, balance, box } = quotaFixture(t, 4)
+  let first = true
+  const click = warehouse.bot.clickWindow
+  warehouse.bot.clickWindow = async slot => {
+    await click(slot)
+    const container = warehouse.bot.currentWindow
+    if (first && slot === 2) {
+      first = false
+      // Roll back the first predicted click pair before the last pair completes.
+      container.slots[0] = null
+      container.slots[27] = { ...box }
+    }
+  }
+  const result = await deposit(3)
+  assert.match(result.stopReason, /仓库额度不足/)
+  assert.equal(result.leftover[0].amount, 1)
+  assert.equal(balance(), 3)
+})
+
+test('an uncertain quota batch keeps the owner journal and never retries the click', async t => {
+  const { warehouse, deposit, balance } = quotaFixture(t, 1)
+  warehouse.withdrawWindowClicker = () => ({
+    async inspect () { throw new Error('missing server snapshot') }
+  })
+  await assert.rejects(deposit(1), /missing server snapshot/)
+  assert.equal(balance(), 0)
+  assert.equal(warehouse.db.listSlotLedgerPending()[0].context.owner, 'owner')
+})
+
 test('slot-ledger withdrawal visits one barrel for multiple item kinds', async t => {
   const { db, warehouse, chest, window } = fixture(t)
   const source = chest(1, [{ ...stone, slot: 0, amount: 7, ownerUuid: 'owner' }, { ...dirt, slot: 1, amount: 4, ownerUuid: 'owner' }])

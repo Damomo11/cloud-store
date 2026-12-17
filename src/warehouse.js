@@ -567,9 +567,11 @@ class Warehouse {
           // 对账。全批没落账时非占用模式才回退老的并发 shift 批量。
           if (!confirmedDeposit && !options.requireServerEvidence) {
             const plannedMode = options.barrelLease && chest.chestId
-            const batch = plannedMode
-              ? await this.tryDepositPlannedInto(container, items, chest.chestId, ownerFor)
-              : await this.tryDepositAllInto(container, items)
+            const batch = !plannedMode
+              ? await this.tryDepositAllInto(container, items)
+              : limits
+                ? await this.depositQuotaBatch(container, items, chest.chestId, ownerFor)
+                : await this.tryDepositPlannedInto(container, items, chest.chestId, ownerFor)
             if (batch.moved > 0) {
               if (limits) {
                 for (const item of batch.deposited || []) {
@@ -592,7 +594,7 @@ class Warehouse {
                 await sleep(this.config.timing.containerSettleMs)
               }
             }
-            await sleep(this.config.timing.containerSettleMs)
+            if (!plannedMode || !limits) await sleep(this.config.timing.containerSettleMs)
             continue
           }
           for (const item of items) {
@@ -1489,6 +1491,33 @@ class Warehouse {
       else this.debug(`deposit batch slot ${clickable.item.name}@${clickable.windowSlot} unconfirmed, left in inventory`)
     }
     return { moved, attempted: plan.length, deposited }
+  }
+
+  async depositQuotaBatch (container, items, chestId, ownerFor) {
+    // A later server update can undo an earlier predicted click pair in the
+    // same batch. Charge the net gain in our leased slots, never the click sum.
+    const own = this.warehouseState.barrelSlotLeases.get(chestId)?.get(this.leaseOwner)
+    const contents = () => this.catalog.aggregatePrismarineItems(
+      this.containerContentItems(container).filter(item => own?.has(item.slot)))
+    const before = sumBy(contents(), item => item.itemKey)
+    const selected = sumBy(this.catalog.aggregatePrismarineItems(items), item => item.itemKey)
+    const { attempted } = await this.tryDepositPlannedInto(container, items, chestId, ownerFor)
+    if (!attempted) return { attempted, moved: 0, deposited: [] }
+    await sleep(this.config.timing.containerSettleMs)
+    const click = this.withdrawWindowClicker('barrel_deposit', slot => this.isSlotLeasedByOther(chestId, slot))
+    if (click) await click.inspect(container, () => this.assertConnectionHealthy())
+    if (container.selectedItem) throw new Error('存入后光标非空，保留原单待复核。')
+
+    const deposited = []
+    let moved = 0
+    for (const item of contents()) {
+      const amount = item.amount - (before.get(item.itemKey) || 0)
+      if (amount <= 0) continue
+      if (amount > (selected.get(item.itemKey) || 0)) throw new Error('木桶增量超过本批选中数量，保留原单待复核。')
+      deposited.push({ ...item, amount })
+      moved += amount
+    }
+    return { attempted, moved, deposited }
   }
 
   // 定落点存入（两次左键：拿起→放到指定格）。与 shift-click 的根本区别：
