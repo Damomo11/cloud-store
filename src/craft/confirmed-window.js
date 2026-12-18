@@ -44,7 +44,7 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
   }
   const contextLabel = options.contextLabel || 'craft'
   const contextName = {
-    barrel_withdraw: '木桶取货', shulker_take: '取源潜影盒', quick_shulker: '潜影盒取货'
+    barrel_withdraw: '木桶取货', barrel_deposit: '木桶存入', shulker_take: '取源潜影盒', quick_shulker: '潜影盒取货'
   }[contextLabel]
   const failure = (message, detail) => Object.assign(new Error(contextName ? `${contextName}：${detail}` : message),
     { playerMessage: detail, originalMessage: message },
@@ -173,9 +173,10 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
   }
 
   let quickSourceShell = null
-  const click = async function (window, slot, mouseButton, mode, check, accept) {
+  const click = async function (window, slot, mouseButton, mode, check, accept, requireStableRead = false) {
     check()
     const reading = slot === -1 && mode === 0 && typeof accept === 'function'
+    const stableRead = reading && requireStableRead
     const quickSourceSlot = options.quickSourceSlot
     // 他 bot 任务占用放行：返回 true 的窗口槽位（window.slots 下标）跳过严格比对，
     // 视为他 bot 正在搬运的临时变化。光标与副手校验不经过这里，始终严格。
@@ -286,6 +287,7 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
         offhandBaselineAvailable: !!offhand?.known, offhandMismatch: !!offhand?.mismatch }
     }
     let confirmed = null
+    const ready = () => confirmed && (!stableRead || confirmed.repeated)
     let decodeError = null
     let wakeConfirmation = null
     const wake = () => {
@@ -329,7 +331,9 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
       }
       // Only the latest relevant response may authorize mirroring state. A
       // later rejected/incomplete response must not leave an old acceptance.
-      invalidate('full_content_superseded', { windowId: window.id, stateId: packet.stateId })
+      const previous = confirmed
+      if (stableRead) confirmed = null
+      else invalidate('full_content_superseded', { windowId: window.id, stateId: packet.stateId })
       decodeError = null
       responseCount++
       lastResponseMs = performance.now() - startedAt
@@ -351,6 +355,13 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
         if (matches && (!offhand || !offhand.mismatch)) {
           confirmed = { slots, carried, stateId: packet.stateId,
             rawSlots: deserialize(serialize(raw)), rawCarried: deserialize(serialize(packet.carriedItem)) }
+          // Earlier predicted pickup/place clicks can each produce a full
+          // menu, even across socket turns. Only consecutive matching reads
+          // establish the settled state, including any server correction.
+          if (stableRead) {
+            confirmed.repeated = !!previous && isDeepStrictEqual(previous.rawCarried, packet.carriedItem) &&
+              raw.every((value, index) => toleratedSlot?.(index) || isDeepStrictEqual(value, previous.rawSlots[index]))
+          }
           confirmationMs ??= performance.now() - startedAt
           invalidationCount = 0
           lastInvalidation = null
@@ -386,16 +397,20 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
     try {
       bot._client.write('window_click', { windowId: window.id, stateId: -1, slot, mouseButton, mode,
         changedSlots: [], cursorItem: emptyClickCursor })
-      while (!confirmed) {
+      while (!ready()) {
         // Packing cancellation stops the next transfer, but first drains this
         // sent click through its response/timeout before a recovery close.
         if (!options.allowPacking) check()
         if (resyncError) throw failure(`cannot request a fresh craft window snapshot: ${resyncError.message}`, '无法请求新的服务端窗口快照。')
         if (decodeError) throw failure(`cannot decode confirmed craft window: ${decodeError.message}`, '无法读取服务端窗口快照；服务端返回的数据格式不完整。')
-        if (contextName && closedByServer && !confirmed) throw failure('craft window closed before server confirmation', '服务端在确认转移前关闭了窗口。')
+        if (contextName && closedByServer) throw failure('craft window closed before server confirmation', '服务端在确认转移前关闭了窗口。')
         if (Date.now() >= expires) {
           debug('executor.window_confirmation_timeout', diagnostics)
           throw failure('server did not confirm the craft window click and cursor', '服务端未确认槽位变化和光标状态。')
+        }
+        if (stableRead && confirmed && !resyncRequestCount && bot.currentWindow === window) {
+          requestSnapshot()
+          continue
         }
         if (!resyncRequestCount && responseCount === 0 && Date.now() >= probeAt &&
             !closedByServer && bot.currentWindow === window) {
@@ -413,7 +428,7 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
             wakeConfirmation = null
             resolve()
           }
-          if (confirmed || decodeError) wake()
+          if (ready() || decodeError) wake()
         })
       }
       check()
@@ -513,7 +528,7 @@ function createConfirmedWindowClicker (bot, catalog, config, emitDebug = () => {
     } catch { finish(false) }
   })
   // A PICKUP at slot -1 rereads the current menu without moving the cursor.
-  click.inspect = (window, check) => click(window, -1, 0, 0, check, () => true)
+  click.inspect = (window, check, { stable = false } = {}) => click(window, -1, 0, 0, check, () => true, stable)
   click.close = async window => (await rereadPlayerMenu(window)).clean
   click.reread = window => rereadPlayerMenu(window, { answerWhenResponded: true, closeMenu: false })
   return click

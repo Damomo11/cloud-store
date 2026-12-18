@@ -1504,8 +1504,9 @@ class Warehouse {
     const { attempted } = await this.tryDepositPlannedInto(container, items, chestId, ownerFor)
     if (!attempted) return { attempted, moved: 0, deposited: [] }
     await sleep(this.config.timing.containerSettleMs)
-    const click = this.withdrawWindowClicker('barrel_deposit', slot => this.isSlotLeasedByOther(chestId, slot))
-    if (click) await click.inspect(container, () => this.assertConnectionHealthy())
+    const click = this.withdrawWindowClicker('barrel_deposit', slot =>
+      slot < container.inventoryStart && this.isSlotLeasedByOther(chestId, slot))
+    if (click) await click.inspect(container, () => this.assertConnectionHealthy(), { stable: true })
     if (container.selectedItem) throw new Error('存入后光标非空，保留原单待复核。')
 
     const deposited = []
