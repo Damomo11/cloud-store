@@ -34,8 +34,8 @@ const beijingFormatter = new Intl.DateTimeFormat('zh-CN', {
   hour12: false
 })
 
-const inboundTransactionTypes = new Set(['deposit', 'web_admin_add', 'web_admin_transfer_in', 'admin_adjust_add', 'warehouse_delete_transfer_in', 'web_admin_mismatch_transfer', 'residual_to_momo', 'withdraw_failed_return', 'withdraw_tpa_timeout', 'withdraw_residual_return', 'withdraw_death_recovery', 'disconnect_recovery_withdraw', 'withdraw_residual_recovery', 'craft_produce'])
-const outboundTransactionTypes = new Set(['withdraw', 'web_admin_subtract', 'web_admin_transfer_out', 'admin_adjust_remove', 'warehouse_delete_transfer_out', 'web_admin_mismatch_transfer_out', 'craft_consume'])
+const inboundTransactionTypes = new Set(['deposit', 'web_admin_add', 'web_admin_transfer_in', 'web_transfer_in', 'admin_adjust_add', 'warehouse_delete_transfer_in', 'web_admin_mismatch_transfer', 'residual_to_momo', 'withdraw_failed_return', 'withdraw_tpa_timeout', 'withdraw_residual_return', 'withdraw_death_recovery', 'disconnect_recovery_withdraw', 'withdraw_residual_recovery', 'craft_produce'])
+const outboundTransactionTypes = new Set(['withdraw', 'web_admin_subtract', 'web_admin_transfer_out', 'web_transfer_out', 'admin_adjust_remove', 'warehouse_delete_transfer_out', 'web_admin_mismatch_transfer_out', 'craft_consume'])
 
 class CloudStoreWebServer {
   constructor (db, config, serviceProvider, botManagerProvider = null, subscriptions = null) {
@@ -125,6 +125,10 @@ class CloudStoreWebServer {
       if (req.method === 'POST' && url.pathname === '/api/inventory/details') {
         const body = await this.readBody(req)
         return this.sendJson(res, this.apiInventoryDetails(session, body))
+      }
+      if (req.method === 'POST' && url.pathname === '/api/inventory/transfer') {
+        const body = await this.readBody(req, 1024 * 1024)
+        return this.sendJson(res, this.apiInventoryTransfer(session, body))
       }
       if (req.method === 'GET' && url.pathname === '/api/online-players') return this.sendJson(res, this.apiOnlinePlayers(session, url))
       if (req.method === 'GET' && url.pathname === '/api/transactions') return this.sendJson(res, await this.apiTransactions(session, url))
@@ -688,6 +692,60 @@ class CloudStoreWebServer {
       console.warn(`[web] slow inventory ${ownerUuid}: ${elapsed}ms, ${result.items?.length || 0} rows`)
     }
     return result
+  }
+
+  apiInventoryTransfer (session, body) {
+    const user = this.requireUser(session)
+    const owner = String(body.ownerUuid || user.uuid).trim()
+    const target = typeof body.target === 'string' ? body.target.trim() : ''
+    const targetType = body.targetType
+    if (!target || !['personal', 'custom'].includes(targetType)) throw new Error('请填写目标玩家 ID 或组织仓库名。')
+    if (!Array.isArray(body.items) || !body.items.length) throw new Error('请至少选择一种物品。')
+
+    return this.db.transaction(() => {
+      this.requireOwnerAccess(user, owner)
+      const seen = new Set()
+      const items = body.items.map(row => {
+        const { itemKey, amount } = row || {}
+        if (typeof itemKey !== 'string' || !itemKey || !Number.isSafeInteger(amount) || amount <= 0 || seen.has(itemKey)) {
+          throw new Error('转账物品或数量无效。')
+        }
+        seen.add(itemKey)
+        const item = this.db.getItemByKey(itemKey)
+        if (!item || this.db.getBalance(owner, itemKey) < amount) throw new Error('来源仓库的库存不足，请刷新后重试。')
+        return { ...item, amount }
+      })
+
+      let recipient
+      if (targetType === 'custom') {
+        const warehouse = this.db.getCustomWarehouse(target)
+        if (warehouse) recipient = `vault:${warehouse.nameLower}`
+      } else {
+        const player = this.db.getPlayerByUsername(target)
+        if (player && this.db.hasPersonalWarehouse(player.uuid)) recipient = player.uuid
+      }
+      if (!recipient || recipient === this.config.momoOwner) throw new Error('目标仓库不存在，请核对仓库类型和名称。')
+      if (recipient === owner) throw new Error('目标仓库与来源仓库相同。')
+
+      const quotaSlots = this.quotaEntitlement(recipient).quotaSlots
+      const usedSlotsBefore = this.adminOwnerUsedSlots(recipient)
+      const pendingSlots = this.serviceProvider()?.taskPool?.depositSlotReservations?.get(recipient) || 0
+      for (const { itemKey, amount } of items) {
+        this.db.transferBalance(owner, recipient, itemKey, amount)
+      }
+      const usedSlotsAfter = this.adminOwnerUsedSlots(recipient)
+      if (usedSlotsAfter > usedSlotsBefore && usedSlotsAfter + pendingSlots > quotaSlots) {
+        throw new Error('目标仓库的剩余额度不足。')
+      }
+
+      const ownerLabel = this.db.ownerLabel(owner)
+      const recipientLabel = this.db.ownerLabel(recipient)
+      const [from, to] = [ownerLabel, recipientLabel].map(label => label.replaceAll(',', '，').replaceAll(';', '；'))
+      this.db.addTransaction('web_transfer_out', 'ok', owner, ownerLabel, items, `player=${user.username}; to=${to}`)
+      this.db.addTransaction('web_transfer_in', 'ok', recipient, recipientLabel, items, `player=${user.username}; from=${from}`)
+      const total = items.reduce((sum, item) => sum + item.amount, 0)
+      return { ok: true, total, message: `已向 ${recipientLabel} 转账 ${items.length} 种、共 ${total} 件物品。` }
+    })
   }
 
   apiInventoryQuery (session, body) {
@@ -3577,6 +3635,8 @@ GET /api/admin/inventory/slots?ownerUuid=归属UUID&itemKey=物品key
       web_admin_set: '管理员设置库存',
       web_admin_transfer_out: '管理员转出',
       web_admin_transfer_in: '管理员转入',
+      web_transfer_out: '仓库转出',
+      web_transfer_in: '仓库转入',
       item_identity_update: '同格物品更新',
       web_admin_mismatch_deduct: '异常扣除',
       web_admin_mismatch_transfer_out: '多余物品从 momo 转出',
@@ -4581,6 +4641,20 @@ const HTML = `<!doctype html>
     #planQuote p { display: flex; justify-content: space-between; gap: 14px; }
     #planQuote strong { color: var(--gold); font-size: 20px; }
     #planQuote footer { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }
+    #inventoryTransferDialog { width: min(580px, calc(100% - 24px)); max-height: calc(100% - 24px); padding: 20px; background: var(--panel); color: var(--text); border: 1px solid #554329; border-radius: 14px; }
+    #inventoryTransferDialog::backdrop { background: #0009; }
+    #inventoryTransferDialog h2 { margin: 0 0 10px; font-size: 21px; }
+    #inventoryTransferFields { min-width: 0; margin: 0; padding: 0; border: 0; }
+    .inventory-transfer-target { display: flex; gap: 8px; flex-wrap: wrap; }
+    .inventory-transfer-target input { min-width: 0; flex: 1 1 190px; }
+    .inventory-transfer-toolbar, .inventory-transfer-footer { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
+    .inventory-transfer-footer { justify-content: flex-end; }
+    #inventoryTransferItems { max-height: min(36vh, 330px); overflow: auto; margin-top: 8px; }
+    .inventory-transfer-row { display: flex; gap: 8px; align-items: center; justify-content: space-between; padding: 6px 2px; border-bottom: 1px solid #353027; }
+    .inventory-transfer-row label { display: flex; gap: 8px; align-items: center; overflow-wrap: anywhere; }
+    .inventory-transfer-row small { display: block; }
+    .inventory-transfer-row input[type=number] { width: 7ch; flex-shrink: 0; box-sizing: content-box; }
+    #inventoryTransferStatus { color: var(--gold); margin: 8px 0 0; }
     .plan-edit { border-top: 1px solid var(--line); }
     .plan-edit summary { cursor: pointer; padding: 12px 0; color: var(--gold); }
     .plan-edit label { display: grid; font-size: 14px; gap: 5px; }
@@ -4796,8 +4870,10 @@ const HTML = `<!doctype html>
           <input id="search" placeholder="搜索物品、ID、6位码...">
           <button id="aliasMode" class="primary">物品别名</button>
           <button id="deposit" class="primary">远程存储</button>
+          <button id="inventoryTransferOpen" type="button" class="primary" disabled>转账</button>
           <button id="refresh" class="primary">刷新</button>
         </div>
+        <p id="inventoryTransferNotice" class="statusbar hidden" role="status"></p>
         <div class="withdrawbar">
           <div id="selectedList" class="selected-list"><span class="selected-empty">点击物品加入待取列表</span></div>
           <div class="target-player-box">
@@ -4813,6 +4889,31 @@ const HTML = `<!doctype html>
         </div>
         <div id="activeStatus" class="statusbar hidden"></div>
         <div id="inventory" class="panel"></div>
+        <dialog id="inventoryTransferDialog" aria-labelledby="inventoryTransferTitle">
+          <h2 id="inventoryTransferTitle">库存转账</h2>
+          <p id="inventoryTransferSource" class="muted"></p>
+          <form id="inventoryTransferForm" autocomplete="off">
+            <fieldset id="inventoryTransferFields">
+              <div class="inventory-transfer-target">
+                <select id="inventoryTransferTargetType" aria-label="目标仓库类型">
+                  <option value="personal">个人仓库</option>
+                  <option value="custom">组织仓库</option>
+                </select>
+                <input id="inventoryTransferTarget" aria-label="目标玩家 ID" placeholder="手动输入玩家 ID" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+              </div>
+              <div class="inventory-transfer-toolbar">
+                <button id="inventoryTransferSelectAll" type="button">全选物品</button>
+                <span id="inventoryTransferSummary" class="muted" aria-live="polite"></span>
+              </div>
+              <div id="inventoryTransferItems"></div>
+            </fieldset>
+            <p id="inventoryTransferStatus" role="status"></p>
+            <footer class="inventory-transfer-footer">
+              <button id="inventoryTransferCancel" type="button">取消</button>
+              <button id="inventoryTransferSubmit" type="submit" class="solid">确认转账</button>
+            </footer>
+          </form>
+        </dialog>
       </section>
       <section id="transactionsView" class="hidden">
         <div class="toolbar">
@@ -5626,6 +5727,7 @@ const HTML = `<!doctype html>
     async function loadMe() {
       const data = await api('/api/me');
       if (!data.loggedIn) {
+        $('inventoryTransferDialog').close();
         if (state.view === 'admin') setView('inventory');
         accounts.request++;
         accounts.detail = null;
@@ -5789,6 +5891,7 @@ const HTML = `<!doctype html>
         $('setDefaultOwner').disabled = true;
         $('deposit').disabled = true;
         $('withdraw').disabled = true;
+        $('inventoryTransferOpen').disabled = true;
         $('txOwner').innerHTML = '<option value="">没有可用仓库</option>';
         renderSidebarSubscription();
         return;
@@ -5810,6 +5913,7 @@ const HTML = `<!doctype html>
       }
       $('deposit').disabled = false;
       $('withdraw').disabled = false;
+      $('inventoryTransferOpen').disabled = false;
       renderSidebarSubscription();
     }
 
@@ -6119,6 +6223,97 @@ const HTML = `<!doctype html>
       if (loadId !== state.inventoryLoadId) return;
       state.inventoryCache.set(state.owner, data);
       applyInventoryData(data);
+    }
+
+    const transferItems = () => $('inventoryTransferItems').querySelectorAll('[data-transfer-key]');
+
+    function updateInventoryTransferSelection() {
+      const rows = transferItems();
+      const count = $('inventoryTransferItems').querySelectorAll('input[type=checkbox]:checked').length;
+      $('inventoryTransferSelectAll').disabled = !rows.length;
+      $('inventoryTransferSelectAll').textContent = count && count === rows.length ? '取消全选' : '全选物品';
+      $('inventoryTransferSummary').textContent = '已选 ' + num(count) + ' / ' + num(rows.length) + ' 种';
+      $('inventoryTransferSubmit').disabled = !count;
+    }
+
+    function updateInventoryTransferTarget() {
+      const label = $('inventoryTransferTargetType').value === 'custom' ? '组织仓库名' : '玩家 ID';
+      $('inventoryTransferTarget').placeholder = '手动输入' + label;
+      $('inventoryTransferTarget').setAttribute('aria-label', '目标' + label);
+    }
+
+    function openInventoryTransfer() {
+      const owner = state.owner;
+      const inventory = state.inventoryCache.get(owner);
+      if (!inventory) return toast('请等待当前仓库库存加载。');
+      const dialog = $('inventoryTransferDialog');
+      dialog.dataset.owner = owner;
+      $('inventoryTransferForm').reset();
+      $('inventoryTransferFields').disabled = false;
+      $('inventoryTransferNotice').classList.add('hidden');
+      $('inventoryTransferStatus').textContent = '';
+      $('inventoryTransferSource').textContent = '转出仓库：' + inventory.ownerLabel;
+      updateInventoryTransferTarget();
+      const items = inventory.items.filter(item => (item.available ?? item.amount) > 0);
+      $('inventoryTransferItems').innerHTML = items.map(item => {
+        const name = item.displayName || item.itemId;
+        const maximum = item.available ?? item.amount;
+        const details = num(maximum) + ' 件可用' + (item.shortCode ? ' · #' + item.shortCode : '');
+        return '<div class="inventory-transfer-row" data-transfer-key="' + esc(item.itemKey) + '">' +
+          '<label><input type="checkbox"><span>' + esc(name) + '<small class="muted">' + esc(details) + '</small></span></label>' +
+          '<input type="number" min="1" max="' + esc(maximum) + '" value="' + esc(maximum) +
+          '" aria-label="' + esc(name + ' 转账数量') + '" required disabled></div>';
+      }).join('') || '<p class="muted">当前仓库没有可用物品。</p>';
+      updateInventoryTransferSelection();
+      dialog.showModal();
+      $('inventoryTransferTarget').focus();
+    }
+
+    async function submitInventoryTransfer() {
+      const dialog = $('inventoryTransferDialog');
+      const fields = $('inventoryTransferFields');
+      const status = $('inventoryTransferStatus');
+      const target = $('inventoryTransferTarget').value.trim();
+      if (fields.disabled || $('inventoryTransferSubmit').disabled) return;
+      if (!target) { status.textContent = '请手动填写目标仓库。'; return; }
+      const items = [...transferItems()]
+        .filter(row => row.querySelector('input[type=checkbox]').checked)
+        .map(row => ({ itemKey: row.dataset.transferKey, amount: row.querySelector('input[type=number]').valueAsNumber }));
+      if (!items.length) return;
+      fields.disabled = true;
+      $('inventoryTransferCancel').disabled = true;
+      $('inventoryTransferSubmit').disabled = true;
+      status.textContent = '正在转账…';
+      let result;
+      try {
+        result = await post('/api/inventory/transfer', {
+          ownerUuid: dialog.dataset.owner,
+          target,
+          targetType: $('inventoryTransferTargetType').value,
+          items
+        });
+      } catch (error) {
+        status.textContent = error.message;
+        if (error.incompleteResponse || error instanceof TypeError) {
+          status.textContent += ' 请先核对交易记录。';
+          return;
+        }
+        fields.disabled = false;
+        updateInventoryTransferSelection();
+        return;
+      } finally {
+        $('inventoryTransferCancel').disabled = false;
+      }
+      dialog.close();
+      state.inventoryCache.clear();
+      const notice = $('inventoryTransferNotice');
+      notice.textContent = result.message;
+      notice.classList.remove('hidden');
+      try {
+        await loadInventory({ force: true });
+      } catch (error) {
+        notice.textContent = result.message + ' 库存刷新失败：' + error.message;
+      }
     }
 
     async function loadOnlinePlayers(query = '') {
@@ -8246,6 +8441,32 @@ const HTML = `<!doctype html>
     });
     $('refresh').addEventListener('click', event => {
       runButtonTask(event.currentTarget, '刷新中...', '库存已刷新', () => loadInventory({ force: true })).catch(error => toast(error.message));
+    });
+    $('inventoryTransferOpen').addEventListener('click', openInventoryTransfer);
+    $('inventoryTransferTargetType').addEventListener('change', updateInventoryTransferTarget);
+    $('inventoryTransferItems').addEventListener('change', event => {
+      if (!event.target.matches('input[type=checkbox]')) return;
+      event.target.closest('[data-transfer-key]').querySelector('input[type=number]').disabled = !event.target.checked;
+      updateInventoryTransferSelection();
+    });
+    $('inventoryTransferSelectAll').addEventListener('click', () => {
+      const rows = transferItems();
+      const checked = $('inventoryTransferItems').querySelectorAll('input[type=checkbox]:checked').length !== rows.length;
+      for (const row of rows) {
+        row.querySelector('input[type=checkbox]').checked = checked;
+        const amount = row.querySelector('input[type=number]');
+        amount.disabled = !checked;
+        if (checked) amount.value = amount.max;
+      }
+      updateInventoryTransferSelection();
+    });
+    $('inventoryTransferForm').addEventListener('submit', event => {
+      event.preventDefault();
+      submitInventoryTransfer().catch(error => { $('inventoryTransferStatus').textContent = error.message; });
+    });
+    $('inventoryTransferCancel').addEventListener('click', () => $('inventoryTransferDialog').close());
+    $('inventoryTransferDialog').addEventListener('cancel', event => {
+      if ($('inventoryTransferCancel').disabled) event.preventDefault();
     });
     $('aliasMode').addEventListener('click', () => setAliasMode(!state.aliasMode));
     document.addEventListener('keydown', event => {
