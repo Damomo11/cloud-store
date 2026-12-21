@@ -219,3 +219,28 @@ test('不支持服务端确认且合成格里留着物品：如实报告仍有�
   assert.deepEqual(await controller.collectNonBackpackResidue(), { collected: [], blocked: true })
   assert.equal(controller.bot.inventory.slots[1].count, 2)
 })
+
+test('settleResidue 在 clickWindow 挂起时可被取消并释放 controller.isBusy()', async () => {
+  const { controller, bot } = fixture({
+    selectedItem: { name: 'stick', displayName: '木棍', count: 2 }
+  })
+  bot.clickWindow = () => new Promise(() => {})
+
+  const runPromise = controller.run({ actor: 'Alice', owner: { uuid: 'alice' }, item: 'stick', quantity: 1 })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(controller.isBusy(), true)
+
+  controller.cancel('connection invalidated')
+  await assert.rejects(runPromise, /connection invalidated/)
+  assert.equal(controller.isBusy(), false)
+})
+
+test('settleResidue 在 clickWindow 挂起超过 confirmTimeoutMs 后超时退出', async () => {
+  const { controller, bot } = fixture({
+    selectedItem: { name: 'stick', displayName: '木棍', count: 2 }
+  })
+  controller.config = { timing: {}, craft: { confirmTimeoutMs: 1000 } }
+  bot.clickWindow = () => new Promise(() => {})
+
+  await assert.rejects(controller.settleResidue(), /光标残留归位超时/)
+})

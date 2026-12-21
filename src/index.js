@@ -230,12 +230,25 @@ function createBotState (account) {
 function listManagedAccounts () {
   return db.listBotAccounts().map(account => {
     const state = states.get(account.id)
+    const botId = state?.service?.botId || String(account.botName || '').trim().toLowerCase()
+    const inFlightEntry = [...taskPool.inFlight.entries()].find(([worker]) =>
+      worker === state?.service || (botId && worker?.botId === botId)
+    )
     return {
       ...account,
       status: state?.status || (account.enabled ? 'offline' : 'disabled'),
+      ready: Boolean(state?.service?.ready && !state.service.connectionInvalidated),
+      draining: Boolean(state?.service && taskPool.isWorkerDraining(state.service)),
       minecraftName: state?.bot?.username || '',
       activeTask: state?.service?.active
         ? { type: state.service.active.type, username: state.service.active.username, phase: state.service.active.phase }
+        : null,
+      inFlightTask: inFlightEntry
+        ? {
+            type: inFlightEntry[1].type,
+            username: inFlightEntry[1].username || '',
+            staleConnection: Boolean(inFlightEntry[0].connectionInvalidated)
+          }
         : null,
       lastError: state?.lastError || '',
       deviceCode: state?.deviceCode && state.deviceCode.expiresAt > Date.now() ? state.deviceCode : null

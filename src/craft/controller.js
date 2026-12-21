@@ -167,6 +167,34 @@ const RECOVER_RETRY_DELAY_MS = 500
 
 function sleep (ms) { return new Promise(resolve => setTimeout(resolve, ms)) }
 
+function awaitClickWithAbort (clickPromise, signals, timeoutMs, timeoutMessage) {
+  const activeSignals = (signals || []).filter(Boolean)
+  for (const signal of activeSignals) {
+    if (signal.aborted) return Promise.reject(signal.reason || new Error('合成操作已取消'))
+  }
+  const safeClick = Promise.resolve(clickPromise)
+  safeClick.catch(() => {})
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const cleanups = []
+    const finish = fn => value => {
+      if (settled) return
+      settled = true
+      for (const cleanup of cleanups) cleanup()
+      fn(value)
+    }
+    const timer = setTimeout(finish(reject), timeoutMs, new Error(timeoutMessage))
+    timer.unref?.()
+    cleanups.push(() => clearTimeout(timer))
+    for (const signal of activeSignals) {
+      const onAbort = () => finish(reject)(signal.reason || new Error('合成操作已取消'))
+      signal.addEventListener('abort', onAbort, { once: true })
+      cleanups.push(() => signal.removeEventListener('abort', onAbort))
+    }
+    safeClick.then(finish(resolve), finish(reject))
+  })
+}
+
 class CraftController {
   constructor ({ bot, db, catalog, config, warehouse, executor, botId, ledger, validateOwner, quota, debugCraft = () => {} }) {
     Object.assign(this, { bot, db, catalog, config, warehouse, executor, botId, validateOwner, quota, debugCraft })
@@ -331,7 +359,13 @@ class CraftController {
       throw error
     }
     check()
-    await this.bot.clickWindow(target, 0, 0)
+    const timeoutMs = Math.max(1000, Number(this.config?.craft?.confirmTimeoutMs || 15000))
+    await awaitClickWithAbort(
+      this.bot.clickWindow(target, 0, 0),
+      [this.active?.abort?.signal, this.warehouse?.connectionAbortController?.signal],
+      timeoutMs,
+      `光标残留归位超时（槽位 ${target}）。`
+    )
     check()
   }
 
@@ -873,9 +907,13 @@ class CraftController {
         // 会把幻影当真残留拒绝开工（2026-11-05 金苹果合成即被此路径打挂）。
         // 真背包物品残留 settle 后依然 fail-fast，不会误开工。
         await this.measurePhase('preflight', { operationId: id }, async () => {
-          await this.settleResidue()
-          await this.settleStaleMenu()
-          await this.warehouse.reconcilePendingSlotLedger?.()
+          const preflightCheck = () => {
+            if (abort.signal.aborted) throw abort.signal.reason
+            this.warehouse?.assertConnectionHealthy?.()
+          }
+          await this.settleResidue(preflightCheck)
+          await this.settleStaleMenu(preflightCheck)
+          await this.warehouse?.reconcilePendingSlotLedger?.()
         })
         this.assertCleanInventory()
         this.debug('controller.preflight_complete', { inventory: this.summarizeItems(this.inventory()) })
