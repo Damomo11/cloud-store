@@ -41,7 +41,10 @@ const heading = `
       <div class="admin-path">管理面板　/　<span id="adminGroup"></span></div>
       <h1 id="adminTitle"></h1>
     </div>
-    <button id="adminRefresh" class="primary">刷新</button>
+    <div class="admin-heading-actions">
+      <button id="adminForceRestart" class="danger hidden">强制重启</button>
+      <button id="adminRefresh" class="primary">刷新</button>
+    </div>
   </div>`
 
 function sections (items) {
@@ -198,7 +201,7 @@ const styles = `
     #adminNav button:hover, #adminView button:not(.solid,.danger):enabled:hover { background: #2a292b; color: #fff; }
     #adminNav button.active { color: var(--gold); font-weight: 650; background: #32291d; box-shadow: inset 3px 0 var(--gold); }
     #adminView { max-width: 1540px; margin: auto; scroll-margin-top: 20px; }
-    .admin-heading, .admin-ranking-head, #adminReferralSearch, .admin-sort, .admin-sections {
+    .admin-heading, .admin-heading-actions, .admin-ranking-head, #adminReferralSearch, .admin-sort, .admin-sections {
       display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
     }
     .admin-heading, .admin-ranking-head { justify-content: space-between; }
