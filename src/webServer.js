@@ -480,8 +480,8 @@ class CloudStoreWebServer {
         id: 'tslhub',
         name: 'TSL Hub',
         author: 'Muuoa',
-        version: '0.10.30',
-        fileName: 'TSLHub-0.10.30-MC1.21.x-26.3-Universal.jar',
+        version: '0.10.115',
+        fileName: 'TSLHub-0.10.115-MC1.21.x-26.3-Universal.jar',
         description: 'Muuoa 写的云仓库客户端 mod：游戏内 GUI 直接存取云仓库，附带取货与合成、传送 / 修装备等日常助手功能，支持自动更新。',
         tagline: '功能更全的日常助手',
         features: ['游戏内 GUI 存取云仓库', '取货与合成快捷面板', '传送 / 修装备 / 自动飞行等助手功能', '支持自动更新'],
@@ -493,12 +493,12 @@ class CloudStoreWebServer {
         name: 'Cloud Store',
         author: 'Momorits1917',
         version: '0.3.0',
-        fileName: 'Cloud-Store-0.3.0-26.3fix.jar',
+        fileName: 'Cloud-Store-0.3.0-Universal.jar',
         description: 'Momorits1917 写的云仓库客户端 mod：专注云仓库本体的轻量 GUI，界面简洁直观，只保留存取查询常用操作。',
         tagline: '专注云仓库的轻量选择',
         features: ['游戏内 GUI 存取云仓库', '个人 / 组织仓库快捷操作', '多物品一次取出', '界面轻量，操作直观'],
         environment: 'Fabric 客户端 mod',
-        versions: 'MC 26.1 ~ 26.3'
+        versions: 'MC 1.21.11、26.1 ~ 26.3'
       }
     ]
   }
