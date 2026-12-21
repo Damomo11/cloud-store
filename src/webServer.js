@@ -415,6 +415,10 @@ class CloudStoreWebServer {
         const body = await this.readBody(req)
         return this.sendJson(res, this.apiAdminBotDelete(session, body))
       }
+      if (req.method === 'POST' && url.pathname === '/api/admin/system/force-restart') {
+        const body = await this.readBody(req)
+        return this.sendJson(res, this.apiAdminForceRestart(session, body))
+      }
       this.sendText(res, 404, 'Not found')
     } catch (error) {
       this.sendJson(res, { ok: false, error: error.message }, error.status || 400)
@@ -2134,6 +2138,30 @@ GET /api/admin/inventory/slots?ownerUuid=归属UUID&itemKey=物品key
     this.requireAdmin(session)
     const account = this.requireBotManager().remove(String(body.id || ''))
     return { ok: true, account, message: '账号已删除，当前任务完成后下线。' }
+  }
+
+  apiAdminForceRestart (session, body = {}) {
+    const admin = this.requireAdmin(session)
+    if (session?.aiDebug || (this.aiDebugSession?.sid && session?.sid === this.aiDebugSession.sid)) {
+      const error = new Error('AI 排查只读会话不允许执行强制重启，请使用管理员账号登录后操作。')
+      error.status = 403
+      throw error
+    }
+    if (body?.confirm !== true) {
+      const error = new Error('请确认后再执行强制重启。')
+      error.status = 400
+      throw error
+    }
+    const manager = this.requireBotManager()
+    if (typeof manager.forceRestart !== 'function') {
+      const error = new Error('当前运行环境不支持强制重启。')
+      error.status = 501
+      throw error
+    }
+    try {
+      this.db.addTransaction('web_admin_force_restart', 'ok', this.config.momoOwner, admin.username, [], `admin=${admin.username}; uuid=${admin.uuid}`)
+    } catch {}
+    return manager.forceRestart(admin)
   }
 
   requireBotManager () {
@@ -5737,6 +5765,7 @@ const HTML = `<!doctype html>
         $('adminPlayerDetail').replaceChildren();
         $('adminPlayerTable').replaceChildren();
         state.user = null;
+        $('adminForceRestart')?.classList.add('hidden');
         $('app').classList.add('hidden');
         $('login').classList.remove('hidden');
         const botName = data.botName || 'bot';
@@ -5758,6 +5787,7 @@ const HTML = `<!doctype html>
       $('username').textContent = state.user.username;
       $('heroName').textContent = state.user.username;
       $('adminLink').classList.toggle('hidden', !state.user.isAdmin);
+      $('adminForceRestart')?.classList.toggle('hidden', !state.user.isAdmin);
       $('warehouseAdminLink').classList.toggle('hidden', !state.user.isWarehouseAdmin);
       renderOwners();
       updateActiveStatus(data.ownActive);
@@ -8501,6 +8531,26 @@ const HTML = `<!doctype html>
     $('adminRefresh').addEventListener('click', event => {
       if (state.view === 'admin' && state.adminTab === 'logs') return loadAdminLogFiles().catch(error => toast(error.message));
       runButtonTask(event.currentTarget, '刷新中...', '管理数据已刷新', () => loadAdminCurrent()).catch(error => toast(error.message));
+    });
+    $('adminForceRestart')?.addEventListener('click', async event => {
+      if (!state.user?.isAdmin) return toast('只有管理员可以执行强制重启。');
+      if (!window.confirm('确认强制重启云仓库服务吗？\\n\\n将跳过任务等待，立即清空排队任务、中断当前进行中的操作并重启进程（重启后可自动恢复）。')) return;
+      const button = event.currentTarget;
+      const previousText = button.textContent;
+      button.disabled = true;
+      button.textContent = '重启中...';
+      try {
+        const data = await post('/api/admin/system/force-restart', { confirm: true });
+        toast(data.message || '已触发强制重启，请几秒后刷新页面。');
+        setTimeout(() => {
+          button.disabled = false;
+          button.textContent = previousText;
+        }, 5000);
+      } catch (error) {
+        button.disabled = false;
+        button.textContent = previousText;
+        toast(error.message);
+      }
     });
     $('adminBotAdd').addEventListener('click', async event => {
       try {

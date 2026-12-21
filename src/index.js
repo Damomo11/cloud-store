@@ -28,7 +28,7 @@ const CloudStoreService = require('./service')
 const CloudStoreWebServer = require('./webServer')
 const SubscriptionManager = require('./subscriptions')
 const { BotTaskPool } = require('./taskPool')
-const { deliverHotReloadNotify } = require('./hotReload')
+const { deliverHotReloadNotify, scheduleSuccessorProcess } = require('./hotReload')
 const { hookEarlyChannelRegister } = require('./servux')
 const {
   invalidateMinecraftAccessTokenCache,
@@ -173,6 +173,7 @@ console.log(`Configured ${accounts.length} Microsoft OAuth2 bot account(s)`)
 console.log(`Minecraft version: ${viaRuntime.connectionVersion}, catalog: ${viaRuntime.catalogVersion}, auth: microsoft`)
 
 let shuttingDown = false
+let forceRestartScheduled = false
 const taskPool = new BotTaskPool(config)
 const states = new Map(accounts.map(account => [account.id, createBotState(account)]))
 const runtimeStats = startRuntimeStatsLog({
@@ -190,7 +191,8 @@ const botManager = {
   fleet: () => require('./botFleet').fleetStatus(db.listBotAccounts(), states, taskPool, db.activeCraftFleet()),
   add: addManagedAccount,
   setEnabled: setManagedAccountEnabled,
-  remove: removeManagedAccount
+  remove: removeManagedAccount,
+  forceRestart: forceRestartManagedProcess
 }
 const webConfig = applyRuntimeCatalogVersion(config, viaRuntime)
 const webServer = new CloudStoreWebServer(db, webConfig, currentService, () => botManager, subscriptions)
@@ -941,8 +943,51 @@ function shutdownForHotReload () {
     try { state.bot?.quit('shutdown') } catch {}
   }
   try { webServer.server?.close?.() } catch {}
-  subscriptions.close()
-  db.close()
+  try { subscriptions.close() } catch {}
+  try { db.close() } catch {}
+}
+
+function forceRestartManagedProcess (admin) {
+  if (shuttingDown || forceRestartScheduled) {
+    return { ok: true, alreadyRestarting: true, message: '服务正在重启中，请稍候。' }
+  }
+  forceRestartScheduled = true
+  const actorName = String(admin?.username || 'admin')
+  const actorUuid = String(admin?.uuid || '')
+  console.warn(`[web] admin ${actorName} (${actorUuid}) triggered FORCE RESTART`)
+  taskPool.reloadStopping = true
+  try { taskPool.hardClearAll('web admin force restart') } catch {}
+  for (const state of states.values()) {
+    if (state.reconnectTimer) clearTimeout(state.reconnectTimer)
+    state.reconnectTimer = null
+    state.desiredEnabled = false
+    try { state.service?.invalidateConnection?.('web admin force restart') } catch {}
+  }
+  const spawnSuccessor = config.timing?.hotReloadSpawnSuccessor === true
+  const timer = setTimeout(() => {
+    try {
+      shutdownForHotReload()
+    } catch (error) {
+      console.error('[web] force restart shutdown failed:', error)
+    }
+    if (spawnSuccessor) {
+      try {
+        scheduleSuccessorProcess({ startDelayMs: 1000 })
+      } catch (error) {
+        console.error('[web] force restart spawn successor failed:', error)
+      }
+    }
+    process.exit(0)
+  }, 250)
+  timer.unref?.()
+  return {
+    ok: true,
+    restarting: true,
+    spawnSuccessor,
+    message: spawnSuccessor
+      ? '已触发强制重启，程序将在几秒后自动拉起，请稍后刷新页面。'
+      : '已触发强制重启，进程即将退出并由外层守护重新拉起，请稍后刷新页面。'
+  }
 }
 
 process.on('SIGINT', () => {
