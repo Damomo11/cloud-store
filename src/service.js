@@ -1996,7 +1996,10 @@ class CloudStoreService {
           return
         }
         const stickyBusy = stickyWorker && (stickyWorker.active || stickyWorker.recoveringFromDeath)
-        if (position > 1 || stickyBusy || ![...this.taskPool.workers].some(worker => worker.ready && !worker.active)) {
+        const hasIdleWorker = typeof this.taskPool.availableWorker === 'function'
+          ? [...this.taskPool.workers].some(worker => this.taskPool.availableWorker(worker))
+          : [...this.taskPool.workers].some(worker => worker.ready && !worker.active)
+        if (position > 1 || stickyBusy || !hasIdleWorker) {
           this.msg(username, stickyWorker
             ? `任务已加入队列，将等待 ${stickyWorker.bot?.username || stickyWorker.botId || this.bot.username} 处理，前面还有 ${Math.max(0, position - 1)} 个任务。`
             : `任务已加入队列，前面还有 ${Math.max(0, position - 1)} 个任务。`)

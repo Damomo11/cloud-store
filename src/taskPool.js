@@ -251,9 +251,25 @@ class BotTaskPool {
         enqueuedAt: Date.now()
       }
       this.queue.push(queued)
-      task.onQueued?.(this.queue.length)
       this.dispatch()
+      const position = this.queuedPositionFor(queued)
+      if (position > 0) task.onQueued?.(position)
     })
+  }
+
+  queuedPositionFor (queued) {
+    const index = this.queue.indexOf(queued)
+    if (index < 0) return 0
+    let position = 1
+    const isCraft = queued.type === 'craft'
+    for (let i = 0; i < index; i++) {
+      const ahead = this.queue[i]
+      // 非合成任务在 dispatch 中会绕过被合成槽位/存取优先策略挡住的普通合成任务，
+      // 不应把这些不会阻塞当前任务的合成项计入“前面还有 N 个任务”。
+      if (!isCraft && ahead.type === 'craft' && !ahead.exclusive) continue
+      position++
+    }
+    return position
   }
 
   beginFuse (reason = 'admin task fuse') {
@@ -370,7 +386,9 @@ class BotTaskPool {
   }
 
   craftCapacity (online = this.onlineWorkers()) {
-    const running = [...this.inFlight.values()].filter(task => task.type === 'craft' || task.type === 'craft_recovery').length
+    const running = [...this.inFlight.entries()]
+      .filter(([worker, task]) => !worker?.connectionInvalidated && (task.type === 'craft' || task.type === 'craft_recovery'))
+      .length
     const idle = online.filter(worker => this.availableWorker(worker) && worker.config?.craft?.enabled !== false).length
     return Math.max(0, Math.min(this.craftLimit(online) - running, idle))
   }

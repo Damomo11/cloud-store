@@ -328,3 +328,96 @@ test('four ready bots start two crafts and leave two available for storage', asy
   await Promise.all(crafts)
   assert.equal(started, 4)
 })
+
+test('storage task dispatches immediately without firing onQueued when crafts are queued ahead', async () => {
+  const pool = new BotTaskPool()
+  const a = createWorker('a')
+  const b = createWorker('b')
+  const c = { ...createWorker('c'), ready: false }
+  for (const w of [a, b, c]) pool.register(w)
+  let releaseCraft
+  const craftGate = new Promise(resolve => { releaseCraft = resolve })
+  const firstCraft = pool.enqueue({ type: 'craft', run: () => craftGate })
+  const queuedCraft = pool.enqueue({ type: 'craft', run: () => {} })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(pool.queue.length, 1)
+
+  const queuedPositions = []
+  let withdrawDone = false
+  await pool.enqueue({
+    type: 'withdraw',
+    onQueued: position => queuedPositions.push(position),
+    run: () => { withdrawDone = true }
+  })
+  assert.equal(withdrawDone, true)
+  assert.deepEqual(queuedPositions, [])
+
+  releaseCraft()
+  await Promise.all([firstCraft, queuedCraft])
+})
+
+test('queued withdraw position excludes bypassed crafts while queued craft keeps full queue position', async () => {
+  const pool = new BotTaskPool()
+  const a = createWorker('a')
+  const b = createWorker('b')
+  for (const w of [a, b]) pool.register(w)
+  let releaseA, releaseB
+  const firstCraft = pool.enqueue({ type: 'craft', run: () => new Promise(resolve => { releaseA = resolve }) })
+  const queuedCrafts = [
+    pool.enqueue({ type: 'craft', run: () => {} }),
+    pool.enqueue({ type: 'craft', run: () => {} })
+  ]
+  const busyWithdraw = pool.enqueue({ type: 'withdraw', run: () => new Promise(resolve => { releaseB = resolve }) })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(pool.queue.length, 2)
+
+  const withdrawPositions = []
+  const craftPositions = []
+  const queuedWithdraw = pool.enqueue({
+    type: 'withdraw',
+    onQueued: position => withdrawPositions.push(position),
+    run: () => {}
+  })
+  const thirdCraft = pool.enqueue({
+    type: 'craft',
+    onQueued: position => craftPositions.push(position),
+    run: () => {}
+  })
+  assert.deepEqual(withdrawPositions, [1])
+  assert.deepEqual(craftPositions, [4])
+
+  releaseA()
+  releaseB()
+  await Promise.all([firstCraft, ...queuedCrafts, busyWithdraw, queuedWithdraw, thirdCraft])
+})
+
+test('stale disconnected craft in inFlight does not zero out craftCapacity for healthy online bots', async () => {
+  const pool = new BotTaskPool()
+  const oldBot = Object.assign(createWorker('MuyuBot'), { botId: 'muyubot', connectionInvalidated: false })
+  const healthy = ['XMCBot01', 'XMCBot02', 'NanKinz1'].map(name =>
+    Object.assign(createWorker(name), { botId: name.toLowerCase() })
+  )
+  pool.register(oldBot)
+  for (const w of healthy) pool.register(w)
+
+  let releaseStale
+  const staleCraft = pool.enqueue({
+    type: 'craft',
+    stickyWorker: oldBot,
+    run: () => new Promise(resolve => { releaseStale = resolve })
+  })
+  await new Promise(resolve => setImmediate(resolve))
+
+  oldBot.connectionInvalidated = true
+  pool.unregister(oldBot)
+  const replacement = Object.assign(createWorker('MuyuBot'), { botId: 'muyubot', ready: false })
+  pool.register(replacement)
+
+  assert.equal(pool.craftCapacity(), 1)
+  let ranOn = ''
+  await pool.enqueue({ type: 'craft', run: worker => { ranOn = worker.botId } })
+  assert.ok(['xmcbot01', 'xmcbot02', 'nankinz1'].includes(ranOn))
+
+  releaseStale()
+  await staleCraft
+})
