@@ -175,6 +175,12 @@
     // within this time the barrel is treated as empty and the search moves on.
     "unlocatedBarrelWaitMs": 5000,
 
+    // Max wait for the container chunk to load after a cross-dimension /home or
+    // teleport when the barrel block is not in the client world yet. The bot
+    // retries the approach after the chunk arrives instead of failing with
+    // "container_unloaded". 0 disables the wait (old immediate failure).
+    "containerChunkWaitMs": 5000,
+
     "pickupSettleMs": 3500,
     "pickupStableMs": 700,
     "containerSettleMs": 250,

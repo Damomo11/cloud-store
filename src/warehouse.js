@@ -1507,6 +1507,17 @@ class Warehouse {
     const click = this.withdrawWindowClicker('barrel_deposit', slot =>
       slot < container.inventoryStart && this.isSlotLeasedByOther(chestId, slot))
     if (click) await click.inspect(container, () => this.assertConnectionHealthy(), { stable: true })
+    if (container.selectedItem) {
+      // 服务端确认读到的光标残余：定落点存入的规划内 leftover 在放回源格
+      // 失败（本地预测与服务器分歧）时会留在光标上。先把残余经确认点击寄回
+      // 背包空格再复查；寄放失败或仍非空才按原样保留原单待复核，避免把可
+      // 自愈的暂态卡成死单（断线恢复重放曾因此把恢复单挂在 deposit_storing）。
+      const parked = await this.parkDepositCursorResidue(container, click)
+      if (parked) {
+        this.debug(`deposit quota cursor residue parked back to inventory: ${parked.name} x${parked.count}`)
+        if (click) await click.inspect(container, () => this.assertConnectionHealthy(), { stable: true })
+      }
+    }
     if (container.selectedItem) throw new Error('存入后光标非空，保留原单待复核。')
 
     const deposited = []
@@ -1519,6 +1530,48 @@ class Warehouse {
       moved += amount
     }
     return { attempted, moved, deposited }
+  }
+
+  // 光标残余寄回背包：把服务端确认留在光标上的物品经确认点击放进一个空
+  // 背包格（或同 key 未满堆）。寄放本身不碰桶格、不影响记账；确认失败返回
+  // null 交回上层按"光标非空"硬失败处理。裸 clickWindow 的本地预测与服务器
+  // 可能分歧（acceptClick 只在本地改写），必须走确认点击拿到服务器回执。
+  async parkDepositCursorResidue (container, click) {
+    const residue = container.selectedItem
+    if (!residue) return null
+    if (!click) return null
+    try {
+      const normalized = this.catalog.fromPrismarineItem(residue)
+      const mergeSlot = this.windowMergeSlotForItem(container, normalized.itemKey, residue.count, residue)
+      const destSlot = mergeSlot ?? this.firstEmptyWindowInventorySlot(container)
+      if (destSlot === null) return null
+      const before = container.slots.map(value => value || null)
+      await click(container, destSlot, 0, 0, () => this.assertConnectionHealthy(), (slots, cursor) => {
+        if (cursor) return false
+        const beforeItem = before[destSlot]
+        const afterItem = slots[destSlot]
+        if (!afterItem) return false
+        const beforeCount = beforeItem ? Number(beforeItem.count || 0) : 0
+        const afterKey = this.catalog.fromPrismarineItem(afterItem).itemKey
+        if (afterKey !== normalized.itemKey) return false
+        const expectedCount = beforeCount + Number(residue.count || 0)
+        if (Number(afterItem.count || 0) !== expectedCount) return false
+        // 背包其余格与桶格一律不许动（除合并格自身的增量）。
+        for (let index = 0; index < slots.length; index++) {
+          if (index === destSlot) continue
+          const keyBefore = before[index] ? this.catalog.fromPrismarineItem(before[index]).itemKey : null
+          const keyAfter = slots[index] ? this.catalog.fromPrismarineItem(slots[index]).itemKey : null
+          const countBefore = before[index] ? Number(before[index].count || 0) : 0
+          const countAfter = slots[index] ? Number(slots[index].count || 0) : 0
+          if (keyBefore !== keyAfter || countBefore !== countAfter) return false
+        }
+        return true
+      })
+      return container.selectedItem ? null : (container.slots?.[destSlot] || residue)
+    } catch (error) {
+      this.debug(`park cursor residue failed: ${error?.message || error}`)
+      return null
+    }
   }
 
   // 定落点存入（两次左键：拿起→放到指定格）。与 shift-click 的根本区别：
@@ -6221,7 +6274,11 @@ class Warehouse {
   async gotoForContainer (chest) {
     const excluded = new Set()
     let movementError = null
-    for (let attempt = 0; attempt < 3; attempt++) {
+    // 区块未加载重试额度：与站位排除（excluded）分开计数。传送回家后服务器
+    // 区块数据常晚于坐标到达，等区块加载后原地重试，不消耗站位排除额度。
+    const maxUnloadedRetries = 3
+    let unloadedRetries = 0
+    for (let attempt = 0; attempt < 3; ) {
       let selected = null
       try {
         return await this.gotoContainerApproach(chest, {
@@ -6230,21 +6287,74 @@ class Warehouse {
           onSelected: approach => { selected = approach }
         })
       } catch (error) {
+        attempt++
+        if (error?.code === 'CONTAINER_APPROACH_UNKNOWN' && !this.connectionAbortController.signal.aborted) {
+          // unknown 类（container_unloaded / support_unloaded / body_unloaded…）：
+          // 多半是容器附近区块还没加载。等区块加载后重试；等不到才放弃。
+          const loaded = await this.waitForContainerChunks(chest, error?.approach?.reason || error?.message)
+          if (loaded && unloadedRetries < maxUnloadedRetries) {
+            unloadedRetries++
+            this.trace('move', 'container_approach_unloaded_retry', {
+              chest: this.describeChest(chest),
+              retry: unloadedRetries,
+              maxRetries: maxUnloadedRetries,
+              reason: error?.approach?.reason || error?.message || String(error),
+              decision: '容器区块未加载，等区块加载后原地重试（不消耗站位排除额度）'
+            })
+            attempt--
+            continue
+          }
+        }
         // A failed move can exclude the only valid tunnel station. Preserve its
         // cause when the next search has no alternative instead of blaming geometry.
         if (!selected && movementError && error?.approach?.reason === 'no_openable_stand' && !this.connectionAbortController.signal.aborted) throw movementError
-        if (!selected || attempt === 2 || error?.code?.startsWith('CUSHION_') || this.connectionAbortController.signal.aborted) throw error
+        if (!selected || attempt >= 3 || error?.code?.startsWith('CUSHION_') || this.connectionAbortController.signal.aborted) throw error
         movementError = error
         excluded.add(selected.position.toString())
         this.trace('move', 'container_approach_retry', {
           chest: this.describeChest(chest),
           target: selected.position,
-          attempt: attempt + 1,
+          attempt,
           reason: error?.approach?.reason || error?.message || String(error)
         })
         await new Promise(resolve => setImmediate(resolve))
       }
     }
+  }
+
+  // 等容器附近区块加载：目标桶周围一圈（走位/站位的支撑格）任一未加载就等，
+  // 最多 containerChunkWaitMs。返回 true = 区块已齐（本来已加载或等到了）；
+  // false = 等满超时仍未齐（或等待中连接断开），交回调用方按原错误抛。
+  async waitForContainerChunks (chest, reason = 'unloaded') {
+    const center = new Vec3(chest.x, chest.y, chest.z)
+    const positions = []
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dz = -1; dz <= 1; dz++) {
+        for (let dy = -2; dy <= 2; dy++) positions.push(center.offset(dx, dy, dz))
+      }
+    }
+    const missing = () => positions.some(position => !this.bot.blockAt(position))
+    if (!missing()) return true
+    const waitMs = Math.max(0, Number(this.config?.timing?.containerChunkWaitMs ?? 5000))
+    if (!waitMs) return false
+    const deadline = Date.now() + waitMs
+    this.trace('move', 'container_chunk_wait_start', {
+      chest: this.describeChest(chest),
+      reason,
+      waitMs,
+      decision: '容器所在区块未加载，等待服务器下发区块数据'
+    })
+    while (missing() && Date.now() < deadline) {
+      if (this.isClientClosed() || this.connectionAbortController.signal.aborted) break
+      await sleep(100)
+    }
+    const loaded = !missing()
+    this.trace('move', 'container_chunk_wait_end', {
+      chest: this.describeChest(chest),
+      loaded,
+      waitedMs: Math.max(0, waitMs - Math.max(0, deadline - Date.now()))
+    })
+    return loaded
   }
 
   async gotoContainerApproach (chest, { excluded, usePlanned, onSelected }) {

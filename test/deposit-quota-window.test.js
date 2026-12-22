@@ -86,8 +86,49 @@ test('a stable server correction overrides the local prediction for quota', asyn
 test('a real carried stack is never discarded or clicked again', async () => {
   const f = fixture(2, 2, [[[1, true]], [[1, true]]])
   await assert.rejects(f.deposit(), /光标/)
+  // 桶格从不被再次点击（4 次 = 2 叠 ×（拿起+放下），历史契约不变）。
   assert.equal(f.clicks.length, 4)
-  assert.ok(f.probes.every(slot => slot === -1))
+  // 读探测全部为 -1，唯一例外是一次把残余寄回背包空格的确认点击
+  // （目标一定是背包区槽位，不是桶格、不是丢弃位 -999）。
+  const parkSlots = f.probes.filter(slot => slot !== -1)
+  assert.equal(parkSlots.length, 1)
+  assert.ok(parkSlots[0] >= 27, `cursor parking must target a backpack slot, got ${parkSlots[0]}`)
+})
+
+test('parkDepositCursorResidue moves a confirmed cursor stack into a backpack slot via a confirmed click', async () => {
+  const container = windows.createWindow(14, 'minecraft:generic_9x3', 'Barrel')
+  container.updateSlot(0, box())
+  container.selectedItem = box()
+  const seen = []
+  const click = async (window, slot, mouseButton, mode, check, accept) => {
+    seen.push({ slot, mouseButton, mode })
+    check()
+    const slots = container.slots.map((value, index) => index === slot ? box() : value)
+    const before = container.slots.map(value => value || null)
+    assert.equal(accept(slots, null), true)
+    const unchanged = slots.every((value, index) => index === slot
+      ? true
+      : (before[index] ? before[index].count : 0) === (value ? value.count : 0))
+    assert.equal(unchanged, true)
+    container.selectedItem = null
+    return { slots }
+  }
+  const warehouse = new Warehouse({}, {}, catalog, structuredClone(DEFAULT_CONFIG))
+  const parked = await warehouse.parkDepositCursorResidue(container, click)
+  assert.ok(parked)
+  assert.equal(container.selectedItem, null)
+  assert.deepEqual(seen, [{ slot: 27, mouseButton: 0, mode: 0 }])
+})
+
+test('parkDepositCursorResidue reports failure when the confirmed placement does not clear the cursor', async () => {
+  const container = windows.createWindow(14, 'minecraft:generic_9x3', 'Barrel')
+  container.updateSlot(0, box())
+  container.selectedItem = box()
+  const click = async () => { throw Object.assign(new Error('no confirmation'), { uncertainTransfer: true }) }
+  const warehouse = new Warehouse({}, {}, catalog, structuredClone(DEFAULT_CONFIG))
+  const parked = await warehouse.parkDepositCursorResidue(container, click)
+  assert.equal(parked, null)
+  assert.ok(container.selectedItem)
 })
 
 test('one partial response without a matching follow-up cannot settle quota', async () => {
