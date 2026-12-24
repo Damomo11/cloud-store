@@ -72,6 +72,9 @@ const DEFAULT_CONFIG = {
     withdrawMaxMissingBarrels: 5,
     withdrawMaxUnlocatedBarrels: 12,
     unlocatedBarrelWaitMs: 5000,
+    // 跨维度传送回家后，服务器区块数据可能晚于坐标到达。开桶前发现目标
+    // 方块所在区块未加载时，最多等这么久（0 = 关闭，仍按原行为直接失败）。
+    containerChunkWaitMs: 5000,
     pickupSettleMs: 3500,
     pickupStableMs: 700,
     containerSettleMs: 250,

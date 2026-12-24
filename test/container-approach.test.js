@@ -668,3 +668,54 @@ test('repeated path probes reset entity intersections instead of accumulating co
   }
   assert.equal(movements.entityIntersections['-23045,-53,-24778'], 1)
 })
+
+test('gotoForContainer waits for the container chunk instead of failing on container_unloaded', async () => {
+  // 复现生产 2026-12-22 的失败：跨维度传送回家后区块数据晚于坐标到达，
+  // 第一轮 resolve 时容器方块 blockAt 为 null。区块到位后同一次调用应继续
+  // 完成走位与开桶，而不是把 container_unloaded 当成硬错误抛给玩家。
+  const f = fixture({ origin: new Vec3(4.5, 64, 0.5) })
+  f.config.timing.containerChunkWaitMs = 2000
+  const target = new Vec3(0, 64, 0).toString()
+  f.unknown.add(target)
+  setTimeout(() => f.unknown.delete(target), 150)
+  await f.warehouse.gotoForContainer(f.chest)
+  assert.equal(f.opens.length, 0)
+  const retryTrace = f.traces.find(row => row.event === 'container_approach_unloaded_retry')
+  assert.ok(retryTrace, 'expected a container_approach_unloaded_retry trace')
+  const waitStart = f.traces.find(row => row.event === 'container_chunk_wait_start')
+  assert.ok(waitStart, 'expected a container_chunk_wait_start trace')
+})
+
+test('gotoForContainer still fails with the original unknown error when the chunk never loads', async () => {
+  const f = fixture({ origin: new Vec3(4.5, 64, 0.5) })
+  f.config.timing.containerChunkWaitMs = 100
+  f.unknown.add(new Vec3(0, 64, 0).toString())
+  await assert.rejects(f.warehouse.gotoForContainer(f.chest), error => {
+    assert.equal(error.code, 'CONTAINER_APPROACH_UNKNOWN')
+    assert.equal(error.approach.reason, 'container_unloaded')
+    return true
+  })
+  assert.equal(f.opens.length, 0)
+  const waitEnd = f.traces.find(row => row.event === 'container_chunk_wait_end')
+  assert.equal(waitEnd.loaded, false)
+})
+
+test('a loaded chunk needs no wait and unknown geometry failures never consume stand exclusions', async () => {
+  const f = fixture({ origin: new Vec3(4.5, 64, 0.5) })
+  f.config.timing.containerChunkWaitMs = 2000
+  // 区块已加载：goto 不应产生任何 chunk 等待 trace，直接成功。
+  await f.warehouse.gotoForContainer(f.chest)
+  assert.ok(!f.traces.some(row => row.event === 'container_chunk_wait_start'))
+  assert.ok(!f.traces.some(row => row.event === 'container_approach_unloaded_retry'))
+})
+
+test('openContainerAt retries automatically after the container chunk arrives late', async () => {
+  const f = fixture({ origin: new Vec3(3.5, 64, 0.5) })
+  f.config.timing.containerChunkWaitMs = 2000
+  const target = new Vec3(0, 64, 0).toString()
+  f.unknown.add(target)
+  setTimeout(() => f.unknown.delete(target), 150)
+  const container = await f.warehouse.openContainerAt(f.chest)
+  assert.ok(container)
+  assert.equal(f.opens.length, 1)
+})
