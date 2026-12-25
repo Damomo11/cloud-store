@@ -543,6 +543,23 @@ test('failed selected path reselects a different validated stand within a bounde
   assert.ok(f.traces.some(row => row.event === 'container_approach_retry'))
 })
 
+test('a mid-tunnel stall rechecks the only station once before opening', async () => {
+  const f = fixture({ cylinder: { axis: 'x', tunnelCenter: { y: 64, z: 8 }, yOffsets: [0] } })
+  const goals = []
+  f.warehouse.gotoWithMovements = async goal => {
+    goals.push(goal)
+    if (goals.length === 1) {
+      f.bot.entity.position = new Vec3(6.5, 63.65, 8.5)
+      throw Object.assign(new Error('stalled'), { code: 'PATH_STALLED' })
+    }
+    f.bot.entity.position = new Vec3(goal.x + 0.5, goal.y, goal.z + 0.5)
+  }
+  await f.warehouse.openContainerAt(f.chest)
+  assert.equal(goals.length, 2)
+  assert.deepEqual(goals[0], goals[1])
+  assert.equal(f.opens.length, 1)
+})
+
 test('exhausting cylinder stands preserves the movement error instead of reporting missing geometry', async () => {
   const f = fixture({ cylinder: { axis: 'x', tunnelCenter: { y: 64, z: 8 }, yOffsets: [0] } })
   const failure = new Error('craft deadline timeout')

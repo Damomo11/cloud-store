@@ -81,17 +81,32 @@ function routePlanner (origin, resolveApproach) {
       const route = []
       let current = origin
       let length = 0
-      while (pending.length) {
+      // A full nearest-neighbour scan costs n(n+1)/2 directed probes. For
+      // large orders try the nearest known feet first, then verify the leg
+      // from the actual previous stop. Keep one probe for each later stop.
+      const limited = pending.length * (pending.length + 1) / 2 > work
+      while (pending.length && work >= pending.length) {
+        if (limited) {
+          let nearest = 0
+          let nearestDistance = distance(current, pending[0].approach?.position)
+          for (let index = 1; index < pending.length; index++) {
+            const estimate = distance(current, pending[index].approach?.position)
+            if (estimate < nearestDistance) {
+              nearest = index
+              nearestDistance = estimate
+            }
+          }
+          if (nearest) pending.unshift(...pending.splice(nearest, 1))
+        }
         let chosen = null
         for (let index = 0; index < pending.length; index++) {
-          if (work <= 0) break
+          if (work < pending.length) break
           work--
           const approach = resolve(pending[index], current)
           if (approach?.status !== 'ready' || !positionOf(approach.position)) continue
           const cost = distance(current, approach.position)
           if (!chosen || cost < chosen.cost) chosen = { index, approach, cost }
-          // Unknown/unreachable legs consume the same work budget as ready.
-          if (work <= 0) break
+          if (limited || cost === 0) break
         }
         if (!chosen) break
         const [source] = pending.splice(chosen.index, 1)
