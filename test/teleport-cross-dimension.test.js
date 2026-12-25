@@ -122,7 +122,7 @@ test('waitForPlayerNearby times out when player is genuinely absent (no jump, no
   assert.equal(ok, false)
 })
 
-test('waitForPlayerNearby degrades to pass-through after cross-dimension jump with unresolved entity', async () => {
+test('deposit pickup can start after a cross-dimension jump with an unresolved entity', async () => {
   // 复现线上 bug：bot 坐标跳到玩家维度（>50 格），players 引用失效，
   // 实体表也没有该玩家（spawn 关联完全丢失）。宽限窗结束后应降级放行。
   const bot = makeBot({
@@ -150,9 +150,49 @@ test('waitForPlayerNearby degrades to pass-through after cross-dimension jump wi
     },
     configurable: true
   })
-  const ok = await service.waitForPlayerNearby('MoMortis1917', 4000, 8)
+  const ok = await service.waitForPlayerNearby('MoMortis1917', 4000, 8, { allowUnverifiedArrival: true })
   assert.equal(ok, true)
 }, { timeout: 15000 })
+
+test('withdraw teleport accepts a verified player that appears after the old grace window', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 })
+  const uuid = 'de805380-e967-4541-8492-e164f0ec2961'
+  const bot = makeBot({ players: { Damomo1: { uuid, entity: null } } })
+  const service = makeService(bot)
+  service.config.timing.teleportRequestTimeoutMs = 6000
+  const commands = []
+  bot.chat = command => commands.push(command)
+  let finished = false
+  const arrival = service.teleportToPlayer('Damomo1').finally(() => { finished = true })
+  bot.entity.position = new Vec3(93000, 91, 88000)
+  bot.entities.set(99, {
+    ...makeEntity(bot.entity.position.offset(1, 0, 0), 'Damomo1'),
+    uuid: '22222222-3333-4444-8555-666666666666'
+  })
+  for (let elapsed = 250; elapsed < 8750; elapsed += 250) {
+    t.mock.timers.tick(250)
+    await Promise.resolve()
+  }
+  assert.equal(finished, false, 'only the matching UUID can release the withdrawal')
+  assert.deepEqual(commands, ['/tsl tpa Damomo1'])
+  bot.entities.set(101, { ...makeEntity(bot.entity.position.offset(1, 0, 0), 'Damomo1'), uuid })
+  t.mock.timers.tick(250)
+  assert.equal(await arrival, true)
+  assert.deepEqual(commands, ['/tsl tpa Damomo1'])
+})
+
+test('withdraw teleport returns false when movement is observed but the target cannot be verified', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 })
+  const bot = makeBot()
+  const service = makeService(bot)
+  const arrival = service.teleportToPlayer('Ghost')
+  bot.entity.position = new Vec3(93000, 91, 88000)
+  for (let elapsed = 250; elapsed <= 10250; elapsed += 250) {
+    t.mock.timers.tick(250)
+    await Promise.resolve()
+  }
+  assert.equal(await arrival, false)
+})
 
 test('teleportToPlayer times out cleanly and logs entity state when player never accepts', async () => {
   const bot = makeBot({

@@ -82,6 +82,44 @@ test('a same-name entity with a conflicting UUID is rejected even through a dire
   assert.equal(resolvePlayerEntity(bot, 'K1nse_').entity, null)
 })
 
+test('arrival and aiming resolve a known online account whose Tab UUID was replaced', async () => {
+  const { bot } = fixture()
+  const username = 'Damomo1'
+  const accountUuid = 'de805380-e967-4541-8492-e164f0ec2961'
+  const tabUuid = 'fa714e5d-af5f-3a06-b33b-aecf731fc04f'
+  const player = entity(accountUuid, { username })
+  const fake = entity(tabUuid, { id: 21, username })
+  profile(bot, tabUuid, username)
+  bot.players[username] = { uuid: tabUuid, entity: player }
+  bot.entities = { 20: player, 21: fake }
+  bot.lookAt = async target => assert.deepEqual(target, player.position)
+  bot.blockAt = () => ({ name: 'air' })
+  const db = { getPlayerByUsername: name => name.toLowerCase() === 'damomo1' ? { uuid: accountUuid } : null }
+  const service = Object.assign(Object.create(CloudStoreService.prototype), { bot, db, config: DEFAULT_CONFIG })
+  const warehouse = Object.assign(Object.create(Warehouse.prototype), { bot, db, config: DEFAULT_CONFIG, debug () {} })
+
+  assert.equal(resolvePlayerEntity(bot, username).entity, null)
+  assert.deepEqual(service.resolvePlayerEntity(username), { entity: player, source: 'account-uuid' })
+  assert.equal(await service.waitForPlayerNearby(username, 500, 8), true)
+  await warehouse.lookAtPlayer(username)
+
+  bot.entities = { 21: fake }
+  assert.equal(service.resolvePlayerEntity(username).entity, null)
+  assert.equal(warehouse.resolvePlayerEntity(username), null)
+  bot.entities[20] = entity(accountUuid, { username: 'Renamed' })
+  assert.equal(service.resolvePlayerEntity(username).entity, null)
+})
+
+test('a distinct current online profile takes precedence over an older stored account', () => {
+  const { bot } = fixture()
+  const tabUuid = yuiMorphUuid(OTHER, 'K1nse_')
+  bot.players.K1nse_ = { uuid: tabUuid }
+  profile(bot, OWNER, 'K1nse_', { listed: true })
+  bot.entities[20] = entity(OWNER)
+  bot.entities[21] = entity(OTHER, { id: 21 })
+  assert.deepEqual(resolvePlayerEntity(bot, 'K1nse_', () => OTHER), { entity: bot.entities[20], source: 'uuid' })
+})
+
 test('respawn and reused entity IDs are resolved afresh by UUID', () => {
   const { bot } = fixture()
   const old = entity()

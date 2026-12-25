@@ -2498,7 +2498,7 @@ class CloudStoreService {
       }
       if (!alreadyAtPlayer) {
         if (this.active) this.active.phase = 'deposit_teleport_to_player'
-        const teleported = await this.teleportToPlayer(username)
+        const teleported = await this.teleportToPlayer(username, { allowUnverifiedArrival: true })
         traceEvent(trace, 'delivery', 'teleport_to_player', {
           target: username,
           ok: Boolean(teleported)
@@ -3253,15 +3253,15 @@ class CloudStoreService {
           const partial = this.mergeItems(allDeducted)
           if (partial.length) {
             if (deliveryToOther) {
-              msgTarget(`${username} 给你的部分物品已送达：${this.formatWithdrawSummary(partial)}。剩余取货因未接受传送请求已取消。`)
-              msgActor(`给 ${deliveryTarget} 的部分物品已送达：${this.formatWithdrawSummary(partial)}。剩余取货因对方未接受传送请求已取消。`)
+              msgTarget(`${username} 给你的部分物品已送达：${this.formatWithdrawSummary(partial)}。剩余取货因未能确认交货目标已取消。`)
+              msgActor(`给 ${deliveryTarget} 的部分物品已送达：${this.formatWithdrawSummary(partial)}。剩余取货因未能确认交货目标已取消。`)
             } else {
-              this.msg(username, `${this.ownerActionPrefix(storageOwner)}已分批取出部分物品：${this.formatWithdrawSummary(partial)}。剩余取货因未接受传送请求已取消。`)
+              this.msg(username, `${this.ownerActionPrefix(storageOwner)}已分批取出部分物品：${this.formatWithdrawSummary(partial)}。剩余取货因未能确认交货目标已取消。`)
             }
           } else if (deliveryToOther) {
             msgActor(deliveryMode === 'repair'
-              ? `给 ${deliveryTarget} 修装备已取消：对方未接受传送请求。`
-              : `给 ${deliveryTarget} 的取货已取消：对方未接受传送请求。`)
+              ? `给 ${deliveryTarget} 修装备已取消：未能确认对方的玩家实体。`
+              : `给 ${deliveryTarget} 的取货已取消：未能确认对方的玩家实体。`)
           }
           this.db.clearRecoveryTask(this.botId)
           aborted = true
@@ -7039,7 +7039,7 @@ class CloudStoreService {
   // Shared resolver: verify the real session UUID or a YuiMorph-derived UUID.
   // No entity-id identity cache; source identifies the successful lookup path.
   resolvePlayerEntity (username) {
-    return resolveCurrentPlayerEntity(this.bot, username)
+    return resolveCurrentPlayerEntity(this.bot, username, name => this.db?.getPlayerByUsername?.(name)?.uuid)
   }
 
   getPlayer (username) {
@@ -7238,7 +7238,7 @@ class CloudStoreService {
     // 会把机器人传送到不合适的时机。超时即补发撤回；插件可能已过期/语法不通用
     // 导致撤回静默失败，故下方提示仍保留兜底告诫。
     this.bot.chat((this.config.commands.tpacancel || '/tsl tpa cancel {player}').replace('{player}', username))
-    this.msg(username, `${timeoutMs / 1000}秒内没有检测到你在附近，本次操作已取消，传送请求已撤回。若之后仍看到该请求，请不要再接受。`)
+    this.msg(username, '等待超时，未能确认你的玩家实体。本次操作已取消，传送请求已撤回。若之后仍看到该请求，请不要再接受。')
     return false
   }
 
@@ -7260,23 +7260,18 @@ class CloudStoreService {
     return false
   }
 
-  // 等玩家出现在传送检测半径内。三条判定路径：
-  //   1. 玩家实体距离 ≤ radius —— 常规同维度传送；
-  //   2. 跨维度传送已生效（bot 自身坐标大幅跳变）后，players 引用可能失效：
-  //      此时用实体表兜底解析并重试一段时间（宽限窗口）；
-  //   3. 宽限窗结束时实体表仍无该玩家，但 bot 明确已传送到别处
-  //      （跳变 > 50 格且自身区块已就绪）——按"传送已生效但实体未知"降级放行。
-  //      放行是安全的：后续 lookAtPlayer/dropItemsToPlayer 同样用兜底解析器，
-  //      解析不到会显式报错，不会丢歪。
+  // 丢物前必须确认目标实体在附近。长距离跳变后至少等 10 秒，
+  // 给晚到的实体资料留时间。只有无需瞄准的主动存货允许提前进入拾取流程。
   async waitForPlayerNearby (username, timeoutMs, radius, options = {}) {
     const startedAt = Date.now()
+    let deadline = startedAt + timeoutMs
     const startPos = this.bot.entity?.position?.clone()
     let movedLogged = false
     let teleportJumped = false
     const graceMs = 5000
     let graceLogged = false
 
-    while (Date.now() - startedAt < timeoutMs) {
+    while (Date.now() < deadline) {
       if (!options.ignoreCancellation && this.isActiveCancelled()) return false
 
       const botPos = this.bot.entity?.position
@@ -7298,17 +7293,17 @@ class CloudStoreService {
         }
       }
 
-      // 传送已生效的信号：bot 自身坐标相对发出 tpa 时大幅跳变。
-      // 说明玩家已接受传送（tpa 只会把 bot 传过去），此时玩家实体
-      // 引用失效是跨维度重置的已知模式，不该死磕 8 格判定。
       if (!teleportJumped && startPos && botPos && botPos.distanceTo(startPos) > 50) {
         teleportJumped = true
-        console.log(`[teleport] bot jumped ${Math.round(botPos.distanceTo(startPos))} blocks while waiting for ${username}: teleport accepted, player entity may be detached (cross-dimension). Grace window ${graceMs}ms starts.`)
+        if (!options.allowUnverifiedArrival) deadline = Math.max(deadline, Date.now() + 10000)
+        traceEvent(options.trace, 'tpa_arrival', 'tpa_position_jump', {
+          batchId: options.batchId, target: username, remainingMs: deadline - Date.now()
+        })
       }
-      if (teleportJumped && !graceLogged) {
+      if (teleportJumped && options.allowUnverifiedArrival && !graceLogged) {
         graceLogged = true
         // 宽限窗：给 spawn/respawn 包时间到达，期间每轮继续尝试上面的实体判定
-        const graceDeadline = Math.min(Date.now() + graceMs, startedAt + timeoutMs)
+        const graceDeadline = Math.min(Date.now() + graceMs, deadline)
         while (Date.now() < graceDeadline) {
           if (!options.ignoreCancellation && this.isActiveCancelled()) return false
           const graceResolved = this.resolvePlayerEntity(username)
@@ -7322,12 +7317,9 @@ class CloudStoreService {
           }
           await sleep(250)
         }
-        // 宽限窗结束：实体表仍找不到该玩家。bot 确实传送了（tpa 不会失败成
-        // "bot 坐标跳到别处"），此时大概率站在玩家身边只是实体未关联。
-        // 自身区块就绪即降级放行；不就绪再等到主循环超时。
         const botReady = Boolean(this.bot.entity?.position && this.bot.world?.getColumnAt?.(this.bot.entity.position))
         if (botReady) {
-          console.log(`[teleport] player entity for ${username} unresolved after grace window; teleport was accepted, passing through (drop will fail loudly if aim fails).`)
+          console.log(`[teleport] player entity for ${username} unresolved after grace window; starting deposit pickup.`)
           return true
         }
       }
@@ -7335,6 +7327,9 @@ class CloudStoreService {
       await sleep(250)
     }
 
+    traceEvent(options.trace, 'tpa_arrival', 'tpa_target_unconfirmed', {
+      batchId: options.batchId, target: username, positionJumped: teleportJumped
+    })
     return false
   }
 

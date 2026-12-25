@@ -299,7 +299,7 @@ test('self-withdraw sends only one final result', async () => {
   assert.equal(fixture.sent.filter(message => message.includes('取货已送达')).length, 0)
 })
 
-test('actor is told when recipient does not accept the teleport request', async () => {
+test('actor is told when the recipient cannot be confirmed after the teleport request', async () => {
   const fixture = createFixture([10])
   const owner = { uuid: 'vault-1', username: 'Vault', scope: 'custom', vaultName: '测试仓库' }
   fixture.setTeleportResult(false)
@@ -310,7 +310,7 @@ test('actor is told when recipient does not accept the teleport request', async 
     amount: 10
   }], 'Bob')
 
-  assert.ok(fixture.sent.includes('/msg Alice 给 Bob 的取货已取消：对方未接受传送请求。'))
+  assert.ok(fixture.sent.includes('/msg Alice 给 Bob 的取货已取消：未能确认对方的玩家实体。'))
 })
 
 test('actor and recipient are both told when requested inventory is unavailable', async () => {

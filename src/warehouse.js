@@ -7443,7 +7443,7 @@ class Warehouse {
 
   // Use the same UUID identity checks for aiming as for arrival detection.
   resolvePlayerEntity (username) {
-    return resolveCurrentPlayerEntity(this.bot, username).entity
+    return resolveCurrentPlayerEntity(this.bot, username, name => this.db?.getPlayerByUsername?.(name)?.uuid).entity
   }
 
   async equipItemInHand (item) {

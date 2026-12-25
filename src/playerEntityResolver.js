@@ -79,7 +79,7 @@ function installPlayerIdentityTracker (bot) {
   return dispose
 }
 
-function resolvePlayerEntity (bot, username) {
+function resolvePlayerEntity (bot, username, getKnownAccountUuid) {
   const name = String(username || '')
   const missing = { entity: null, source: '' }
   if (!name) return missing
@@ -96,8 +96,22 @@ function resolvePlayerEntity (bot, username) {
   // YuiMorph advertises virtual player profiles as unlisted. Keep these out of
   // real identity selection, including when their names shadow real players.
   const realProfiles = [...profiles].filter(([, profile]) => profile.name.toLowerCase() === lower && profile.listed !== false)
-  if (realProfiles.length > 1) return missing
   const tabUuid = normalizeUuid(tab?.uuid)
+  // A name-based Tab entry can point at a v3 disguise while the real player
+  // is already spawned. Accept a known online account only on a live UUID
+  // match, and leave a conflicting online profile to the regular resolver.
+  if (tabUuid?.[14] === '3') {
+    const accountUuid = normalizeUuid(getKnownAccountUuid?.(name))
+    if (accountUuid?.[14] === '4' && realProfiles.every(([uuid]) => uuid[14] === '3' || uuid === accountUuid)) {
+      const matches = live.filter(entity => normalizeUuid(entity.uuid) === accountUuid)
+      if (matches.length > 1) return missing
+      const accountEntity = matches[0]
+      if (typeof accountEntity?.username === 'string' && accountEntity.username.toLowerCase() === lower) {
+        return { entity: accountEntity, source: 'account-uuid' }
+      }
+    }
+  }
+  if (realProfiles.length > 1) return missing
   const trackedTab = profiles.get(tabUuid)
   const expected = realProfiles[0]?.[0] || (tabUuid &&
     (!profiles.size || (trackedTab && trackedTab.listed !== false)) ? tabUuid : null)
