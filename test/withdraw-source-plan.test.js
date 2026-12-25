@@ -299,6 +299,29 @@ test('pinned quantity guard returns all items then stops instead of reusing stal
   assert.equal(returned, 1)
 })
 
+test('a loose order spanning 89 barrels verifies every leg within the shared route budget', async () => {
+  const amount = 54373
+  const slots = Array.from({ length: 89 }, (_, i) => {
+    const count = i === 88 ? amount - 88 * 610 : 610
+    return Array.from({ length: Math.ceil(count / 64) }, (_, j) =>
+      slot('stone', 'barrel-' + i, i + 1, Math.min(64, count - 64 * j), j))
+  }).flat()
+  const boxes = [27, 22, 9, 6].flatMap((count, i) =>
+    Array.from({ length: count }, (_, j) => slot('full', 'boxes-' + i, 90 + i, 1, j)))
+  const data = fixture({
+    loose: [{ itemKey: 'stone', itemId: 'minecraft:stone', amount }],
+    boxes: [box('full', 1728, 64)],
+    slots: [...slots, ...boxes]
+  })
+  const plan = await runtime(data, [{ ...data.item, amount, looseOnly: true }])
+  assert.equal(plan.sourceSelection.covered, amount)
+  assert.equal(plan.sourceSelection.routeWorkUsed, 89)
+  const sources = plan.allocations.flatMap(item => item.sourcePlan.sources).sort((a, b) => a.routeIndex - b.routeIndex)
+  assert.equal(sources.length, 89)
+  assert.equal(sources.reduce((sum, source) => sum + source.amount, 0), amount)
+  assert.ok(sources.every((source, index) => source.chestId === 'barrel-' + index && source.approach.distance === 1))
+})
+
 test('directed route CPU budget also charges unknown legs across large selections', () => {
   const origin = { x: 0, y: 0, z: 0 }
   let resolved = 0

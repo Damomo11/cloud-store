@@ -6310,10 +6310,14 @@ class Warehouse {
         if (!selected && movementError && error?.approach?.reason === 'no_openable_stand' && !this.connectionAbortController.signal.aborted) throw movementError
         if (!selected || attempt >= 3 || error?.code?.startsWith('CUSHION_') || this.connectionAbortController.signal.aborted) throw error
         movementError = error
-        excluded.add(selected.position.toString())
+        // A stall en route says nothing about the tunnel's only opening
+        // station. Re-resolve it once after unsticking, from the new feet.
+        const retryStation = attempt === 1 && error.code === 'PATH_STALLED' && this.isCylinderMode() && !this.bot.vehicle
+        if (!retryStation) excluded.add(selected.position.toString())
         this.trace('move', 'container_approach_retry', {
           chest: this.describeChest(chest),
           target: selected.position,
+          retryStation,
           attempt,
           reason: error?.approach?.reason || error?.message || String(error)
         })
@@ -7023,7 +7027,9 @@ class Warehouse {
           return
         }
         if (Date.now() - lastProgressAt > noProgressMs) {
-          reject(new Error(`寻路卡住 ${label} at ${this.describePosition(current)}`))
+          const error = new Error(`寻路卡住 ${label} at ${this.describePosition(current)}`)
+          error.code = 'PATH_STALLED'
+          reject(error)
         }
       }, 500)
     })
