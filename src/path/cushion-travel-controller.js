@@ -157,6 +157,38 @@ class CushionTravelController {
     return this.diagnostics.describeCandidate(candidate)
   }
 
+  createDismountState () {
+    return {
+      cancelledReason: '',
+      cushionEntityIds: new Set(),
+      currentLease: null,
+      leases: new Map(),
+      sneakPrepared: false,
+      initialSneak: controlState(this.bot, 'sneak'),
+      wakeWaiters: new Set()
+    }
+  }
+
+  // A late mount can outlive a route, even after cushion travel is disabled.
+  // Only detach here. Never plan a hop or restore a held Shift before a task.
+  async standBeforeTask () {
+    if (this.active) throw cushionError('CUSHION_ROUTE_ALREADY_ACTIVE', 'cushion travel is already active for this bot')
+    const state = {
+      ...this.createDismountState(),
+      routeId: `${this.botId}:stand:${++this.routeSequence}`,
+      startedAt: this.now()
+    }
+    this.active = state
+    try {
+      await this.clearExistingCushion(state)
+      if (this.bot.vehicle) throw cushionError('CUSHION_DISMOUNT_FAILED', 'vehicle still attached before task')
+    } finally {
+      // clearExistingCushion releases the seat on success. On timeout keep
+      // the sticky lease so only this bot can retry on the next task.
+      if (this.active === state) this.active = null
+    }
+  }
+
   approach ({ target, maxHops = this.maxHops, arrivalRadius = 2, routeId = null } = {}) {
     return this.runApproach({ target, maxHops, arrivalRadius, routeId })
   }
@@ -237,22 +269,16 @@ class CushionTravelController {
 
     const state = {
       ...context,
-      cancelledReason: '',
+      ...this.createDismountState(),
       clicks: 0,
-      cushionEntityIds: new Set(),
-      currentLease: null,
       dimension,
       hops: 0,
-      leases: new Map(),
       pendingMount: null,
       radius: null,
-      sneakPrepared: false,
-      initialSneak: controlState(this.bot, 'sneak'),
       target: cleanTarget,
       unsettledMount: null,
       visited: new Set(),
-      leaseWaitAbort: new AbortController(),
-      wakeWaiters: new Set()
+      leaseWaitAbort: new AbortController()
     }
     this.active = state
     const radius = finiteRange(arrivalRadius, 2, 0, 6)
@@ -1217,11 +1243,10 @@ class CushionTravelController {
       if (timer) clearTimeout(timer)
       timer = null
       this.bot.off?.('dismount', onDismount)
-      state.wakeWaiters.delete(onCancel)
+      state.wakeWaiters.delete(onDismount)
       settle(value)
     }
-    const onDismount = () => finish('dismounted')
-    const onCancel = () => {
+    const onDismount = () => {
       if (!this.bot.vehicle) finish('dismounted')
     }
     const promise = new Promise(resolve => {
@@ -1231,7 +1256,7 @@ class CushionTravelController {
         return
       }
       this.bot.on?.('dismount', onDismount)
-      state.wakeWaiters.add(onCancel)
+      state.wakeWaiters.add(onDismount)
       timer = setTimeout(() => finish('timeout'), this.dismountTimeoutMs)
     })
     return {

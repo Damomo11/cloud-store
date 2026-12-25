@@ -11,6 +11,7 @@ const { planWithdrawSources, takeSourcePlan } = require('./withdrawSourcePlan')
 const { WITHDRAW_BACKPACK_SLOTS, distributeWithdrawBatches, parallelReceipt } = require('./parallelStorage')
 const { ServuxClient, getEarlyPayloadLog, buildRegisterPacket } = require('./servux')
 const { nearestEntitySnapshot } = require('./entityDiagnostics')
+const { normalizeCushionName } = require('./path/cushion-candidate-planner')
 // 每日任务（/daily 菜单查询+自动领取）与基础动作命令：与 bot 托管平台
 // （momo-bot-platform smart-runtime）同源移植，平台侧更新时同步维护。
 const { queryDailyTasks, formatDailyTask, whisperDailyTasks } = require('./dailyTasks')
@@ -1174,8 +1175,7 @@ class CloudStoreService {
     const bot = this.bot.username || this.botId
     const cushionRows = []
     for (const entity of Object.values(this.bot.entities || {})) {
-      const name = String(entity?.name || '').replace(/^minecraft:/, '').toLowerCase()
-      if (name !== 'cushion') continue
+      if (normalizeCushionName(entity?.name) !== 'cushion') continue
       const position = entity.position
       if (!position || !['x', 'y', 'z'].every(axis => Number.isFinite(Number(position[axis])))) continue
       const rawDistance = Math.hypot(
@@ -1914,6 +1914,17 @@ class CloudStoreService {
     const abortController = new AbortController()
     this.taskAbortController = abortController
     try {
+      // Recovery can move the bot before the actual task starts.
+      if (normalizeCushionName(this.bot?.vehicle?.name) === 'cushion') {
+        try {
+          await this.warehouse.ensureCushionTravel().standBeforeTask()
+        } catch (cause) {
+          const error = new Error('机器人未能从坐垫起身，任务未开始，请稍后重试。', { cause })
+          error.code = cause?.code || 'CUSHION_DISMOUNT_FAILED'
+          throw error
+        }
+        if (active.cancelled || active.dead || this.connectionInvalidated) throw new Error('机器人生命周期已变化，任务已取消。')
+      }
       const handoff = this.db.getPackingInventoryHandoff?.(this.botId)
       const pendingPacking = this.db.hasPendingPacking?.(this.botId) || this.taskPool?.hasInFlightPacking?.(this.botId)
       if (type !== 'packing' && type !== 'packing_recovery' && pendingPacking && handoff && this.db.getRecoveryTask?.(this.botId)) {
