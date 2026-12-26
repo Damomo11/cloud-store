@@ -1,28 +1,28 @@
 const fs = require('node:fs')
-const { randomUUID } = require('node:crypto')
 const path = require('node:path')
 
 const DEFAULT_CONFIG = {
-  bots: [],
   server: {
     host: '127.0.0.1',
     port: 25565,
-    username: '',
-    botName: 'NanKinz1',
-    auth: 'microsoft',
-    password: '',
-    profilesFolder: 'auth-cache',
+    mergeOfflineIdentities: false,
     version: '1.21.11',
     locale: 'zh_CN',
-    // 客户端视距（区块半径）。mineflayer 默认 'far'（12 区块 = 192 格），2026-12 起
-    // 收敛到 6（96 格）：4 只 bot 同进程共占 ~1.3GB，世界数据是大头；仓库常驻范围
-    // ±15 格、盘点/合成扫描半径 ≤64 格，96 格加载半径已含余量，面积只剩 25%。
-    // 若同步/合成出现边缘区块未加载类症状，在 config 里调回 8 即可，无需改码。
+    // 客户端视距（区块半径）。如同步或合成时边缘区块未加载，可适当调大。
     viewDistance: 6
   },
   admins: [],
+  features: {
+    subscriptions: false,
+    referrals: false,
+    dailyTasks: false,
+    mods: false,
+    botPlatform: false
+  },
   momoOwner: '__momo__',
   web: {
+    title: '云仓库',
+    mods: [],
     enabled: true,
     host: '127.0.0.1',
     port: 8787,
@@ -32,27 +32,21 @@ const DEFAULT_CONFIG = {
     loginBlockMs: 600000,
     loginCodeTtlMs: 120000,
     sessionTtlMs: 2592000000,
-    botPlatformUrl: 'http://127.0.0.1:8788',
+    botPlatformUrl: '',
     botPlatformSsoSecretFile: 'data/bot-platform-sso.key',
     consoleLogLimit: 5000
   },
   storage: {
+    autoRegister: true,
     defaultQuotaSlots: 270,
     defaultCustomWarehouseQuotaSlots: 270,
     maxCustomWarehousesPerPlayer: 3
   },
   commands: {
-    home: '/home ck',
-    // 2026-12 服务器 tpa 插件改版：请求与取消同一套 /tsl tpa 语法族（取消
-    // 语法已实测抓包为 /tsl tpa cancel <目标>）。旧部署可在 config 覆盖回
-    // /tpa {player}。
-    tpa: '/tsl tpa {player}',
+    home: '/home',
+    tpa: '/tpa {player}',
     tpaccept: '/tpaccept {player}',
-    // 传送请求 15 秒超时后主动撤回：不撤回的话玩家侧会一直挂着过期请求，
-    // 手滑接受会把机器人传送到不合适的时机（比如正跑着别人的单）。
-    // 默认语法跟随服务端插件（/tsl tpa cancel <目标>，2026-12 tpa 消息改版后
-    // 服务器自己下发的「取消请求」按钮指令），插件不同可在 config 覆盖。
-    tpacancel: '/tsl tpa cancel {player}',
+    tpacancel: '/tpacancel',
     msg: '/msg {player} {message}',
     publicFallback: false
   },
@@ -84,6 +78,7 @@ const DEFAULT_CONFIG = {
     openContainerTimeoutsMs: [2000, 4000, 8000],
     inventoryUpdateTimeoutMs: 2000,
     pathTimeoutMs: 15000,
+    pathProbeBudgetMs: 40,
     pathNoProgressMs: 4000,
     commandDedupeMs: 1500,
     publicCommandDedupeMs: 10000,
@@ -98,10 +93,8 @@ const DEFAULT_CONFIG = {
     // perTickPackets：每游戏刻（50ms）最多发几个查询包；maxInFlight：在途（已发
     // 未回）请求上限，达到就暂停发包等回包；requestTimeoutMs：单包等待上限。
     servux: {
-      enabled: true,
+      enabled: false,
       handshakeTimeoutMs: 5000,
-      // 实测通道吞吐 ~600 个/秒、基线往返 52ms（2026-11 线上测速 2000/2000 零失败），
-      // 每刻 20 个（400/秒）仍有充足余量
       perTickPackets: 20,
       maxInFlight: 1000,
       requestTimeoutMs: 5000
@@ -115,7 +108,7 @@ const DEFAULT_CONFIG = {
   },
   travel: {
     cushion: {
-      enabled: true,
+      enabled: false,
       leaseTtlMs: 5000,
       clickIntervalMs: 50,
       mountTimeoutMs: 1500,
@@ -131,27 +124,27 @@ const DEFAULT_CONFIG = {
       interactionRange: 5.2
     }
   },
-  debug: true,
-  debugChat: true,
+  debug: false,
+  debugChat: false,
   debugRawChat: false,
   traceLog: {
+    enabled: false,
     // 取货链路日志（logs/withdraw-trace-日期.jsonl）：记录取什么、定位到哪个木桶、
     // 打开后内容、拆盒过程、取出数量、放回结果和每个决策；排查取货失败时把日志发回即可。
-    enabled: true,
     directory: 'logs',
     retentionDays: 14,
     runtimeIntervalMs: 5000
   },
   resourcePack: {
-    autoAccept: true
+    autoAccept: false,
+    loadLanguage: false
   },
   warehouse: {
     // Whether withdrawals may extract loose items from quick/openable shulker boxes.
     // Individual warehouses can override this setting in the admin panel.
-    quickShulkerExtractionEnabled: true,
+    quickShulkerExtractionEnabled: false,
     layoutMode: 'normal',
-    // 默认同步距离 16→30（2026-11-17 所有者拍板）：扩大默认盘点覆盖半径，
-    // 给箱子视图不稳时的边缘覆盖留冗余；上限 maxSyncRadius=64 内。
+    // 默认扫描半径，最大值由 maxSyncRadius 限定。
     defaultSyncRadius: 30,
     pickupRadius: 2,
     homeSkipRadius: 8,
@@ -175,7 +168,6 @@ const DEFAULT_CONFIG = {
     file: 'data/zh_cn.json'
   },
   aliases: {},
-  // Synthesis (ported from olela bot, 2026-11-02).
   craft: {
     // Master switch for the ported crafting feature.
     enabled: true,
@@ -247,148 +239,92 @@ function stripJsonComments (text) {
   return result
 }
 
-// servux 参数曾以旧默认值自动补写进线上 config.json；新默认值上线后自动升级，
-// 只迁移「恰好等于旧默认值」的字段，用户手动改成其他值的保留不动。
-const STALE_SERVUX_DEFAULTS = [
-  ['perTickPackets', 4, 20],
-  ['maxInFlight', 100, 1000]
-]
-
-function upgradeStaleServuxDefaults (config) {
-  const upgrades = []
-  const servux = config?.timing?.servux
-  if (!servux || typeof servux !== 'object') return upgrades
-  for (const [key, oldValue, newValue] of STALE_SERVUX_DEFAULTS) {
-    if (servux[key] === oldValue) {
-      servux[key] = newValue
-      upgrades.push(`timing.servux.${key}: ${oldValue} → ${newValue}`)
-    }
-  }
-  return upgrades
-}
-
-function normalizeConfig (config) {
-  if (config?.server && config.server.auth !== 'microsoft') {
-    console.warn('[config] only Microsoft OAuth2 is supported; auth has been set to microsoft in memory')
-    config.server.auth = 'microsoft'
-  }
-  if (config?.web && typeof config.web.dashboardUrl === 'string' && !config.web.dashboardUrl.trim()) {
-    delete config.web.dashboardUrl
-  }
-  upgradeStaleServuxDefaults(config)
-  return config
-}
-
 function isPlainObject (value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }
 
-function cloneConfigValue (value) {
-  if (Array.isArray(value)) return value.map(cloneConfigValue)
-  if (isPlainObject(value)) {
-    const result = {}
-    for (const [key, child] of Object.entries(value)) result[key] = cloneConfigValue(child)
-    return result
-  }
-  return value
-}
-
+// Only fill missing fields in memory. A partial file remains a partial file,
+// including comments, explicit false/0 values and administrator overrides.
 function applyMissingDefaults (target, defaults, prefix = '') {
-  const added = []
-  if (!isPlainObject(target)) return added
-
   for (const [key, value] of Object.entries(defaults)) {
-    const fullKey = prefix ? `${prefix}.${key}` : key
-    if (!Object.prototype.hasOwnProperty.call(target, key)) {
-      target[key] = cloneConfigValue(value)
-      added.push(fullKey)
-      continue
-    }
-    if (isPlainObject(target[key]) && isPlainObject(value)) {
-      added.push(...applyMissingDefaults(target[key], value, fullKey))
-    }
-  }
-
-  return added
-}
-
-function backupPathForConfig (configPath) {
-  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+$/, '').replace('T', '-')
-  return `${configPath}.bak-${stamp}`
-}
-
-function formatConfigFile (config) {
-  return [
-    '// Runtime config. Auto-updated by cloud-store; existing values are preserved.',
-    '// Add web.dashboardUrl only when you need to show a public tunnel/proxy URL.',
-    `${JSON.stringify(config, null, 2)}\n`
-  ].join('\n')
-}
-
-// 检测文件文本里是否还留着旧默认值（normalizeConfig 已在内存中升级，此处只为
-// 触发文件写回持久化）。key 名全配置唯一，宽松匹配安全。
-function detectStaleServuxInText (text) {
-  const upgrades = []
-  for (const [key, oldValue, newValue] of STALE_SERVUX_DEFAULTS) {
-    if (new RegExp(`"${key}"\\s*:\\s*${oldValue}\\b`).test(text)) {
-      upgrades.push(`timing.servux.${key}: ${oldValue} → ${newValue}`)
+    const field = prefix + key
+    if (!Object.hasOwn(target, key)) {
+      target[key] = structuredClone(value)
+    } else if (isPlainObject(value)) {
+      if (!isPlainObject(target[key])) throw new Error(field + ' 必须是对象。')
+      applyMissingDefaults(target[key], value, field + '.')
+    } else if (Array.isArray(value) && !Array.isArray(target[key])) {
+      throw new Error(field + ' 必须是数组。')
+    } else if (typeof value === 'boolean' && typeof target[key] !== 'boolean') {
+      throw new Error(field + ' 必须为 true 或 false。')
     }
   }
-  return upgrades
-}
-
-function autoUpdateConfigFile (configPath, config, originalText) {
-  const staleUpgrades = detectStaleServuxInText(originalText)
-  const added = applyMissingDefaults(config, DEFAULT_CONFIG)
-  if (!added.length && !staleUpgrades.length) return { changed: false, added }
-
-  const backupPath = backupPathForConfig(configPath)
-  const mode = fs.statSync(configPath).mode & 0o777
-  fs.writeFileSync(backupPath, originalText, { mode, encoding: 'utf8' })
-  const tempPath = `${configPath}.${randomUUID()}.tmp`
-  try {
-    fs.writeFileSync(tempPath, formatConfigFile(config), { flag: 'wx', mode, encoding: 'utf8' })
-    fs.renameSync(tempPath, configPath)
-  } finally {
-    fs.rmSync(tempPath, { force: true })
-  }
-  if (staleUpgrades.length) {
-    console.log(`[config] upgraded stale servux defaults: ${staleUpgrades.join(', ')}`)
-  }
-  console.log(`[config] added missing config fields: ${added.join(', ')}`)
-  console.log(`[config] backup written to ${backupPath}`)
-  return { changed: true, added, backupPath }
+  return target
 }
 
 function parseConfigText (text, filePath = 'config.json') {
   try {
-    return normalizeConfig(JSON.parse(stripJsonComments(text)))
+    const config = JSON.parse(stripJsonComments(text.replace(/^\uFEFF/, '')))
+    if (!isPlainObject(config)) throw new Error('配置根节点必须是对象。')
+    return config
   } catch (error) {
-    throw new Error(`${filePath} 配置解析失败：${error.message}`)
+    throw new Error(filePath + ' 配置解析失败：' + error.message)
   }
 }
 
-function loadConfig (configPath = path.resolve(process.cwd(), 'config.json'), options = {}) {
-  if (!fs.existsSync(configPath)) {
-    throw new Error('找不到 config.json，请复制 config.example.json 后填写服务器配置。')
+function validateConfig (config) {
+  for (const section of ['server', 'web']) {
+    const { host, port } = config[section]
+    if (typeof host !== 'string' || !host.trim()) throw new Error(section + '.host 不能为空。')
+    if (!Number.isInteger(port) || port < (section === 'server' ? 1 : 0) || port > 65535) {
+      throw new Error(section + '.port 端口无效。')
+    }
   }
-  const text = fs.readFileSync(configPath, 'utf8')
-  const config = parseConfigText(text, configPath)
-  if (options.autoUpdate) autoUpdateConfigFile(configPath, config, text)
+  if (typeof config.server.version !== 'string' || !/^\d+\.\d+(?:\.\d+)?$/.test(config.server.version)) {
+    throw new Error('server.version 请填写 Minecraft Java 版版本号，例如 "1.21.11"。')
+  }
+  if (config.admins.some(name => typeof name !== 'string' || !name.trim())) throw new Error('admins 请填写游戏名数组。')
+  if (typeof config.web.title !== 'string' || !config.web.title.trim()) throw new Error('web.title 不能为空。')
+  if (!config.warehouse.chestBlockNames.length || config.warehouse.chestBlockNames.some(name => typeof name !== 'string' || !name.trim())) {
+    throw new Error('warehouse.chestBlockNames 需要至少一种有效的容器名称。')
+  }
+  if (config.features.botPlatform && !/^https?:\/\//i.test(config.web.botPlatformUrl)) throw new Error('请配置 web.botPlatformUrl。')
+  for (const key of ['defaultQuotaSlots', 'defaultCustomWarehouseQuotaSlots', 'maxCustomWarehousesPerPlayer']) {
+    if (!Number.isSafeInteger(config.storage[key]) || config.storage[key] < 0) throw new Error('storage.' + key + ' 必须为非负整数。')
+  }
+  const local = config.commands.home === '' && config.commands.tpa === ''
+  if ((config.commands.home === '') !== (config.commands.tpa === '')) {
+    throw new Error('现场存取请将 commands.home 和 commands.tpa 同时设为空字符串。')
+  }
+  for (const key of ['home', 'tpa', 'tpaccept', 'tpacancel', 'msg']) {
+    if (local && (key === 'home' || key === 'tpa')) continue
+    const command = config.commands[key]
+    if (['tpaccept', 'tpacancel'].includes(key) && command === '') continue
+    if (typeof command !== 'string' || !command.startsWith('/') || /[\r\n]/.test(command)) throw new Error('commands.' + key + ' 必须是以 / 开头的单行命令。')
+    if (['tpa', 'tpaccept', 'msg'].includes(key) && !command.includes('{player}')) throw new Error('commands.' + key + ' 缺少 {player}。')
+    if (key === 'msg' && !command.includes('{message}')) throw new Error('commands.msg 缺少 {message}。')
+  }
+}
+
+function loadConfig (configPath = path.resolve('config.json'), { create = false } = {}) {
+  if (create && !fs.existsSync(configPath)) {
+    fs.copyFileSync(path.join(__dirname, '..', 'config.example.json'), configPath, fs.constants.COPYFILE_EXCL)
+    console.log('[config] 已生成 ' + configPath + '，请确认服务器地址、版本和管理员。')
+  }
+  const config = parseConfigText(fs.readFileSync(configPath, 'utf8'), configPath)
+  const accountKeys = ['username', 'auth', 'password', 'profilesFolder', 'botName']
+  if ('bots' in config || accountKeys.some(key => isPlainObject(config.server) && Object.hasOwn(config.server, key))) {
+    console.warn('[config] 已忽略配置中的 Bot 登录信息。若数据库尚无账号，请使用 npm run bots -- import 后移除旧字段。')
+    delete config.bots
+    if (isPlainObject(config.server)) for (const key of accountKeys) delete config.server[key]
+  }
+  applyMissingDefaults(config, DEFAULT_CONFIG)
+  validateConfig(config)
   return config
 }
 
-function loadOptionalConfig (configPath = path.resolve(process.cwd(), 'config.json'), fallback = {}) {
-  if (!fs.existsSync(configPath)) return fallback
-  return loadConfig(configPath, { autoUpdate: false })
+function loadOptionalConfig (configPath = path.resolve('config.json'), fallback = {}) {
+  return fs.existsSync(configPath) ? loadConfig(configPath) : fallback
 }
 
-module.exports = {
-  DEFAULT_CONFIG,
-  applyMissingDefaults,
-  autoUpdateConfigFile,
-  loadConfig,
-  loadOptionalConfig,
-  parseConfigText,
-  stripJsonComments
-}
+module.exports = { DEFAULT_CONFIG, loadConfig, loadOptionalConfig, parseConfigText, stripJsonComments }

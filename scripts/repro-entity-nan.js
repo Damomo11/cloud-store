@@ -25,7 +25,7 @@ const bot = {
   entities: {},
   players: {},
   uuidToUsername: {},
-  username: 'NanKinz1',
+  username: 'WarehouseBot',
   entity: null,
   player: null,
   vehicle: null,

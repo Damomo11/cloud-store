@@ -2,25 +2,17 @@ const { installPlayerIdentityTracker } = require('./playerEntityResolver')
 const { installVehicleDismountCompat } = require('./vehicleDismountCompat')
 const fs = require('node:fs')
 const path = require('node:path')
-const crypto = require('node:crypto')
-// via 模块：26.3 伪版本注入（mod 式自动生效，不需要 config 开关）。
-// 必须先于 mineflayer 的 require——mineflayer/lib/loader.js 加载时解构版本表，晚了放行不进去。
-// 注入成功后强制以 26.3（协议号 777）连接；注入失败时连接和初始物品目录都回退 1.21.11，
-// 并跳过 26.3 专用运行钩子。
+const { loadConfig } = require('./config')
+const config = loadConfig(path.resolve('config.json'), { create: true })
+// Via modifies the protocol tables at require time. Keep native versions untouched.
 const { applyRuntimeCatalogVersion, resolveViaRuntime } = require('./via/runtime-mode')
+if (config.server.version === '26.3') require('./via').activate()
+const viaRuntime = resolveViaRuntime({ configuredVersion: config.server.version })
 const { installInventorySync, installRepairSync } = require('./via/sync-compat')
-let viaReady = false
-try {
-  require('./via').activate()
-  viaReady = true
-  console.log('[via] 26.3 伪版本已注入，连接版本将使用 26.3')
-} catch (error) {
-  console.log('[via] 注入失败，回退 1.21.11 直连：', error.message)
-}
 const mineflayer = require('mineflayer')
 const nbt = require('prismarine-nbt')
 const { pathfinder } = require('mineflayer-pathfinder')
-const { loadConfig } = require('./config')
+const { createManagedAccount, botLoginOptions } = require('./botAccounts')
 const StoreDb = require('./db')
 const ItemCatalog = require('./itemCatalog')
 const Warehouse = require('./warehouse')
@@ -39,7 +31,6 @@ const {
 const { installFatalProtocolPacketCapture, isFatalProtocolReadError, releaseBotConnection, terminateBotTransport } = require('./botConnection')
 const { installClientTickEndPatch } = require('./tickEndPatch')
 const { installPlayerLoadedReport } = require('./playerLoaded')
-const { installAutoWelcome } = require('./autoWelcome')
 const { logLocalError } = require('./localErrorLog')
 const { configureTraceLog } = require('./traceLog')
 const { installConsoleLogBuffer } = require('./consoleLogBuffer')
@@ -52,22 +43,15 @@ function createBot (config, onMsaCode) {
   const options = {
     host: config.server.host,
     port: config.server.port,
-    username: config.server.username,
-    auth: 'microsoft',
+    ...botLoginOptions(config.server, onMsaCode),
     version: runtime.connectionVersion,
     locale: config.server.locale || 'zh_CN',
-    disableChatSigning: true,
+    disableChatSigning: config.server.auth === 'offline',
     logErrors: false,
-    plugins: { warehouseInventorySync: installInventorySync },
-    onMsaCode
+    plugins: { warehouseInventorySync: installInventorySync }
   }
 
-  if (config.server.profilesFolder) {
-    options.profilesFolder = path.resolve(process.cwd(), config.server.profilesFolder)
-  }
-
-  // 2026-12 内存优化：显式收敛视距（mineflayer 默认 'far'=12 区块，4 只 bot 的
-  // 世界数据是进程内存大头）。96 格加载半径覆盖盘点/合成扫描半径 64，详见 config 注释。
+  // Limit loaded chunks per bot when sharing a process.
   if (Number(config.server.viewDistance) > 0) {
     options.viewDistance = Number(config.server.viewDistance)
   }
@@ -81,18 +65,7 @@ function createBot (config, onMsaCode) {
   }
 
   // 1.21.6+ 需在 configuration 阶段声明 servux 通道（详见 servux.js 注释）
-  hookEarlyChannelRegister(bot)
-
-  // 26.x（1.21.2+）机制：客户端要发 player_loaded 告诉服务器"加载完成"，
-  // 服务器收到后才开始推区块/坐标/keepalive。以前 1.21.11 直连靠服务器端
-  // Via 代发，现在直连 26.3 必须自己发，不然 30 秒 keepalive 超时被踢。
-  bot.once('login', () => {
-    try {
-      bot._client.write('player_loaded', {})
-    } catch {
-      // 版本没有这个包（< 1.21.2）就跳过
-    }
-  })
+  if (config.timing.servux.enabled) hookEarlyChannelRegister(bot)
 
   bot.loadPlugin(pathfinder)
   return bot
@@ -134,11 +107,6 @@ function isSocketDisconnectError (error) {
   return ['EPIPE', 'ECONNRESET', 'ETIMEDOUT', 'ECONNABORTED'].includes(error?.code)
 }
 
-const config = loadConfig(path.resolve(process.cwd(), 'config.json'), { autoUpdate: true })
-const viaRuntime = resolveViaRuntime({
-  viaReady,
-  configuredVersion: config.server.version
-})
 installConsoleLogBuffer({ limit: config.web?.consoleLogLimit })
 configureTraceLog(config.traceLog)
 // 每个进程只在第一只 bot 上线时检查，旧进程重连时不能认领新进程的完成提醒。
@@ -150,27 +118,14 @@ attachCatalog(catalog)
 // 当前生效的物品字典版本，在当前连接完成登录时更新。
 let currentCatalogVersion = viaRuntime.catalogVersion
 
-const configuredAccounts = (Array.isArray(config.bots) && config.bots.length ? config.bots : [config.server])
-  .map((account, index) => ({
-    username: String(account.username || '').trim(),
-    botName: String(account.botName || account.username || `bot-${index + 1}`).trim(),
-    profilesFolder: String(account.profilesFolder || `auth-cache/bot-${index + 1}`).trim()
-  }))
-  .filter(account => account.username)
-
-const existingAccounts = db.listBotAccounts()
-if (!existingAccounts.length) {
-  for (const account of configuredAccounts) {
-    db.createBotAccount({ id: crypto.randomUUID(), ...account, enabled: true })
-  }
-} else if (configuredAccounts.length) {
-  console.log('Bot accounts are loaded from the database; config.json server/bots are only used for first initialization.')
-}
-
 const accounts = db.listBotAccounts()
-if (!accounts.length) throw new Error('没有配置微软机器人账号，请在 config.json 的 server.username 或 bots[] 中填写账号。')
-console.log(`Configured ${accounts.length} Microsoft OAuth2 bot account(s)`)
-console.log(`Minecraft version: ${viaRuntime.connectionVersion}, catalog: ${viaRuntime.catalogVersion}, auth: microsoft`)
+if (!accounts.length && !config.web.enabled) {
+  console.error('暂无 Bot 且 Web 面板未启用，请先运行 npm run bots 添加账号。')
+  subscriptions.close()
+  db.close()
+  process.exit(1)
+}
+console.log(`Minecraft ${viaRuntime.connectionVersion} · ${accounts.length} 个 Bot 账号`)
 
 let shuttingDown = false
 let forceRestartScheduled = false
@@ -259,20 +214,9 @@ function listManagedAccounts () {
 }
 
 function addManagedAccount (input) {
-  const username = String(input.username || '').trim()
-  const botName = String(input.botName || '').trim()
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(username)) throw new Error('请输入有效的微软账号邮箱。')
-  if (!/^[A-Za-z0-9_-]{2,32}$/.test(botName)) throw new Error('Bot 标识只能包含字母、数字、下划线和连字符，长度 2-32。')
-  const id = crypto.randomUUID()
-  const account = db.createBotAccount({
-    id,
-    username,
-    botName,
-    profilesFolder: path.join('auth-cache', 'bots', id),
-    enabled: true
-  })
+  const account = createManagedAccount(db, input)
   const state = createBotState(account)
-  states.set(id, state)
+  states.set(account.id, state)
   launchBot(state)
   return account
 }
@@ -377,22 +321,18 @@ function launchBot (state) {
       expiresAt: Date.now() + (expiresIn * 1000)
     }
     state.status = 'auth_required'
-    console.log(`[oauth:${state.account.botName}] open ${state.deviceCode.verificationUri} and enter ${state.deviceCode.userCode}`)
+    process.stdout.write(`[oauth:${state.account.botName}] 打开 ${state.deviceCode.verificationUri} 输入 ${state.deviceCode.userCode}\n`)
   })
   state.bot = bot
   const protocolPacketCapture = installFatalProtocolPacketCapture(bot, {
     directory: path.resolve(process.cwd(), 'logs')
   })
-  const uninstallTickEndPatch = installClientTickEndPatch(bot)
-  installPlayerLoadedReport(bot)
-  // 自动欢迎：检测到服务器「点击发送欢迎消息」按钮（/tsl bindwelcome ...）即代发，
-  // 云仓库 bot 与智能 bot 一起服务新玩家。挂在 spawn 前的原始包上即可，
-  // 与 service.start 无关（start 里还监听高层 chat，两边职责不同）。
-  const uninstallAutoWelcome = installAutoWelcome(bot, {
-    onTrigger: (full) => {
-      console.log(`[auto-welcome:${state.account.botName}] ${full}`)
-    }
-  })
+  // tick_end and player_loaded do not exist on older vanilla servers.
+  let uninstallTickEndPatch
+  if (runtime.viaCompat || require('minecraft-data')(activeVersion).supportFeature('newPlayerInputPacket')) {
+    uninstallTickEndPatch = installClientTickEndPatch(bot)
+    installPlayerLoadedReport(bot)
+  }
   let loggedIn = false
   let spawned = false
   let lastDisconnectReason = ''
@@ -424,7 +364,7 @@ function launchBot (state) {
     // executor 的 catalog/registry/Item 一起切到协商版本，否则数字 id 跨字典
     // 错位（合成会拿旧字典的 id 查新 registry 的配方）。
     bot._craftingExecutor?.setCatalog?.(db.catalog)
-    console.log(`[via] warehouse/service 物品字典已切换到 ${negotiated}`)
+    console.log(`[catalog] warehouse/service 物品字典已切换到 ${negotiated}`)
   })
 
   // Synthesis (ported from olela bot): attach the crafting executor to this bot.
@@ -454,7 +394,7 @@ function launchBot (state) {
   // 服务器资源包语言提取：mineflayer 只回状态不真下载，自定义内容（dnt 系附魔等）
   // 的中文翻译客户端是从资源包 lang 文件里拿的。真下载解析出来补进当前字典，
   // 再用缓存的注册表包重导附魔翻译并刷新显示名。
-  watchPackLanguage(bot, {
+  if (config.resourcePack.loadLanguage) watchPackLanguage(bot, {
     onLang: (merged) => {
       const active = db.catalog || catalog
       const added = active.mergeLanguage(merged)
@@ -475,8 +415,10 @@ function launchBot (state) {
       return
     }
     if (!loggedIn) {
-      if (state.deviceCode && state.deviceCode.expiresAt > Date.now()) {
-        console.log(`[login:${state.account.botName}] 仍在等待 Microsoft OAuth 验证。打开 ${state.deviceCode.verificationUri} 输入 ${state.deviceCode.userCode}`)
+      if (state.account.auth === 'offline') {
+        console.log(`[login:${state.account.botName}] 正在等待离线服务器响应。`)
+      } else if (state.deviceCode && state.deviceCode.expiresAt > Date.now()) {
+        console.log(`[login:${state.account.botName}] 仍在等待 Microsoft OAuth 验证，请查看终端中的设备码。`)
       } else {
         console.log(`[login:${state.account.botName}] 仍在等待登录完成。如果首次登录，请查看是否出现 microsoft.com/link 验证码。`)
       }
@@ -618,7 +560,7 @@ function launchBot (state) {
       }
       return
     }
-    if (!spawned && isMicrosoftAuthRateLimitError(error)) {
+    if (state.account.auth === 'microsoft' && !spawned && isMicrosoftAuthRateLimitError(error)) {
       const retryDelay = microsoftAuthRetryDelayMs(state.reconnectAttempt, config.timing?.reconnectDelayMs)
       console.warn(`[auth:${state.account.botName}] Microsoft/Xbox login was rate limited; released the failed bot instance and will retry in ${retryDelay}ms`)
       clearInterval(loginWatchdog)
@@ -628,13 +570,13 @@ function launchBot (state) {
       }
       return
     }
-    if (!spawned && isMinecraftProfileAuthError(error)) {
+    if (state.account.auth === 'microsoft' && !spawned && isMinecraftProfileAuthError(error)) {
       let cleared = 0
       let cacheReset = false
       if (Date.now() - state.lastProfileAuthRecoveryAt >= 5 * 60 * 1000) {
         state.lastProfileAuthRecoveryAt = Date.now()
         cacheReset = true
-        const profilesFolder = path.resolve(process.cwd(), String(state.account.profilesFolder || config.server.profilesFolder || ''))
+        const profilesFolder = path.resolve(process.cwd(), String(state.account.profilesFolder))
         cleared = invalidateMinecraftAccessTokenCache(profilesFolder)
       }
       console.warn(`[auth:${state.account.botName}] profile token rejected; cleared ${cleared} Minecraft access-token cache file(s), released the failed bot instance and will retry`)
@@ -655,7 +597,6 @@ function launchBot (state) {
   bot.on('end', () => {
     clearInterval(loginWatchdog)
     uninstallTickEndPatch?.()
-    uninstallAutoWelcome?.()
     console.log(`[login:${state.account.botName}] Bot disconnected${lastDisconnectReason ? `: ${lastDisconnectReason}` : ''}`)
     if (!releaseBotConnection(state, bot, service, taskPool, 'connection ended', { terminate: false })) return
     state.status = state.desiredEnabled ? 'offline' : (state.removeAfterStop ? 'removed' : 'disabled')

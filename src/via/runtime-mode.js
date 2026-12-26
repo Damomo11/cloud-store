@@ -1,20 +1,18 @@
 'use strict'
 
 const VIA_VERSION = '26.3'
-const FALLBACK_VERSION = '1.21.11'
+const DEFAULT_VERSION = '1.21.11'
 
-function resolveViaRuntime ({ viaReady, configuredVersion }) {
-  if (viaReady) {
-    return {
-      connectionVersion: VIA_VERSION,
-      catalogVersion: configuredVersion || FALLBACK_VERSION,
-      viaCompat: true
-    }
+function resolveViaRuntime ({ configuredVersion = DEFAULT_VERSION }) {
+  const data = require('minecraft-data')
+  if (configuredVersion !== VIA_VERSION &&
+      (!data(configuredVersion) || data(configuredVersion).version.version > data(DEFAULT_VERSION).version.version)) {
+    throw new Error('不支持的 server.version：' + configuredVersion)
   }
   return {
-    connectionVersion: FALLBACK_VERSION,
-    catalogVersion: FALLBACK_VERSION,
-    viaCompat: false
+    connectionVersion: configuredVersion,
+    catalogVersion: configuredVersion,
+    viaCompat: configuredVersion === VIA_VERSION
   }
 }
 

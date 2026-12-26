@@ -440,7 +440,6 @@ msgActor(`账本有库存，但仓库木桶里找不到实物位置...`)
 ## 8. 提交方式
 
 - 仓库：`https://github.com/Damomo11/cloud-store`
-- 提交账号：`2147983380@qq.com` 对应的 GitHub 账号
 - 分支：从 `main` 切 `feat/teleport-aim-unlocated-search`
 - 提交信息建议：
 

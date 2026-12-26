@@ -710,11 +710,10 @@ test('non-admin public debug stays silent and leaves every bot unchanged', () =>
   assert.ok(group.fixtures.every(fixture => fixture.service.craftDebugEnabled === false))
 })
 
-test('formatted public system chat shares the same broadcast reply as messagestr events', () => {
+test('formatted public system chat produces one broadcast reply across the fleet', () => {
   const group = createBotGroup()
   const message = '『椰汁橙』Admin > !调试 合成日志 开'
   for (const fixture of group.fixtures) {
-    fixture.service.handleSystemChatPacket({ content: { text: message } })
     fixture.service.handleMessageString(message, 'system')
   }
   assert.ok(group.fixtures.every(fixture => fixture.service.craftDebugEnabled))
@@ -726,7 +725,6 @@ test('formatted private system chat affects only its recipient and dedupes whisp
   const group = createBotGroup()
   const message = '[Admin -> BotB] 调试 合成日志 开'
   for (const fixture of group.fixtures) {
-    fixture.service.handleSystemChatPacket({ content: { text: message } })
     fixture.service.handleMessageString(message, 'system')
   }
   group.fixtures[1].service.handleIncoming('Admin', '调试 合成日志 开', 'whisper', { channel: 'private' })

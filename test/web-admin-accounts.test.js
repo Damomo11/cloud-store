@@ -8,6 +8,8 @@ const { DEFAULT_CONFIG } = require('../src/config')
 
 async function fixture (t) {
   const config = structuredClone(DEFAULT_CONFIG)
+  config.features.subscriptions = true
+  config.features.referrals = true
   const store = new Store(':memory:', config)
   const sub = new Subscriptions(store, config, { disableNetworkTime: true })
   const web = new Web(store, config, () => null, null, sub)

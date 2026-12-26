@@ -1,4 +1,6 @@
 const { resolvePlayerEntity: resolveCurrentPlayerEntity } = require('./playerEntityResolver')
+const { parseChat, TPA_REQUEST } = require('./serverChat')
+const { DEFAULT_CONFIG } = require('./config')
 const path = require('node:path')
 const { clampInt, sanitizeChatText, sleep, sumBy, notchYawDeg, notchPitchDeg } = require('./utils')
 const { startTrace, traceEvent, traceSummary, traceStandalone, measureTracePhase, shortKey } = require('./traceLog')
@@ -12,13 +14,8 @@ const { WITHDRAW_BACKPACK_SLOTS, distributeWithdrawBatches, parallelReceipt } = 
 const { ServuxClient, getEarlyPayloadLog, buildRegisterPacket } = require('./servux')
 const { nearestEntitySnapshot } = require('./entityDiagnostics')
 const { normalizeCushionName } = require('./path/cushion-candidate-planner')
-// 每日任务（/daily 菜单查询+自动领取）与基础动作命令：与 bot 托管平台
-// （momo-bot-platform smart-runtime）同源移植，平台侧更新时同步维护。
+// Optional /daily menu integration, enabled by features.dailyTasks.
 const { queryDailyTasks, formatDailyTask, whisperDailyTasks } = require('./dailyTasks')
-// 「做任务」：读今天实际任务→跳过正常游玩→按配置步骤执行→重读领奖。
-// dailyQuest 与平台 smart-runtime/dailyQuest.js 字节同源（有测试守护），
-// 差异全部通过 options 注入：recipes（JSON 文件）、executeSteps（步骤
-// 执行器，走 botActions）、hasItem（物品判定，走 botActions.normalizeItemId）。
 const dailyQuest = require('./dailyQuest')
 const botActions = require('./botActions')
 
@@ -79,39 +76,6 @@ function craftSettlementNotice (result, catalog) {
   return `中断的合成已判失败，物品已核对并回仓。${result.diffRegistered ? '差异已登记库存异常，请在 Web 管理页复核。' : ''}`
 }
 
-// 服务器在 tpa 提示里附带的「点击即执行」按钮指令，藏在消息 JSON 的 extra 树里
-const RE_TSL_ACTION = /^\/tsl\s+(tpa|peek)\s+(accept|deny)\s+([A-Za-z0-9_-]+)$/
-
-// 递归捞出消息 JSON 里所有可点击执行的指令（1.20.2 及更早用 clickEvent.value，
-// 1.21.5+ 新组件格式用 click_event.command）
-function collectClickCommands (json, out = []) {
-  if (!json || typeof json !== 'object') return out
-  const click = json.clickEvent || json.click_event
-  if (click) {
-    const command = typeof click.command === 'string' ? click.command : click.value
-    const action = String(click.action || 'run_command')
-    if (typeof command === 'string' && (action === 'run_command' || action === 'runCommand')) {
-      out.push(command.trim())
-    }
-  }
-  const extra = json.extra || json.with
-  if (Array.isArray(extra)) extra.forEach(child => collectClickCommands(child, out))
-  return out
-}
-
-// 只认 /tsl <tpa|peek> <accept|deny> <令牌>：按钮命令来自服务器真实下发的
-// clickEvent，令牌对不上就执行不了，防止伪造聊天文本骗机器人跑别的指令
-function pickTslAction (commands, kind) {
-  const result = { accept: null, deny: null }
-  for (const command of commands || []) {
-    const match = RE_TSL_ACTION.exec(command)
-    if (!match || match[1] !== kind) continue
-    if (match[2] === 'accept') result.accept = command
-    else result.deny = command
-  }
-  return result
-}
-
 function compactCoordinate (value) {
   const compact = Number(Number(value).toFixed(3))
   return Object.is(compact, -0) ? 0 : compact
@@ -159,7 +123,7 @@ class CloudStoreService {
     this.emergencyRescueActive = false
     this.seenMessages = new Map()
     this.craftDebugEnabled = false
-    this.cushionMovementEnabled = config.travel?.cushion?.enabled !== false
+    this.cushionMovementEnabled = config.travel?.cushion?.enabled === true
     this.cushionTravelDebugEnabled = false
     this.craftDebugWriter = line => console.log(line)
     this.cushionDebugWriter = line => console.log(line)
@@ -237,26 +201,10 @@ class CloudStoreService {
   start () {
     this.db.claimLegacyRecoveryTask(this.botId)
     this.scheduleCraftAutoRecovery()
-    this.bot.on('chat', (username, message) => {
-      if (username === this.bot.username) return
-      this.handleIncoming(username, message, 'chat', { channel: 'public' })
-    })
-
-    this.bot.on('whisper', (username, message) => {
-      if (username === this.bot.username) return
-      this.handleIncoming(username, message, 'whisper', { channel: 'private' })
-    })
-
+    // Mineflayer derives chat and whisper from messagestr. Subscribing to
+    // those and the raw packet as well would execute a single /msg repeatedly.
     this.bot.on('messagestr', (message, position, originalMessage, sender) => {
-      this.handleMessageString(message, position, sender, originalMessage)
-    })
-
-    this.bot._client.on('player_chat', packet => {
-      this.handlePlayerChatPacket(packet)
-    })
-
-    this.bot._client.on('system_chat', packet => {
-      this.handleSystemChatPacket(packet)
+      this.handleMessageString(message, position, sender)
     })
 
     this.bot.on('death', () => {
@@ -631,38 +579,12 @@ class CloudStoreService {
     }
   }
 
-  handlePlayerChatPacket (packet) {
-    const username = this.usernameFromUuid(packet.senderUuid)
-    const message = packet.plainMessage || this.componentToText(packet.unsignedChatContent)
-    if (this.config.debugRawChat) {
-      console.log(`[packet:player_chat] uuid=${packet.senderUuid} username=${username || '?'} plain=${message}`)
-    }
-    if (!username || !message || this.isSelfUsername(username)) return
-    this.handleIncoming(username, message, 'packet:player_chat', { channel: 'public' })
-  }
-
-  handleSystemChatPacket (packet) {
-    const message = this.componentToText(packet.content)
-    if (this.config.debugRawChat && message) {
-      console.log(`[packet:system_chat] actionBar=${packet.isActionBar} text=${message}`)
-    }
-    if (!message) return
-    const whisper = this.parsePrivateMessage(message)
-    if (whisper) {
-      this.handleIncoming(whisper.username, whisper.message, 'packet:system_chat:private', { channel: 'private' })
-      return
-    }
-    const parsed = this.parseCustomCommandMessage(message, null)
-    if (!parsed) return
-    this.handleIncoming(parsed.username, parsed.command, 'packet:system_chat', { channel: 'public' })
-  }
-
   handleIncoming (username, message, source, context = {}) {
     if (this.isSelfUsername(username)) {
       if (this.config.debugRawChat) console.log(`[chat:${source}] ignored self message: ${username}: ${message}`)
       return
     }
-    if (this.config.debugRawChat) console.log(`[chat:${source}] ${username}: ${message}`)
+    if (this.config.debugRawChat) console.log(`[chat:${source}] ${username}: ${this.redactSensitiveText(message)}`)
 
     const commandMessage = this.normalizePrivateCommandText(message, source)
     const normalizedCommand = this.normalizeCommandText(commandMessage)
@@ -787,8 +709,8 @@ class CloudStoreService {
       actor: username,
       source,
       channel: context.channel || '',
-      rawMessage: String(message || ''),
-      command: normalizedCommand
+      rawMessage: this.redactSensitiveText(message),
+      command: this.redactSensitiveText(normalizedCommand)
     })
     const botGameCommand = this.isBotGameCommand(normalizedCommand)
     if (botGameCommand && this.isDuplicateCommand(username, normalizedCommand, source)) {
@@ -1289,170 +1211,45 @@ class CloudStoreService {
     return false
   }
 
-  handleMessageString (message, position, sender, originalMessage) {
+  handleMessageString (message, position, sender) {
+    if (position !== 'system' && position !== 'chat') return
+    const text = String(message || '').trim()
+    if (!text || /[\r\n]/.test(text)) return
     if (this.config.debugRawChat) {
-      const senderInfo = sender ? ` sender=${sender}` : ''
-      console.log(`[messagestr:${position}]${senderInfo} ${message}`)
+      console.log(`[messagestr:${position}] ${this.redactSensitiveText(text)}`)
     }
 
-    if (String(position || '').toLowerCase() === 'system' && this.subscriptions) {
-      const payment = this.subscriptions.handleSystemMessage(message, this.bot.username || this.config.server?.botName || this.botId,
-        (username, notice) => this.msg(username, notice))
-      if (payment.matched) return
-    }
-    if (this.handleTeleportRequestMessage(message, originalMessage)) return
-
-    const whisper = this.parsePrivateMessage(message)
-    if (whisper) {
-      this.handleIncoming(whisper.username, whisper.message, 'messagestr:private', { channel: 'private' })
-      return
-    }
-
-    const parsed = this.parseCustomCommandMessage(message, sender)
-    if (!parsed) return
-    this.handleIncoming(parsed.username, parsed.command, 'messagestr', { channel: 'public' })
-  }
-
-  parsePrivateMessage (message) {
-    const text = String(message || '').trim()
-    // 2026-12 起服务器私聊带 [私聊] 前缀（如 "[私聊] [A ➦ B] 正文"），
-    // 方括号格式不再从行首开始：改为在全文中查找，靠"收件人必须是本机"过滤公屏引用。
-    // "whispers/悄悄地对你说" 两种老格式只在行首匹配，避免误吞聊天里的引用文本。
-    const patterns = [
-      /\[([A-Za-z0-9_]{3,16})\s*[➥➦➤➜→>\-]+\s*([A-Za-z0-9_]{3,16})\]\s*(.+)$/,
-      /\[([A-Za-z0-9_]{3,16})\s*->\s*([A-Za-z0-9_]{3,16})\]\s*(.+)$/,
-      /^([A-Za-z0-9_]{3,16})\s+悄悄地对你说[:：]\s*(.+)$/,
-      /^([A-Za-z0-9_]{3,16})\s+whispers(?: to you)?[:：]?\s*(.+)$/i
-    ]
-
-    for (const pattern of patterns) {
-      const match = text.match(pattern)
-      if (!match) continue
-      if (match.length === 4) {
-        const [, from, to, body] = match
-        if (this.isSelfUsername(from)) return null
-        if (to !== this.bot.username) return null
-        return { username: from, message: this.normalizeCommandText(body) }
+    if (position === 'system' && !sender) {
+      if (this.config.features?.subscriptions && this.subscriptions) {
+        const payment = this.subscriptions.handleSystemMessage(text, this.bot.username || this.config.server?.botName || this.botId,
+          (username, notice) => this.msg(username, notice))
+        if (payment.matched) return
       }
-      const [, from, body] = match
-      if (this.isSelfUsername(from)) return null
-      return { username: from, message: this.normalizeCommandText(body) }
+      if (this.handleTeleportRequestMessage(text)) return
     }
 
-    return null
+    // Prefer the packet UUID and reject mismatching text. System messages from
+    // private-message plugins have no sender UUID, so require a live tab entry.
+    const senderName = this.usernameFromUuid(sender)
+    if (sender && !senderName) return
+    const parsed = parseChat(text, this.bot.username, senderName)
+    if (!parsed || (senderName && parsed.username !== senderName)) return
+    const { username, body, channel } = parsed
+    if (!this.bot.players[username]?.uuid || this.isSelfUsername(username)) return
+    this.handleIncoming(username, body, channel === 'private' ? 'messagestr:private' : 'messagestr', { channel })
   }
 
-  parseCustomCommandMessage (message, sender) {
-    if (this.isOutgoingPrivateMessage(message)) return null
-
-    const commandMatch = this.findCommandAtChatBodyStart(message)
-    if (!commandMatch) return null
-
-    const command = this.normalizeCommandText(commandMatch.command)
-    const beforeCommand = message.slice(0, commandMatch.index)
-    const username = this.extractUsername(beforeCommand, sender)
-    if (!username || this.isSelfUsername(username)) return null
-
-    const key = `${username}|${command}|${message}`
-    const now = Date.now()
-    if (now < (this.seenMessages.get(key) || 0)) return null
-    this.seenMessages.set(key, now + 1000)
-    this.pruneSeenMessages(now)
-
-    return { username, command }
-  }
-
-  handleTeleportRequestMessage (message, originalMessage) {
-    const text = String(message || '').trim()
-    // 服务器统一聊天前缀（「≡ TSL »」等）：取最后一个箭头之后的正文再匹配
-    const arrowIndex = Math.max(text.lastIndexOf('>'), text.lastIndexOf('»'))
-    const body = arrowIndex >= 0 ? text.slice(arrowIndex + 1).trim() : text
-    // 2026-12 改版后收件人文案为 "A 想传送到你身边（60 秒内有效）"，同时保留
-    // 旧文案 "请求传送到你的位置"，两种都只认管理员，按钮令牌逻辑不变。
-    const match = body.match(/^([A-Za-z0-9_]{3,16})\s+(?:想传送到你身边|请求传送到你的位置)/)
+  handleTeleportRequestMessage (message) {
+    const match = TPA_REQUEST.exec(message)
     if (!match) return false
-
     const username = match[1]
-    if (!this.isAdmin(username)) {
-      if (this.config.debugChat) console.log(`[tpa] ignored non-admin teleport request from ${username}`)
-      return true
+    const template = this.config.commands.tpaccept
+    // Do not run click events or a bare /tpaccept. Both could accept a
+    // different pending request while the bot is handling a delivery.
+    if (this.config.commands.tpa && template?.includes('{player}') && this.bot.players[username]?.uuid && this.isAdmin(username)) {
+      this.bot.chat(template.replaceAll('{player}', username))
     }
-
-    // 新版插件用令牌应答：accept 指令（/tsl tpa accept <令牌>）只从服务器消息
-    // 自带的点击按钮（clickEvent）里抠；正文匹配但消息里没有按钮 = 旧格式或
-    // 伪造文本，一律不理。
-    const { accept } = pickTslAction(collectClickCommands(originalMessage?.json || originalMessage), 'tpa')
-    if (!accept) {
-      if (this.config.debugChat) console.log(`[tpa] no /tsl tpa accept button on teleport request from ${username}`)
-      return true
-    }
-    if (this.config.debugChat) console.log(`[tpa] accepting admin teleport request via ${accept}`)
-    this.bot.chat(accept)
     return true
-  }
-
-  findCommandAtChatBodyStart (message) {
-    const text = String(message || '')
-    const commandPattern = /^\s*([!！][^\r\n]*)/
-
-    const direct = text.match(commandPattern)
-    if (direct) {
-      return {
-        command: direct[1],
-        index: direct.index + direct[0].indexOf(direct[1])
-      }
-    }
-
-    const arrowIndex = Math.max(text.lastIndexOf('>'), text.lastIndexOf('»'))
-    if (arrowIndex >= 0) {
-      const afterArrow = text.slice(arrowIndex + 1)
-      const match = afterArrow.match(commandPattern)
-      if (!match) return null
-      return {
-        command: match[1],
-        index: arrowIndex + 1 + match.index + match[0].indexOf(match[1])
-      }
-    }
-
-    const colonIndexes = [text.indexOf(':'), text.indexOf('：')].filter(index => index >= 0)
-    if (!colonIndexes.length) return null
-    const colonIndex = Math.min(...colonIndexes)
-    const afterColon = text.slice(colonIndex + 1)
-    const match = afterColon.match(commandPattern)
-    if (!match) return null
-    return {
-      command: match[1],
-      index: colonIndex + 1 + match.index + match[0].indexOf(match[1])
-    }
-  }
-
-  isOutgoingPrivateMessage (message) {
-    const text = String(message || '').trim()
-    const match = text.match(/^\[([A-Za-z0-9_]{3,16})\s*[➥➦➤➜→>\-]+\s*([A-Za-z0-9_]{3,16})\]/)
-    if (!match) return false
-    const [, from, to] = match
-    return this.isSelfUsername(from) || !this.isSelfUsername(to)
-  }
-
-  extractUsername (text, sender) {
-    if (sender) {
-      const player = Object.values(this.bot.players).find(entry => entry.uuid === sender)
-      if (player?.username) return player.username
-    }
-
-    const names = Object.keys(this.bot.players)
-      .filter(name => name !== this.bot.username)
-      .sort((a, b) => b.length - a.length)
-
-    for (const name of names) {
-      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-      if (new RegExp(`(^|[^A-Za-z0-9_])${escaped}([^A-Za-z0-9_]|$)`).test(text)) {
-        return name
-      }
-    }
-
-    const fallback = text.match(/([A-Za-z0-9_]{3,16})\s*[:：>»]?\s*$/)
-    return fallback?.[1] || null
   }
 
   usernameFromUuid (uuid) {
@@ -1462,34 +1259,6 @@ class CloudStoreService {
       if (String(player.uuid || '').toLowerCase() === normalized) return username
     }
     return null
-  }
-
-  componentToText (component) {
-    if (!component) return ''
-    if (typeof component === 'string') {
-      try {
-        return this.componentToText(JSON.parse(component))
-      } catch {
-        return component
-      }
-    }
-    if (Array.isArray(component)) return component.map(part => this.componentToText(part)).join('')
-    if (component.type && Object.prototype.hasOwnProperty.call(component, 'value')) {
-      return this.componentToText(component.value)
-    }
-    if (typeof component !== 'object') return String(component)
-
-    let text = ''
-    if (typeof component.text === 'string') text += component.text
-    if (component.text?.value) text += component.text.value
-    if (typeof component.translate === 'string') text += component.translate
-    if (component.translate?.value) text += component.translate.value
-
-    const extra = component.extra || component.with
-    if (Array.isArray(extra)) text += extra.map(part => this.componentToText(part)).join('')
-    if (extra?.value && Array.isArray(extra.value)) text += extra.value.map(part => this.componentToText(part)).join('')
-
-    return text
   }
 
   handleCommandError (username, error) {
@@ -1851,6 +1620,10 @@ class CloudStoreService {
         return true
       }
       const dropped = await this.dropWithdrawItemsToPlayer(username, held)
+      if (this.warehouse.localDelivery && this.totalAmount(dropped) < this.totalAmount(held)) {
+        this.msg(username, '未能完成现场交付，剩余物品仍在机器人背包中。')
+        return false
+      }
       this.msg(username, `急救完成：已丢出${this.formatDepositSummary(dropped.length ? dropped : held)}。`)
       return true
     } finally {
@@ -2389,6 +2162,7 @@ class CloudStoreService {
   }
 
   async storePlayerDeposit (owner, referralActorUuid) {
+    if (!this.config.features?.referrals) referralActorUuid = ''
     const pool = this.taskPool
     if (!pool || owner.uuid === this.config.momoOwner) {
       return this.warehouse.depositInventoryForOwner(owner.uuid, owner.username, { referralActorUuid })
@@ -2496,7 +2270,7 @@ class CloudStoreService {
       if (this.taskPool?.playerDeliveries) {
         releaseCollection = await this.taskPool.playerDeliveries.acquireShared(username.toLowerCase(), { signal: this.taskAbortSignal })
       }
-      if (!alreadyAtPlayer) {
+      if (!alreadyAtPlayer || this.warehouse.localDelivery) {
         if (this.active) this.active.phase = 'deposit_teleport_to_player'
         const teleported = await this.teleportToPlayer(username, { allowUnverifiedArrival: true })
         traceEvent(trace, 'delivery', 'teleport_to_player', {
@@ -2504,6 +2278,10 @@ class CloudStoreService {
           ok: Boolean(teleported)
         })
         if (!teleported) {
+          if (this.warehouse.localDelivery) {
+            logSession('cancelled', [], { phase: 'deposit_collecting', reason: 'player_not_at_warehouse' })
+            return { reason: '请在仓库机器人身边发起存入。' }
+          }
           await this.warehouse.waitForPickupSettle()
           const receivedAfterTimeout = this.catalog.aggregatePrismarineItems(this.bot.inventory.items())
           if (receivedAfterTimeout.length) {
@@ -2563,8 +2341,9 @@ class CloudStoreService {
         this.active.targetUsername = username
       }
       this.saveRecoveryTask('deposit', username, storageOwner, username, 'deposit_collecting')
-      const leaveDistance = Number(this.config.timing.depositLeaveDistance || 4)
-      this.msg(username, `开始收集物品，请在10秒内丢给我；你离开机器人超过${leaveDistance}格后会提前结束。`)
+      const leaveDistance = this.warehouse.localDelivery
+        ? this.warehouse.localDeliveryRadius : Number(this.config.timing.depositLeaveDistance || 4)
+      this.msg(username, `请在${this.config.timing.pickupWindowMs / 1000}秒内把物品丢到我脚下，离开${leaveDistance}格后会提前结束。`)
 
       const deadline = Date.now() + this.config.timing.pickupWindowMs
       if (this.active && options.requestId) {
@@ -2588,6 +2367,11 @@ class CloudStoreService {
         // 不如立即回去入库，玩家想继续存可以再叫一次。
         if (this.bot.inventory.emptySlotCount?.() === 0) {
           if (this.active) this.active.depositStopReason = 'inventory_full'
+          return true
+        }
+        if (this.warehouse.localDelivery) {
+          if (this.warehouse.isLocalPlayerNearby(username)) return false
+          if (this.active) this.active.depositStopReason = 'player_left'
           return true
         }
         const playerEntity = this.resolvePlayerEntity(username).entity
@@ -2761,6 +2545,10 @@ class CloudStoreService {
       this.msg(username, `格式示例：${storageOwner.scope === 'custom' ? `!${storageOwner.vaultName} 取 石英块64` : '!取 石英块64 石头128 红石块3'}`)
       return
     }
+    if (this.warehouse?.localDelivery && !this.warehouse.isLocalPlayerNearby(deliveryTarget)) {
+      this.msg(username, `请让 ${deliveryTarget} 站在仓库机器人 ${this.bot.username} 的 ${this.warehouse.localDeliveryRadius} 格内后再发起取货。`)
+      return { status: 'failed_no_withdraw', delivered: [], missing: [] }
+    }
 
     // 链路日志：从这一刻起，本次取货的每个动作/决策都写入 logs/withdraw-trace-日期.jsonl，
     // 出问题时把对应日期的文件和里面的 traceId 发回来即可逐环节排查。
@@ -2924,11 +2712,12 @@ class CloudStoreService {
       batchItems: batches.map(batch => batch.map(item => `${item.displayName || item.itemId}x${item.amount}${item.withdrawMode === 'shulker_extract' ? '(拆盒)' : ''}`))
     })
 
+    const deliveryHint = this.warehouse.localDelivery
+      ? `请跟随 ${this.bot.username}，保持在 ${this.warehouse.localDeliveryRadius} 格内。`
+      : `请${batches.length > 1 ? '每次' : '稍后'}接受机器人的传送请求。`
     const teleportNotice = deliveryMode === 'repair'
-      ? `正在从${this.ownerScopeName(storageOwner)}取经验瓶给你修装备，离开4格后自动结束。`
-      : (deliveryToOther
-          ? `${username} 正在从${this.ownerScopeName(storageOwner)}给你取物品${this.withdrawBatchNoticeSuffix(batches.length)}，请${batches.length > 1 ? '每次' : '稍后'}接受机器人的传送请求。`
-          : `正在从${this.ownerScopeName(storageOwner)}给你取物品${this.withdrawBatchNoticeSuffix(batches.length)}，请${batches.length > 1 ? '每次' : '稍后'}接受机器人的传送请求。`)
+      ? `正在从${this.ownerScopeName(storageOwner)}取经验瓶给你修装备，离开${this.warehouse.localDelivery ? this.warehouse.localDeliveryRadius : REPAIR_MAX_DISTANCE}格后自动结束。`
+      : `${deliveryToOther ? username + ' ' : ''}正在从${this.ownerScopeName(storageOwner)}给你取物品${this.withdrawBatchNoticeSuffix(batches.length)}，${deliveryHint}`
     if (deliveryToOther) msgTarget(teleportNotice)
     else msgActor(teleportNotice)
 
@@ -3274,7 +3063,7 @@ class CloudStoreService {
         }
         // !存取专属：tpa 落地后先等 1s 再开始丢物品，给维度切换后的状态留缓冲；
         // 普通 !取（continueWithDeposit=false）不等待，行为不变。
-        if (continueWithDeposit) {
+        if (continueWithDeposit && !this.warehouse.localDelivery) {
           traceEvent(trace, 'delivery', 'withdraw_pause_before_drop', {
             batchId,
             ms: 1000,
@@ -3339,6 +3128,12 @@ class CloudStoreService {
         }
         if (residual.deposited.length) {
           msgActor(`背包剩余物品已按取货归属回收入库，其他物品存入${this.ownerScopeName(storageOwner)}：${this.formatDepositSummary(residual.deposited)}。`)
+        }
+        if (this.warehouse.localDelivery && this.totalAmount(deduct) < this.totalAmount(delivered)) {
+          this.db.clearRecoveryTask(this.botId)
+          msgActor('现场交付未完成，未交付的物品已按原归属回库。')
+          aborted = true
+          break
         }
       } catch (error) {
         if (parallelDelivery && allDeducted.length && error && typeof error === 'object') {
@@ -4000,7 +3795,7 @@ class CloudStoreService {
       return
     }
 
-    const limit = this.config.storage?.maxCustomWarehousesPerPlayer || 3
+    const limit = this.config.storage?.maxCustomWarehousesPerPlayer ?? 3
     const current = this.db.countWarehousesCreatedBy(player.uuid)
     if (current >= limit) {
       this.msg(username, `游戏内管理创建上限为每人 ${limit} 个自定义仓库。`)
@@ -4506,6 +4301,7 @@ class CloudStoreService {
   // （平台 queryDailyTasks 同源；菜单互斥、错误菜单不点、伪造不点）。
   // context.dailyTaskOptions 供测试注入节奏参数（menuTimeoutMs 等）。
   async handleDailyTasksCommand (username, context = {}) {
+    if (!this.config.features?.dailyTasks) return
     const privateSource = this.isPrivateSource(context.source)
     if (!this.isAdmin(username)) {
       if (privateSource) this.msg(username, '你没有权限查询每日任务。')
@@ -4523,9 +4319,9 @@ class CloudStoreService {
         ...context.dailyTaskOptions,
         log: message => console.log(`[daily-tasks:${name}] ${message}`)
       }))
-      whisperDailyTasks(this.bot, username, tasks.map(formatDailyTask))
+      whisperDailyTasks(this.bot, username, tasks.map(formatDailyTask), this.config.commands.msg)
     } catch (error) {
-      whisperDailyTasks(this.bot, username, [`查询失败：${error?.message || error}`])
+      whisperDailyTasks(this.bot, username, [`查询失败：${error?.message || error}`], this.config.commands.msg)
     }
   }
 
@@ -4651,6 +4447,7 @@ class CloudStoreService {
   // 重读菜单确认并领奖（平台 executeDailyQuests 同源）。权限与每日任务
   // 同口径（云仓库只有管理员档）；忙时回「忙」与每日任务一致。
   async handleDailyQuestCommand (username, context = {}) {
+    if (!this.config.features?.dailyTasks) return
     const privateSource = this.isPrivateSource(context.source)
     if (!this.isAdmin(username)) {
       if (privateSource) this.msg(username, '你没有权限使用做任务命令。')
@@ -4677,9 +4474,10 @@ class CloudStoreService {
         log: message => console.log(`[daily-quest:${name}] ${message}`)
       }
       const result = await this.runBotAction(() => dailyQuest.executeDailyQuests(this.bot, options))
-      whisperDailyTasks(this.bot, username, result.lines?.length ? result.lines : result.notice ? [result.notice] : ['今日没有需要做的任务。'])
+      const lines = result.lines?.length ? result.lines : result.notice ? [result.notice] : ['今日没有需要做的任务。']
+      whisperDailyTasks(this.bot, username, lines, this.config.commands.msg)
     } catch (error) {
-      whisperDailyTasks(this.bot, username, [`做任务失败：${error?.message || error}`])
+      whisperDailyTasks(this.bot, username, [`做任务失败：${error?.message || error}`], this.config.commands.msg)
     }
   }
 
@@ -4736,7 +4534,7 @@ class CloudStoreService {
     if (result.ok) {
       this.msg(username, '网页登录成功，请回到网页继续使用。')
     } else if (result.reason === 'unknown_player') {
-      this.msg(username, '登录失败：没有获取到你的正版 UUID，请重新进服后再试。')
+      this.msg(username, '未能确认你的游戏身份，请重新进服后再试。')
     } else {
       this.msg(username, '验证码无效或已过期，请回到网页重新获取。')
     }
@@ -4754,12 +4552,10 @@ class CloudStoreService {
       this.msg(username, '格式：设置密码 你自己的密码。每次设置都会覆盖旧密码。')
       return
     }
-    const result = this.db.setWebLoginToken(player.uuid, player.username, customToken)
+    this.db.setWebLoginToken(player.uuid, player.username, customToken)
     const dashboardUrl = this.webAuth?.publicUrl?.() || this.config.web?.dashboardUrl || this.config.dashboardUrl || ''
-    const loginHint = dashboardUrl
-      ? `网页登录地址：${dashboardUrl}  已设置密码：${result.token}`
-      : `已设置密码：${result.token}`
-    this.msg(username, `${loginHint}。每次设置都会覆盖旧密码。注意：密码不检查复杂度，太简单可能被别人猜到；被破解造成库存信息泄露，后果自负。`)
+    const loginHint = dashboardUrl ? ` 网页登录地址：${dashboardUrl}` : ''
+    this.msg(username, `网页密码已更新，请保管好你的密码。${loginHint}`)
   }
 
   parseWebLoginTokenCommand (text) {
@@ -4912,7 +4708,7 @@ class CloudStoreService {
     // Servux 隔空模式只派一只 bot：扫描不跑路不开箱，借别的 bot 并行没有意义，
     // 反而让它们各自回 home 空跑一趟。!同步-n（servuxDisabled）走老路，允许并行。
     const servuxOnly = options.servuxDisabled !== true &&
-      coordinator.config.timing?.servux?.enabled !== false &&
+      coordinator.config.timing?.servux?.enabled === true &&
       coordinator.db.listChests().length > 0
     const participants = servuxOnly ? [coordinator] : this.collectSyncParticipants(coordinator)
     // 桶数不足就不分区（<=1 个桶并行没有意义）。
@@ -6184,7 +5980,7 @@ class CloudStoreService {
     }
 
     if (deductionKey && typeof this.db.applyWithdrawDeduction === 'function') {
-      return this.db.applyWithdrawDeduction(deductionKey, [...groups.values()], message, referralActorUuid)
+      return this.db.applyWithdrawDeduction(deductionKey, [...groups.values()], message, this.config.features?.referrals ? referralActorUuid : '')
     }
 
     this.db.transaction(() => {
@@ -7050,6 +6846,7 @@ class CloudStoreService {
     // 正版号在库就沿用；查不到或只查到幽灵行才落 name:（真新玩家不受影响）。
     // 归属复核交给后续 canonical/v3→v4（merged 冲突表 + 同名 v4 主号改挂）。
     const online = this.bot.players[username]?.uuid
+    if (!online && this.db.hasIdentityConflict?.(username)) throw new Error(`无法确认 ${username} 的游戏身份，请在线后重试。`)
     const known = this.db.getPlayerByUsername(username)?.uuid
     const rawUuid = online || (known && !known.startsWith('name:') ? known : '') || `name:${username}`
     // upsertPlayer 内部会再过一次 canonical + v3→v4 改挂；这里先 canonical 是为了
@@ -7068,6 +6865,7 @@ class CloudStoreService {
       return { uuid, username: onlineName }
     }
 
+    if (this.db.hasIdentityConflict?.(username)) throw new Error(`无法确认 ${username} 的游戏身份，请在线后重试。`)
     const known = this.db.getPlayerByUsername(username)
     if (known) return known
 
@@ -7201,9 +6999,12 @@ class CloudStoreService {
   }
 
   async teleportToPlayer (username, options = {}) {
-    // 2026-12 服务端 tpa 语法族：请求 /tsl tpa <玩家>（与实测的 cancel 同族），
-    // 旧部署可在 config.commands.tpa 覆盖回 /tpa {player}。
-    const commandTemplate = this.config.commands.tpa || '/tsl tpa {player}'
+    if (this.warehouse?.localDelivery) {
+      if (this.warehouse.isLocalPlayerNearby(username)) return true
+      this.msg(username, `现场存取要求你在仓库机器人 ${this.bot.username} 的 ${this.warehouse.localDeliveryRadius} 格内，请靠近后重试。`)
+      return false
+    }
+    const commandTemplate = this.config.commands.tpa ?? DEFAULT_CONFIG.commands.tpa
     const timeoutMs = this.config.timing.teleportRequestTimeoutMs || 15000
     const radius = this.config.timing.teleportDetectRadius || 8
 
@@ -7211,7 +7012,7 @@ class CloudStoreService {
       this.msg(username, `已向你发送传送请求，请在${timeoutMs / 1000}秒内接受。`)
     }
     const ok = await measureTracePhase(options.trace, 'tpa_arrival', { batchId: options.batchId, timeoutMs }, () => {
-      this.bot.chat(commandTemplate.replace('{player}', username))
+      this.bot.chat(commandTemplate.replaceAll('{player}', username))
       return this.waitForPlayerNearby(username, timeoutMs, radius, options)
     })
     if (ok) {
@@ -7234,11 +7035,9 @@ class CloudStoreService {
     const resolvedDistance = resolvedPos && botPos ? resolvedPos.distanceTo(botPos) : null
     console.warn(`[teleport] /tpa ${username} timed out after ${timeoutMs}ms` +
       ` (resolve=${resolved.source || 'none'}, distance=${resolvedDistance === null ? 'unknown' : Math.round(resolvedDistance)}, bot=${this.describePosition(botPos)})`)
-    // 服务端不会主动撤回超时的 tpa 请求：玩家屏幕上会一直挂着过期请求，手滑接受
-    // 会把机器人传送到不合适的时机。超时即补发撤回；插件可能已过期/语法不通用
-    // 导致撤回静默失败，故下方提示仍保留兜底告诫。
-    this.bot.chat((this.config.commands.tpacancel || '/tsl tpa cancel {player}').replace('{player}', username))
-    this.msg(username, '等待超时，未能确认你的玩家实体。本次操作已取消，传送请求已撤回。若之后仍看到该请求，请不要再接受。')
+    const cancel = this.config.commands.tpacancel ?? DEFAULT_CONFIG.commands.tpacancel
+    if (cancel) this.bot.chat(cancel.replaceAll('{player}', username))
+    this.msg(username, '等待传送超时，本次操作已取消。若之后仍看到该请求，请不要再接受。')
     return false
   }
 
@@ -7344,7 +7143,7 @@ class CloudStoreService {
     const chunks = this.splitMessage(sanitizeChatText(message), 80)
     for (let index = 0; index < chunks.length; index++) {
       const chunk = chunks[index]
-      const privateCommand = template.replace('{player}', username).replace('{message}', chunk)
+      const privateCommand = template.replaceAll('{player}', username).replaceAll('{message}', () => chunk)
       if (this.config.debugChat) console.log(`[reply] ${this.redactSensitiveText(privateCommand)}`)
       this.traceReply(username, chunk, chunks.length > 1 ? `${index + 1}/${chunks.length}` : '', detached)
       this.bot.chat(privateCommand)
@@ -7383,21 +7182,15 @@ class CloudStoreService {
     const value = String(text || '')
     if (!/设置密钥|设置密码|登录/.test(value)) return value
     return value
-      .replace(/(!设置(?:密钥|密码))\s+.+$/u, '$1 [已隐藏]')
+      .replace(/(设置(?:密钥|密码))\s+.+$/u, '$1 [已隐藏]')
       .replace(/(已设置(?:密钥|密码)：)[^。 ]+/gu, '$1[已隐藏]')
       .replace(/(!登录)\s+\d{6}$/u, '$1 [验证码已隐藏]')
       .replace(/(登录)\s+\d{6}$/u, '$1 [验证码已隐藏]')
   }
 
   normalizeCommandText (message) {
-    const text = this.stripChatCommandSuffix(String(message || '').trim())
+    const text = String(message || '').trim()
     return text.startsWith('！') ? `!${text.slice(1)}` : text
-  }
-
-  stripChatCommandSuffix (text) {
-    return text
-      .replace(/\s*喵[~～!！。.]?\s*$/u, '')
-      .trim()
   }
 
   normalizePrivateCommandText (message, source) {
@@ -7538,8 +7331,8 @@ class CloudStoreService {
     const quotaSlots = this.subscriptions
       ? this.subscriptions.getOwnerEntitlement(ownerUuid).quotaSlots
       : this.db.getQuotaSlots(ownerUuid, scope === 'custom'
-        ? (this.config.storage?.defaultCustomWarehouseQuotaSlots || this.config.storage?.defaultQuotaSlots || 270)
-        : (this.config.storage?.defaultQuotaSlots || 270))
+        ? (this.config.storage?.defaultCustomWarehouseQuotaSlots ?? this.config.storage?.defaultQuotaSlots ?? 270)
+        : (this.config.storage?.defaultQuotaSlots ?? 270))
     const rows = this.db.getOwnerBalances(ownerUuid)
     let usedSlots = 0
     let usedItems = 0

@@ -159,16 +159,18 @@ async function queryDailyTasks (bot, options = {}) {
 }
 
 // All game-facing output is a whisper to the authenticated command caller.
-function whisperDailyTasks (bot, username, lines) {
-  if (!/^[A-Za-z0-9_]{3,16}$/.test(username)) return
-  const prefix = `/msg ${username} [${bot.username} 每日任务] `
-  const size = 256 - prefix.length
+function whisperDailyTasks (bot, username, lines, template = '/msg {player} {message}') {
+  if (!/^[A-Za-z0-9_]{1,16}$/.test(username)) return
+  const [before, after] = template.replaceAll('{player}', username).split('{message}')
+  const prefix = `${before}[${bot.username} 每日任务] `
+  const size = 256 - prefix.length - after.length
+  if (size < 2) return
   for (const line of lines) {
     const text = String(line).replace(/[\r\n\0]/g, ' ')
     for (let offset = 0; offset < text.length;) {
       let end = Math.min(text.length, offset + size)
       if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--
-      bot.chat(prefix + text.slice(offset, end))
+      bot.chat(prefix + text.slice(offset, end) + after)
       offset = end
     }
   }

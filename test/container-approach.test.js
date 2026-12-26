@@ -672,6 +672,7 @@ test('repeated path probes reset entity intersections instead of accumulating co
   config.debug = false
   config.warehouse.layoutMode = 'cylinder'
   config.warehouse.cylinder = { axis: 'x', tunnelCenter: { x: null, y: null, z: null }, yOffsets: [0, -1, 1] }
+  config.timing.pathProbeBudgetMs = 1500
   const warehouse = new Warehouse(bot, {}, {}, config)
   const chest = { chestId: '-23057,-48,-24776', x: -23057, y: -48, z: -24776, blockName: 'barrel' }
   const fromPosition = new Vec3(-23040.5, -53, -24777.5)

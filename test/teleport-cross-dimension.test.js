@@ -174,11 +174,11 @@ test('withdraw teleport accepts a verified player that appears after the old gra
     await Promise.resolve()
   }
   assert.equal(finished, false, 'only the matching UUID can release the withdrawal')
-  assert.deepEqual(commands, ['/tsl tpa Damomo1'])
+  assert.deepEqual(commands, ['/tpa Damomo1'])
   bot.entities.set(101, { ...makeEntity(bot.entity.position.offset(1, 0, 0), 'Damomo1'), uuid })
   t.mock.timers.tick(250)
   assert.equal(await arrival, true)
-  assert.deepEqual(commands, ['/tsl tpa Damomo1'])
+  assert.deepEqual(commands, ['/tpa Damomo1'])
 })
 
 test('withdraw teleport returns false when movement is observed but the target cannot be verified', async t => {

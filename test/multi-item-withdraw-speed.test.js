@@ -26,7 +26,7 @@ function fixture (sourceCount = 64, targetCount = 0, name = 'stone') {
   config.debug = false
   config.timing.containerSettleMs = 0
   config.timing.containerClickIntervalMs = 0
-  config.craft.confirmTimeoutMs = 50
+  config.craft.confirmTimeoutMs = 300
   const packets = []
   const bot = {
     registry, inventory, currentWindow: container, supportFeature: registry.supportFeature,

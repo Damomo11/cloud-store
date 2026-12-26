@@ -21,6 +21,7 @@ function parseChestId (chestId) {
 
 const { sameSlotName } = require('./itemUpdateIdentity')
 const Referrals = require('./referrals')
+const { BotAccountStore } = require('./botAccounts')
 
 class StoreDb {
   constructor (dbPath, config) {
@@ -74,6 +75,7 @@ class StoreDb {
   init () {
     this.db.pragma('journal_mode = WAL')
     this.db.pragma('foreign_keys = ON')
+    this.botAccounts = new BotAccountStore(this.db)
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS withdrawal_requests (
         actor TEXT NOT NULL, owner TEXT NOT NULL, request_id TEXT NOT NULL, contents TEXT NOT NULL,
@@ -371,16 +373,6 @@ class StoreDb {
         amount INTEGER NOT NULL CHECK (amount > 0),
         updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
         PRIMARY KEY (bot_id, item_key)
-      );
-
-      CREATE TABLE IF NOT EXISTS bot_accounts (
-        id TEXT PRIMARY KEY,
-        username TEXT NOT NULL UNIQUE,
-        bot_name TEXT NOT NULL UNIQUE,
-        profiles_folder TEXT NOT NULL,
-        enabled INTEGER NOT NULL DEFAULT 1,
-        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
       );
 
       CREATE TABLE IF NOT EXISTS command_logs (
@@ -705,8 +697,7 @@ class StoreDb {
       console.log(`Cleaned ghost owners: invalid quotas ${cleanup.invalidQuotas}, orphan players ${cleanup.orphanPlayers}`)
     }
 
-    // 正版 v4 为准：同名离线 v3 身份的账本并入 v4 主号并删除 v3 行（见 autoMergeOfflineIdentities）。
-    // 启动时执行一次即可覆盖存量；upsertPlayer 里的 canonicalPlayerUuid 保证后续离线身份上线自动改挂主号。
+    // 旧服可显式启用同名身份迁移，通用部署默认保留各自的 UUID。
     const merged = this.autoMergeOfflineIdentities()
     if (merged.length) {
       console.log(`[identity] 已按“正版 UUID 为准”合并 ${merged.length} 个离线身份。`)
@@ -1259,43 +1250,23 @@ class StoreDb {
   }
 
   listBotAccounts () {
-    return this.db.prepare(`
-      SELECT id, username, bot_name AS botName, profiles_folder AS profilesFolder,
-             enabled, created_at AS createdAt, updated_at AS updatedAt
-      FROM bot_accounts ORDER BY created_at, bot_name COLLATE NOCASE
-    `).all().map(row => ({ ...row, enabled: Boolean(row.enabled) }))
+    return this.botAccounts.listBotAccounts()
   }
 
   getBotAccount (id) {
-    const row = this.db.prepare(`
-      SELECT id, username, bot_name AS botName, profiles_folder AS profilesFolder,
-             enabled, created_at AS createdAt, updated_at AS updatedAt
-      FROM bot_accounts WHERE id = ?
-    `).get(String(id || ''))
-    return row ? { ...row, enabled: Boolean(row.enabled) } : null
+    return this.botAccounts.getBotAccount(id)
   }
 
-  createBotAccount ({ id, username, botName, profilesFolder, enabled = true }) {
-    this.db.prepare(`
-      INSERT INTO bot_accounts (id, username, bot_name, profiles_folder, enabled)
-      VALUES (?, ?, ?, ?, ?)
-    `).run(String(id), String(username), String(botName), String(profilesFolder), enabled ? 1 : 0)
-    return this.getBotAccount(id)
+  createBotAccount (account) {
+    return this.botAccounts.createBotAccount(account)
   }
 
   setBotAccountEnabled (id, enabled) {
-    const result = this.db.prepare(`
-      UPDATE bot_accounts SET enabled = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?
-    `).run(enabled ? 1 : 0, String(id || ''))
-    if (!result.changes) throw new Error('找不到机器人账号。')
-    return this.getBotAccount(id)
+    return this.botAccounts.setBotAccountEnabled(id, enabled)
   }
 
   deleteBotAccount (id) {
-    const account = this.getBotAccount(id)
-    if (!account) throw new Error('找不到机器人账号。')
-    this.db.prepare('DELETE FROM bot_accounts WHERE id = ?').run(account.id)
-    return account
+    return this.botAccounts.deleteBotAccount(id)
   }
 
   claimLegacyRecoveryTask (botId) {
@@ -2006,8 +1977,7 @@ class StoreDb {
     const cleanUsername = String(username || '').trim()
     if (!cleanUuid || !cleanUsername) return
 
-    // “正版 v4 为准”：已被合并的旧 UUID、以及 v3 离线派生 UUID（同名 v4 主号在库），
-    // 一律改挂主号。否则 v3 会原样插回 players 表，管理-库存又出现两个同名仓库。
+    // 先查历史合并记录。同名 v3/v4 迁移需要服务器显式启用。
     cleanUuid = this.canonicalPlayerUuid(cleanUuid)
     cleanUuid = this.resolveOfflineUuidToMojang(cleanUuid, cleanUsername)
 
@@ -2023,11 +1993,12 @@ class StoreDb {
       this.migrateGhostPlayerIdentity(cleanUuid, cleanUsername)
       this.flagConflictingRealIdentities(cleanUuid, cleanUsername)
 
-      this.db.prepare(`
-        UPDATE admin_users
-        SET uuid = COALESCE(uuid, ?)
-        WHERE username_lower = ?
-      `).run(cleanUuid, cleanUsername.toLowerCase())
+      if (!cleanUuid.startsWith('name:')) {
+        this.db.prepare(`
+          UPDATE admin_users SET uuid = ?
+          WHERE username_lower = ? AND (uuid IS NULL OR uuid LIKE 'name:%')
+        `).run(cleanUuid, cleanUsername.toLowerCase())
+      }
       this.db.prepare('UPDATE personal_warehouses SET username = ? WHERE owner_uuid = ?').run(cleanUsername, cleanUuid)
     })
   }
@@ -2051,6 +2022,9 @@ class StoreDb {
         WHERE status = 'merged' AND ghost_uuid = ?
         ORDER BY id DESC LIMIT 1
       `).get(cleanUuid)
+      // 旧服的自动合并也写入 merged。迁移到离线服时不沿用跨认证模式的授权。
+      if (merged && this.isOfflineDerivedUuid(cleanUuid) !== this.isOfflineDerivedUuid(merged.primaryUuid) &&
+          !this.canMergeOfflineIdentities()) return cleanUuid
       return merged?.primaryUuid || cleanUuid
     }
     const conflict = this.db.prepare(`
@@ -2067,12 +2041,15 @@ class StoreDb {
     return known?.uuid && known.uuid !== cleanUuid ? known.uuid : cleanUuid
   }
 
-  // v3 离线派生 UUID（不在 players 表）遇到同名 v4 正版主号已在库时，
-  // 一律改挂主号：v3 是服务器离线验证从用户名算出来的确定性 UUID，
-  // 与 v4 的同名等价是“正版为准”策略下成立的；阻止它再插回 players 表。
+  // 离线服务端的用户名不能证明玩家拥有同名正版账号。
+  canMergeOfflineIdentities () {
+    return this.config.server?.mergeOfflineIdentities === true &&
+      !this.db.prepare("SELECT 1 FROM bot_accounts WHERE auth = 'offline' LIMIT 1").get()
+  }
+
   resolveOfflineUuidToMojang (uuid, username) {
     const cleanUuid = String(uuid || '').trim()
-    if (!cleanUuid || !this.isOfflineDerivedUuid(cleanUuid)) return cleanUuid
+    if (!this.isOfflineDerivedUuid(cleanUuid) || !this.canMergeOfflineIdentities()) return cleanUuid
     const exists = this.db.prepare('SELECT 1 FROM players WHERE uuid = ? LIMIT 1').get(cleanUuid)
     if (exists) return cleanUuid
     const mojang = this.db.prepare(`
@@ -2173,6 +2150,7 @@ class StoreDb {
   // 启动时自动执行：所有 v3 离线身份并入同名 v4 正版主号，并删除 v3 行。
   // 返回本次合并明细（给启动日志用）。
   autoMergeOfflineIdentities ({ throwOnError = false } = {}) {
+    if (!this.canMergeOfflineIdentities()) return []
     // A durable craft operation owns exact owner/item-key rows until it
     // finishes. Startup identity migration must wait for that journal too.
     if (this.hasPendingCraft() || this.hasPendingPacking() || this.hasPendingSlotLedger()) {
@@ -2798,7 +2776,7 @@ class StoreDb {
     const row = this.db.prepare(`
       SELECT 1
       FROM admin_users
-      WHERE username_lower = ? OR (uuid IS NOT NULL AND uuid = ?)
+      WHERE (username_lower = ? AND uuid IS NULL) OR uuid = ?
       LIMIT 1
     `).get(username.toLowerCase(), uuid)
     return Boolean(row)
@@ -3926,7 +3904,7 @@ class StoreDb {
       FROM player_quotas
       WHERE owner_uuid = ?
     `).get(ownerUuid)
-    const referralBonus = this.hasPersonalWarehouse(ownerUuid) ? this.referrals.bonusSlots(ownerUuid) : 0
+    const referralBonus = this.config.features?.referrals === true && this.hasPersonalWarehouse(ownerUuid) ? this.referrals.bonusSlots(ownerUuid) : 0
     return (row ? row.quotaSlots : defaultSlots) + referralBonus
   }
 

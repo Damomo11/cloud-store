@@ -16,6 +16,7 @@ const { attachRecoverySnapshots } = require('./recovery-snapshot-fixture')
 
 function fixture () {
   const config = structuredClone(DEFAULT_CONFIG)
+  config.warehouse.quickShulkerExtractionEnabled = true
   const catalog = new ItemCatalog(config.server.version, {}, {})
   const Item = require('prismarine-item')(config.server.version)
   const make = (name, count) => new Item(catalog.mcData.itemsByName[name].id, count)

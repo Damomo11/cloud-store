@@ -15,6 +15,7 @@ const { DEFAULT_CONFIG } = require('../../src/config')
 function createFixture () {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'cloud-store-craft-test-'))
   const config = structuredClone(DEFAULT_CONFIG)
+  config.warehouse.quickShulkerExtractionEnabled = true
   config.craft.table = { x: 10, y: 64, z: 10 }
   const db = new StoreDb(path.join(directory, 'store.sqlite'), config)
   const catalog = new ItemCatalog(config.server.version, config.aliases, config.language)

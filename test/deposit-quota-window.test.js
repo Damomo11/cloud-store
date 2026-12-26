@@ -20,7 +20,8 @@ function fixture (count, capacity, replies) {
   const config = structuredClone(DEFAULT_CONFIG)
   config.debug = false
   config.timing.containerSettleMs = 0
-  config.craft.confirmTimeoutMs = 250
+  // Large batches deliver several full snapshots in separate event-loop turns.
+  config.craft.confirmTimeoutMs = count > 2 ? 2000 : 250
   const clicks = []
   const bot = {
     registry, inventory, currentWindow: container, supportFeature: registry.supportFeature,

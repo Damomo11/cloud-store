@@ -654,6 +654,7 @@ test('pending craft blocks direct catalog item-key canonicalization', () => {
 
 test('startup and explicit offline identity merges wait for pending craft operations', () => {
   const f = fixture()
+  f.db.config.server.mergeOfflineIdentities = true
   let reopened
   const mojangUuid = 'eea2e783-d003-468b-a831-33d5185cde5e'
   const offlineUuid = 'b419bf89-1f25-3fd5-bc6a-ede63b0da311'
@@ -667,7 +668,7 @@ test('startup and explicit offline identity merges wait for pending craft operat
     assert.equal(f.db.getBalance(offlineUuid, plank.itemKey), 7)
 
     f.db.close()
-    reopened = new StoreDb(f.dbPath, structuredClone(DEFAULT_CONFIG))
+    reopened = new StoreDb(f.dbPath, structuredClone(f.db.config))
     const reopenedLedger = new CraftLedger(reopened)
     assert.equal(reopenedLedger.pending().length, 1)
     assert.equal(reopened.db.prepare('SELECT COUNT(*) AS n FROM players WHERE uuid = ?').get(offlineUuid).n, 1)
@@ -739,6 +740,7 @@ test('terminal craft transition runs deferred catalog migration after all pendin
 
 test('deferred offline identity merge runs after the last pending craft ends', () => {
   const f = fixture()
+  f.db.config.server.mergeOfflineIdentities = true
   const mojangUuid = 'eea2e783-d003-468b-a831-33d5185cde5e'
   const offlineUuid = 'b419bf89-1f25-3fd5-bc6a-ede63b0da311'
   try {

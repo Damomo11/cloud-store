@@ -16,6 +16,7 @@ const alice = { uuid: 'alice', username: 'Alice', scope: 'personal' }
 // 余额由格子账给出：预置、取料和回存都带着主人写进同一个桶，夹具不手工加减余额。
 function fixture (t) {
   const config = structuredClone(DEFAULT_CONFIG)
+  config.warehouse.quickShulkerExtractionEnabled = true
   const catalog = new ItemCatalog(config.server.version, {}, {})
   const Item = require('prismarine-item')(config.server.version)
   const make = (name, count = 1) => new Item(catalog.mcData.itemsByName[name].id, count)

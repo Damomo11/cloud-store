@@ -13,20 +13,18 @@ function directory (t) {
   return dir
 }
 
-test('配置替换失败时旧文件完整，成功升级保留自定义值、权限与备份', t => {
+test('加载时合并默认值，不覆盖注释、显式值或旧配置文件', t => {
   const dir = directory(t)
   const file = path.join(dir, 'config.json')
-  const original = '{"server":{"botName":"MuyuTest"}}'
-  fs.writeFileSync(file, original, { mode: 0o600 })
-  const mock = t.mock.method(fs, 'renameSync', () => { throw new Error('模拟替换失败') })
-  assert.throws(() => loadConfig(file, { autoUpdate: true }), /替换失败/)
-  mock.mock.restore()
+  const original = '// 自定义\n{"server":{"host":"example.org","botName":"OldBot"},"timing":{"servux":{"perTickPackets":4}}}'
+  fs.writeFileSync(file, original)
+  const config = loadConfig(file)
+  assert.equal(config.server.host, 'example.org')
+  assert.equal(config.server.port, 25565)
+  assert.equal(config.server.botName, undefined)
+  assert.equal(config.timing.servux.perTickPackets, 4)
   assert.equal(fs.readFileSync(file, 'utf8'), original)
-  assert.ok(!fs.readdirSync(dir).some(name => name.endsWith('.tmp')))
-  loadConfig(file, { autoUpdate: true })
-  assert.equal(loadConfig(file).server.botName, 'MuyuTest')
-  assert.equal(fs.statSync(file).mode & 0o777, 0o600)
-  assert.equal(fs.readFileSync(path.join(dir, fs.readdirSync(dir).find(name => name.includes('.bak-'))), 'utf8'), original)
+  assert.deepEqual(fs.readdirSync(dir), ['config.json'])
 })
 
 test('持续运行跨日后清理过期日志，保留当前诊断和其他文件', t => {

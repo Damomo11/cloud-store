@@ -15,6 +15,7 @@ const { DEFAULT_CONFIG } = require('../../src/config')
 
 function fixture (filename = ':memory:') {
   const config = structuredClone(DEFAULT_CONFIG)
+  config.warehouse.quickShulkerExtractionEnabled = true
   config.server.version = '1.21.11'
   const catalog = new ItemCatalog(config.server.version, {}, {})
   const Item = require('prismarine-item')(catalog.mcData)

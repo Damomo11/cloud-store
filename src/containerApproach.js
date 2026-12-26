@@ -379,7 +379,7 @@ async function prepareContainerApproach (warehouse, chest, options = {}) {
   const movements = require('./warehouseMovements')(warehouse.bot)
   const origin = vector(options.fromPosition ?? warehouse.bot.entity.position)
   const excluded = new Set()
-  const deadline = performance.now() + 40
+  const deadline = performance.now() + Math.max(1, Number(warehouse.config?.timing?.pathProbeBudgetMs ?? 40))
   for (let attempt = 0; attempt < 3 && performance.now() < deadline; attempt++) {
     if (navigationActive(warehouse)) return result('unknown', 'navigation_active')
     const generator = pathfinder.getPathFromTo(movements, origin, candidate.goal, {

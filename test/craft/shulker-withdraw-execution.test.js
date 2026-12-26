@@ -76,7 +76,9 @@ test('craft batch delegates reserved shulker allocations to the confirmed extrac
 })
 
 test('craft batch extraction runs under its own operation context', async () => {
-  const db = new StoreDb(':memory:', structuredClone(DEFAULT_CONFIG))
+  const config = structuredClone(DEFAULT_CONFIG)
+  config.warehouse.quickShulkerExtractionEnabled = true
+  const db = new StoreDb(':memory:', config)
   const ledger = new CraftLedger(db)
   const owner = { uuid: 'alice', username: 'Alice', scope: 'personal', vaultName: '' }
   const remainingBox = { ...box, itemKey: 'box|iron-remaining', metaJson: '{"contents":59}' }

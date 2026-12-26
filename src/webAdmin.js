@@ -1,6 +1,6 @@
 // Rendered into the same document as the player UI. Each entry owns exactly one panel.
 const groups = [
-  ['玩家与订阅', [
+  ['玩家服务', [
     ['players', '玩家管理', 'adminPlayers'],
     ['referrals', '邀请统计', 'adminReferrals'],
     ['subscriptions', '订阅管理', 'adminSubscriptions']

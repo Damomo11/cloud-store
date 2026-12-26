@@ -184,7 +184,7 @@ function awaitClickWithAbort (clickPromise, signals, timeoutMs, timeoutMessage) 
       fn(value)
     }
     const timer = setTimeout(finish(reject), timeoutMs, new Error(timeoutMessage))
-    timer.unref?.()
+    // Keep the timeout alive until this awaited click resolves, even after a disconnect.
     cleanups.push(() => clearTimeout(timer))
     for (const signal of activeSignals) {
       const onAbort = () => finish(reject)(signal.reason || new Error('合成操作已取消'))

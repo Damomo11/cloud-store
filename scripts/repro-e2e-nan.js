@@ -123,7 +123,7 @@ server.on('login', (client) => {
 
 // ---- bot 侧：与生产 createBot 相同的装配顺序 ----
 const bot = mineflayer.createBot({
-  host: '127.0.0.1', port: PORT, username: 'NanKinz1', version: '26.3', auth: 'offline'
+  host: '127.0.0.1', port: PORT, username: 'WarehouseBot', version: '26.3', auth: 'offline'
 })
 installRepairSync(bot)
 

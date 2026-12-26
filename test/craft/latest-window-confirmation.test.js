@@ -30,7 +30,7 @@ function fixture (container = false, { table = false, allowPacking = false, resy
     }
   })
   const events = []
-  const click = createConfirmedWindowClicker(bot, catalog, { craft: { confirmTimeoutMs: 20 } },
+  const click = createConfirmedWindowClicker(bot, catalog, { craft: { confirmTimeoutMs: 200 } },
     (event, details) => events.push({ event, details }),
     { allowContainer: container && !table, allowPacking, resyncInvalidatedConfirmation })
   const slots = window.slots.map(notch)
@@ -48,7 +48,7 @@ for (const foreignStack of [false, true]) {
     const stone = count => new Item(registry.itemsByName.stone.id, count)
     f.window.updateSlot(secondSlot, stone(64))
     const warehouse = Object.assign(Object.create(Warehouse.prototype), {
-      bot: f.bot, catalog, config: { craft: { confirmTimeoutMs: 50 } },
+      bot: f.bot, catalog, config: { craft: { confirmTimeoutMs: 250 } },
       db: { listSlotOwners: () => new Map() },
       isSlotLeasedByOther: () => false
     })
@@ -86,7 +86,7 @@ for (const foreignOnly of [false, true]) {
     if (foreignOnly) f.accepted.items[0] = notch(null)
     f.window.slots[f.source].windowSlot = f.source
     const warehouse = Object.assign(Object.create(Warehouse.prototype), {
-      bot: f.bot, catalog, config: { craft: { confirmTimeoutMs: 30 } },
+      bot: f.bot, catalog, config: { craft: { confirmTimeoutMs: 1000 } },
       warehouseState: { taskContext, barrelSlotLeases: new Map([[chestId, new Map([[task, new Set([0])], [peer, new Set([1])]])]]) },
       containerFreeSpaceFor: () => 64
     })

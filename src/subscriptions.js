@@ -137,14 +137,16 @@ class SubscriptionManager {
     this.outgoingQueue = []
     this.outgoingTimer = null
     this.cleanupTimer = null
-    this.initDefaults()
-    const settings = this.getSettings()
+    this.enabled = config.features?.subscriptions === true
+    if (this.enabled) this.initDefaults()
+    const settings = this.enabled ? this.getSettings() : DEFAULT_SETTINGS
     this.networkTime = new NetworkTime({
       sources: settings.networkTimeSources,
       intervalMs: settings.networkTimeSyncIntervalMs,
       loadPersisted: () => this.getSetting('networkTimeState', null),
       savePersisted: value => this.setSetting('networkTimeState', value)
     })
+    if (!this.enabled) return
     if (!options.disableNetworkTime) this.networkTime.start()
     this.cleanupUnrecognizedPaymentLogs()
     this.cleanupTimer = setInterval(() => this.cleanupUnrecognizedPaymentLogs(), 24 * 60 * 60 * 1000)
@@ -201,8 +203,8 @@ class SubscriptionManager {
       })
     }
     if (!this.getSetting('legacyQuotaMigrationComplete', false)) {
-      const personalDefault = Number(this.config.storage?.defaultQuotaSlots || 270)
-      const customDefault = Number(this.config.storage?.defaultCustomWarehouseQuotaSlots || personalDefault)
+      const personalDefault = Number(this.config.storage?.defaultQuotaSlots ?? 270)
+      const customDefault = Number(this.config.storage?.defaultCustomWarehouseQuotaSlots ?? personalDefault)
       this.db.transaction(() => {
         this.db.db.prepare(`
           INSERT OR IGNORE INTO player_quotas (owner_uuid, quota_slots)
@@ -500,8 +502,8 @@ class SubscriptionManager {
     this.ensureWallet(playerUuid, username)
     const before = this.getWallet(playerUuid, username)
     const afterCents = before.balanceCents + amountCents
-    if (!Number.isSafeInteger(afterCents)) throw new Error('TSLC 余额超出安全整数范围。')
-    if (afterCents < 0) throw new Error('TSLC 余额不足。')
+    if (!Number.isSafeInteger(afterCents)) throw new Error('游戏币余额超出安全整数范围。')
+    if (afterCents < 0) throw new Error('游戏币余额不足。')
     this.db.db.prepare(`
       UPDATE wallet_accounts SET username = ?, balance_cents = ?, updated_at = CURRENT_TIMESTAMP
       WHERE player_uuid = ?
@@ -538,7 +540,7 @@ class SubscriptionManager {
     current.timer = setTimeout(() => {
       this.paymentSummaries.delete(key)
       this.enqueueOutgoing(() => current.sendNotice(current.username,
-        `充值到账：${current.count} 笔，共 ${this.formatCents(current.amountCents)} TSLC，当前余额 ${this.formatCents(current.balanceCents)} TSLC。`))
+        `充值到账：${current.count} 笔，共 ${this.formatCents(current.amountCents)} 游戏币，当前余额 ${this.formatCents(current.balanceCents)} 游戏币。`))
     }, settings.paymentSummaryWindowMs)
     current.timer.unref?.()
     this.paymentSummaries.set(key, current)
@@ -614,6 +616,11 @@ class SubscriptionManager {
 
   maybeAutoRegister (player, trigger) {
     if (this.db.hasPersonalWarehouse(player.uuid)) return { changed: false, reason: 'exists' }
+    if (!this.enabled) {
+      if (this.config.storage?.autoRegister === false) return { changed: false, reason: 'disabled' }
+      const result = this.db.createPersonalWarehouse(player.uuid, player.username, { username: '自动注册' })
+      return { ...result, reason: result.changed ? 'created' : 'exists' }
+    }
     const settings = this.getSettings()
     const enabled = trigger === 'deposit' ? settings.autoRegisterOnDeposit : settings.autoRegisterOnWebLogin
     if (!enabled) return { changed: false, reason: 'disabled' }
@@ -662,7 +669,7 @@ class SubscriptionManager {
     if (!warehouseExists) {
       const fallbackQuota = scope === 'custom'
         ? 0
-        : Number(this.config.storage?.defaultQuotaSlots || 270)
+        : Number(this.config.storage?.defaultQuotaSlots ?? 270)
       return {
         ownerUuid,
         scope,
@@ -676,6 +683,19 @@ class SubscriptionManager {
         overrideQuotaSlots: override ? Number(override.quotaSlots) : null
       }
     }
+    const referralBonusSlots = scope === 'personal' && this.config.features?.referrals === true
+      ? this.db.referrals.bonusSlots(ownerUuid, now ?? Date.now()) : 0
+    if (!this.enabled) {
+      const defaultSlots = scope === 'custom'
+        ? (this.config.storage?.defaultCustomWarehouseQuotaSlots ?? 270)
+        : (this.config.storage?.defaultQuotaSlots ?? 270)
+      return {
+        ownerUuid, scope, status: 'free', plan: null, activePlanId: '', expiresAtMs: 0, cancelledAtMs: 0,
+        quotaMode: override ? 'custom' : 'default',
+        quotaSlots: (override?.quotaSlots ?? defaultSlots) + referralBonusSlots,
+        referralBonusSlots, overrideQuotaSlots: override?.quotaSlots ?? null
+      }
+    }
     const subscription = this.db.db.prepare(`
       SELECT owner_uuid AS ownerUuid, plan_id AS planId, expires_at_ms AS expiresAtMs,
              cancelled_at_ms AS cancelledAtMs, updated_at_ms AS updatedAtMs
@@ -684,7 +704,6 @@ class SubscriptionManager {
     const active = Boolean(subscription && !Number(subscription.cancelledAtMs) && Number(subscription.expiresAtMs) > timestamp)
     let plan = active ? this.getPlan(subscription.planId) : null
     if (!plan || plan.scope !== scope) plan = scope === 'personal' ? this.getPlan('personal_free') : null
-    const referralBonusSlots = scope === 'personal' ? this.db.referrals.bonusSlots(ownerUuid, now ?? Date.now()) : 0
     const quotaSlots = (override ? Number(override.quotaSlots) : Number(plan?.quotaSlots || 0)) + referralBonusSlots
     const status = scope === 'custom' && !active ? 'unsubscribed' : (active ? 'active' : 'free')
     return {

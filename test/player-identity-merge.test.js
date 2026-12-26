@@ -175,9 +175,50 @@ test('canonicalPlayerUuid 对未知新号不误绑', () => {
   context.close()
 })
 
+test('默认保留同名离线和正版身份，已绑定管理员的权限只给原 UUID', () => {
+  const context = createContext()
+  const { db, wool } = context
+  const online = 'eea2e783-d003-468b-a831-33d5185cde5e'
+  const offline = 'b419bf89-1f25-3fd5-bc6a-ede63b0da311'
+  try {
+    db.upsertPlayer(online, 'AdminGuy')
+    db.addBalanceItems(online, [{ ...wool, amount: 10 }])
+    assert.equal(db.resolveOfflineUuidToMojang(offline, 'AdminGuy'), offline)
+    db.upsertPlayer(offline, 'AdminGuy')
+    assert.equal(db.isAdmin('AdminGuy', online), true)
+    assert.equal(db.isAdmin('AdminGuy', offline), false)
+    assert.equal(db.isAdmin('AdminGuy', null), false)
+    assert.equal(db.hasIdentityConflict('AdminGuy'), true)
+    assert.deepEqual(db.autoMergeOfflineIdentities(), [])
+    assert.equal(db.getBalance(offline, wool.itemKey), 0)
+    assert.equal(db.getBalance(online, wool.itemKey), 10)
+  } finally { context.close() }
+})
+
+test('有离线 Bot 时禁用同名自动合并，也不沿用旧服自动合并产生的跨身份授权', () => {
+  const context = createContext()
+  const { db } = context
+  const online = 'eea2e783-d003-468b-a831-33d5185cde5e'
+  const offline = 'b419bf89-1f25-3fd5-bc6a-ede63b0da311'
+  try {
+    db.upsertPlayer(online, 'TwinGuy')
+    db.upsertPlayer(offline, 'TwinGuy')
+    db.config.server = { mergeOfflineIdentities: true }
+    assert.equal(db.autoMergeOfflineIdentities().length, 1)
+    assert.equal(db.canonicalPlayerUuid(offline), online)
+    db.createBotAccount({ id: 'local', auth: 'offline', username: 'LocalBot', botName: 'LocalBot' })
+    assert.equal(db.canonicalPlayerUuid(offline), offline)
+    assert.equal(db.resolveOfflineUuidToMojang(offline, 'TwinGuy'), offline)
+    db.upsertPlayer(offline, 'TwinGuy')
+    assert.deepEqual(db.autoMergeOfflineIdentities(), [])
+    assert.equal(db.hasIdentityConflict('TwinGuy'), true)
+  } finally { context.close() }
+})
+
 test('正版 v4 为准：启动自动合并把 v3 离线身份账本并入 v4 并删除 v3', () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'cloud-store-identity-auto-'))
   const config = {
+    server: { mergeOfflineIdentities: true },
     admins: [],
     momoOwner: '__momo__',
     storage: { defaultQuotaSlots: 270, defaultCustomWarehouseQuotaSlots: 270 }
@@ -231,7 +272,7 @@ test('正版 v4 为准：启动自动合并把 v3 离线身份账本并入 v4 �
 
 test('没有 v4 主号的 v3 玩家不会被自动合并（避免丢库存）', () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'cloud-store-identity-solo-'))
-  const config = { admins: [], momoOwner: '__momo__', storage: {} }
+  const config = { admins: [], momoOwner: '__momo__', storage: {}, server: { mergeOfflineIdentities: true } }
 
   const seedDb = new StoreDb(path.join(directory, 'store.sqlite'), config)
   const sand = { itemKey: 'minecraft:sand|5e0e', itemId: 'minecraft:sand', displayName: '沙子', nbtJson: 'null', metaJson: '{}' }
@@ -256,6 +297,7 @@ test('没有 v4 主号的 v3 玩家不会被自动合并（避免丢库存）', 
 test('v3 离线身份上线不再插回 players 表（修复管理页双仓库复发）', () => {
   const context = createContext()
   const { db } = context
+  db.config.server = { mergeOfflineIdentities: true }
   const mojangUuid = 'eea2e783-d003-468b-a831-33d5185cde5e'   // v4
   const offlineUuid = 'b419bf89-1f25-3fd5-bc6a-ede63b0da311'   // v3 离线派生
 
@@ -294,7 +336,7 @@ test('v3 离线身份上线不再插回 players 表（修复管理页双仓库�
 
 test('历史脏数据：v3 与 v4 都在库时重启自动清回单身份，再上线不复发', () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'cloud-store-identity-dirty-'))
-  const config = { admins: [], momoOwner: '__momo__', storage: {} }
+  const config = { admins: [], momoOwner: '__momo__', storage: {}, server: { mergeOfflineIdentities: true } }
 
   const mojangUuid = 'eea2e783-d003-468b-a831-33d5185cde5e'
   const offlineUuid = 'b419bf89-1f25-3fd5-bc6a-ede63b0da311'

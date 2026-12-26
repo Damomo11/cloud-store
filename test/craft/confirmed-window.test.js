@@ -353,7 +353,7 @@ function serverFixture (target, triggers, options = {}) {
     else finish()
   }
   const catalog = new ItemCatalog('1.21.11', {}, { serverEnchantmentsFile: '/missing-test-mappings.json' })
-  const config = { craft: { table: { x: 10, y: 64, z: 10 }, confirmTimeoutMs: 150, settleMs: 5, timeoutMs: 5000 } }
+  const config = { craft: { table: { x: 10, y: 64, z: 10 }, confirmTimeoutMs: options.delayMs ? 2000 : 500, settleMs: 5, timeoutMs: 30000 } }
   const executor = createInventoryExecutor(bot, catalog, config, { gotoNear: async () => {} }, (event, details) => events.push({ event, details }))
   const totals = () => catalog.aggregatePrismarineItems(player.slots.slice(9, 45).filter(Boolean)).map(value => [value.itemId, value.amount]).sort()
   return { bot, player, config, executor, step, clicks, events, totals, closedWindows, get shifts () { return shifts },

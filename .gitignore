@@ -1,5 +1,7 @@
 node_modules/
 auth-cache/
+# Prismarine Auth files, including legacy custom profilesFolder paths.
+??????_*-cache.json
 config.json
 config.local.json
 config.json.bak-*
@@ -14,6 +16,9 @@ data/*.db-*
 data/*.sqlite3
 data/*.sqlite3-*
 data/bot-platform-sso.key
+data/server-*.json
+data/mods/
+data/pack-cache/
 *.log
 logs/fatal-protocol-*.bin
 logs/fatal-protocol-*.json

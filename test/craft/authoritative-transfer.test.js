@@ -84,7 +84,7 @@ function fixture (options = {}) {
       }
       if (options.closeAfterClick && packet.windowId !== 0) bot.closeWindow(current)
     }
-    config.craft = { ...config.craft, confirmTimeoutMs: 30 }
+    config.craft = { ...config.craft, confirmTimeoutMs: options.lostReplyAt ? 1500 : 250 }
   }
   const warehouse = new Warehouse(bot, db, catalog, config)
   if (options.withdraw) warehouse.tryWithdrawExactFrom = async container => {

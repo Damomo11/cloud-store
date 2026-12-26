@@ -10,6 +10,7 @@ const SubscriptionManager = require('../src/subscriptions')
 function createContext () {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'cloud-store-subscriptions-'))
   const config = {
+    features: { subscriptions: true },
     admins: [],
     momoOwner: '__momo__',
     storage: { defaultQuotaSlots: 270, defaultCustomWarehouseQuotaSlots: 270 }
@@ -283,7 +284,7 @@ test('all receipt formats credit two decimal places consistently in wallets, led
   assert.equal(manager.getWallet('uuid-a').balanceCents, 3665)
   assert.deepEqual(context.db.db.prepare('SELECT amount_cents AS cents FROM wallet_ledger ORDER BY id').all().map(row => row.cents), [1200, 1230, 1230, 5])
   t.mock.timers.tick(manager.getSettings().paymentSummaryWindowMs)
-  assert.match(notices[0], /4 笔，共 36\.65 TSLC，当前余额 36\.65/)
+  assert.match(notices[0], /4 笔，共 36\.65 游戏币，当前余额 36\.65/)
   const web = require('../src/webServer').prototype
   assert.equal(web.parseTsclCents(0), 0)
   assert.equal(web.parseTsclCents('12.3'), 1230)
@@ -344,7 +345,7 @@ test('last-day upgrade buys a full 30 days, checks the quote and charges only th
   assert.throws(() => web.apiSubscriptionPurchase(session, { ownerUuid, planId, version: original.version }), /重新确认/)
   const body = { ownerUuid, planId, version: quote.version }
   const result = web.apiSubscriptionPurchase(session, body)
-  assert.match(result.message, /2\.95 TSLC/)
+  assert.match(result.message, /2\.95 游戏币/)
   assert.equal(result.entitlement.quotaSlots, 270)
   assert.equal(result.newExpiresAtMs, quote.newExpiresAtMs)
   assert.throws(() => web.apiSubscriptionPurchase(session, body), /重新确认/)

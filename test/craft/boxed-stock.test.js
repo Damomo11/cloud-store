@@ -11,6 +11,7 @@ const { DEFAULT_CONFIG } = require('../../src/config')
 
 function fixture (t) {
   const config = structuredClone(DEFAULT_CONFIG)
+  config.warehouse.quickShulkerExtractionEnabled = true
   const catalog = new ItemCatalog(config.server.version)
   const Item = require('prismarine-item')(catalog.mcData)
   const make = (name, count = 1) => new Item(catalog.mcData.itemsByName[name].id, count)

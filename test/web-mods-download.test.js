@@ -11,6 +11,12 @@ const { DEFAULT_CONFIG } = require('../src/config')
 async function startFixture () {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'cloud-store-mods-'))
   const config = structuredClone(DEFAULT_CONFIG)
+  config.features.mods = true
+  config.web.mods = [
+    { id: 'example', name: 'Example', fileName: 'example.jar', author: 'Team' },
+    { id: 'cloud-store', name: 'Cloud Store', fileName: 'Cloud-Store.jar', author: 'Test', features: ['a', 'b', 'c'] },
+    { id: 'invalid', fileName: '../outside.jar' }
+  ]
   config.web.host = '127.0.0.1'
   config.web.port = 0
   const db = new StoreDb(path.join(directory, 'store.sqlite'), config)
@@ -50,16 +56,16 @@ test('mod list shows both player mods with availability and the admin hint', asy
     const body = await response.json()
     assert.equal(body.ok, true)
     const ids = body.mods.map(mod => mod.id)
-    assert.deepEqual(ids, ['tslhub', 'cloud-store'])
-    const tslhub = body.mods.find(mod => mod.id === 'tslhub')
-    assert.equal(tslhub.author, 'Muuoa')
-    assert.equal(tslhub.name, 'TSL Hub')
+    assert.deepEqual(ids, ['example', 'cloud-store'])
+    const example = body.mods.find(mod => mod.id === 'example')
+    assert.equal(example.author, 'Team')
+    assert.equal(example.name, 'Example')
     const cloudStore = body.mods.find(mod => mod.id === 'cloud-store')
-    assert.equal(cloudStore.author, 'Momorits1917')
+    assert.equal(cloudStore.author, 'Test')
     assert.equal(cloudStore.name, 'Cloud Store')
     assert.ok(Array.isArray(cloudStore.features) && cloudStore.features.length >= 3)
-    // TSLHub 文件还没放上去：available=false 且带提示，而不是直接报错。
-    assert.equal(tslhub.available, false)
+    // Example 文件还没放上去：available=false 且带提示，而不是直接报错。
+    assert.equal(example.available, false)
     // Cloud-Store 文件已在 data/mods/：available=true 且带大小。
     assert.equal(cloudStore.available, true)
     assert.ok(cloudStore.sizeBytes > 0)
@@ -91,8 +97,8 @@ test('unknown mod id and missing file are rejected without crashing the panel', 
     assert.equal(unknown.status, 400)
     assert.equal((await unknown.json()).error, '未知的 mod。')
 
-    // 目录里没有 TSLHub 的文件：stat 直接抛错，走 handle 的 catch 返回 400 JSON。
-    const missing = await fetch(`${fixture.base}/api/mods/download?id=tslhub`)
+    // 目录里没有 Example 的文件：stat 直接抛错，走 handle 的 catch 返回 400 JSON。
+    const missing = await fetch(`${fixture.base}/api/mods/download?id=example`)
     assert.equal(missing.status, 400)
     const body = await missing.json()
     assert.match(body.error, /不存在|data\/mods/)

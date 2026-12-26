@@ -231,6 +231,7 @@ function makeService ({ admin = true } = {}) {
     getRecoveryTask: () => null
   }
   const config = structuredClone(DEFAULT_CONFIG)
+  config.features.dailyTasks = true
   config.server.botName = 'BotA'
   config.commands.msg = '/msg {player} {message}'
   config.debugChat = false
@@ -392,32 +393,21 @@ test('botActions 基础函数：normalizeItemId / findInventoryItem / parseCoord
   assert.equal(botActions.parseCoordinates(['a', '64', '200']), null)
 })
 
-test('menuView 与 dailyTasks 和平台版本保持同源（字节一致）', async () => {
-  const fs = require('node:fs')
-  const path = require('node:path')
-  const platformRoot = path.resolve(__dirname, '..', '..', 'momo-bot-platform', 'smart-runtime')
-  if (!fs.existsSync(platformRoot)) return // 平台仓库不在旁边时跳过
-  for (const file of ['menuView.js', 'dailyTasks.js']) {
-    assert.equal(
-      fs.readFileSync(path.join(__dirname, '..', 'src', file), 'utf8'),
-      fs.readFileSync(path.join(platformRoot, file), 'utf8'),
-      `${file} 与平台版本不同步`
-    )
-  }
+test('每日任务回复使用自定义私聊模板，消息分片计入前后缀长度', () => {
+  const bot = menuBot()
+  whisperDailyTasks(bot, 'Pi', ['长'.repeat(490)], '/tell {player} {message} --end')
+  assert.equal(bot.sent.length, 3)
+  assert.ok(bot.sent.every(msg => /^\/tell Pi \[TestBot 每日任务\] 长+ --end$/.test(msg) && msg.length <= 256))
+  assert.equal(bot.sent.join('').match(/长/g).length, 490)
 })
 
-// ---------- 「做任务」（平台 dailyQuest 同源 + cloud-store JSON 配置） ----------
-
-test('dailyQuest.js 与平台版本保持同源（字节一致）', async () => {
-  const fs = require('node:fs')
-  const path = require('node:path')
-  const platformRoot = path.resolve(__dirname, '..', '..', 'momo-bot-platform', 'smart-runtime')
-  if (!fs.existsSync(platformRoot)) return // 平台仓库不在旁边时跳过
-  assert.equal(
-    fs.readFileSync(path.join(__dirname, '..', 'src', 'dailyQuest.js'), 'utf8'),
-    fs.readFileSync(path.join(platformRoot, 'dailyQuest.js'), 'utf8'),
-    'dailyQuest.js 与平台版本不同步'
-  )
+test('每日任务菜单描述与任务步骤忽略空格匹配，未配置的任务不误选', () => {
+  const { matchRecipe } = require('../src/dailyQuest')
+  const bot = menuBot()
+  bot.currentWindow = dailyWindow()
+  const recipes = { 探索8个不同的区块: [{ type: 'wait', ticks: 10 }] }
+  assert.deepEqual(matchRecipe(recipes, tasks(bot)[2].description), recipes.探索8个不同的区块)
+  assert.equal(matchRecipe(recipes, tasks(bot)[1].description), null)
 })
 
 test('做任务：管理员触发，读任务→跳过正常游玩→按 all 配置执行步骤→重读领奖；非管理员拒绝', async () => {

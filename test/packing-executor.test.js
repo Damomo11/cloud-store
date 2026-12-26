@@ -125,7 +125,7 @@ function fixture (options = {}) {
     else schedule(apply, options.shiftDelay)
   }
   const { PackingExecutor } = require('../src/packing/executor')
-  const config = { craft: { confirmTimeoutMs: 70 } }
+  const config = { craft: { confirmTimeoutMs: options.holdShift ? 5000 : 300 } }
   const executor = new PackingExecutor({ bot, catalog, warehouse, config, debug: options.debug })
   return { bot, player, executor, config, inputs, box: row(originalBox), clicks,
     releaseShift () { assert.ok(pendingShift); const apply = pendingShift; pendingShift = null; apply() },

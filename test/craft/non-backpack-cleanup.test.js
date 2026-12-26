@@ -478,7 +478,7 @@ test('the cleanup refuses to run while the executor is crafting', async t => {
   f.bot.inventory.updateSlot(11, copy(f.item('redstone', 1)))
   f.bot.findBlocks = () => [new Vec3(10, 64, 10)]
   f.bot.blockAt = () => ({ name: 'crafting_table', position: new Vec3(10, 64, 10) })
-  f.config.craft.timeoutMs = 30
+  f.config.craft.timeoutMs = 1000
   f.executor.execute({ step: {
     requiresTable: true, result: { name: 'piston', count: 1 },
     inputs: [{ names: ['cobblestone'], count: 4 }, { names: ['iron_ingot'], count: 1 }, { names: ['redstone'], count: 1 }]

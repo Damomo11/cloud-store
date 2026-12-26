@@ -9,6 +9,7 @@ const { DEFAULT_CONFIG } = require('../src/config')
 
 function fixture (t) {
   const config = structuredClone(DEFAULT_CONFIG)
+  config.warehouse.quickShulkerExtractionEnabled = true
   const db = new StoreDb(':memory:', config)
   t.after(() => db.close())
   const catalog = new ItemCatalog(config.server.version, {}, { serverEnchantmentsFile: '/missing-test-mappings.json' })

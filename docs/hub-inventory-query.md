@@ -1,4 +1,4 @@
-# TSL Hub 库存与建筑查询
+# 客户端库存与建筑查询
 
 旧版 `/api/inventory` 和 `/api/action/withdraw/plan` 保持兼容。所有新接口沿用登录会话和仓库访问权限检查；数量查询不预留、扣账、合成或取货。
 

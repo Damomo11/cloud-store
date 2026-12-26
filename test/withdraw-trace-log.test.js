@@ -89,7 +89,7 @@ test('withdraw teleport logs arrival and chunk readiness separately under its tr
     waitForTeleportChunksReady: () => false
   }
   assert.equal(await CloudStoreService.prototype.teleportToPlayer.call(service, 'Steve', { notify: false, trace, batchId: 'batch-a' }), true)
-  assert.deepEqual(sent, ['/tsl tpa Steve'])
+  assert.deepEqual(sent, ['/tpa Steve'])
   const phases = readTraceLines(directory).filter(line => line.event === 'phase_timing')
   assert.deepEqual(phases.map(line => [line.traceId, line.batchId, line.phase, line.outcome]), [
     [trace.traceId, 'batch-a', 'tpa_arrival', 'ok'], [trace.traceId, 'batch-a', 'tpa_chunks', 'unconfirmed']

@@ -219,9 +219,11 @@ function createDb () {
   }
 }
 
-test('quick shulker extraction defaults to enabled and persists warehouse overrides', () => {
+test('quick shulker extraction defaults to disabled and persists warehouse overrides', () => {
   const fixture = createDb()
   try {
+    assert.equal(fixture.db.isQuickShulkerExtractionEnabled('owner'), false)
+    fixture.db.setQuickShulkerExtractionEnabled('owner', true)
     assert.equal(fixture.db.isQuickShulkerExtractionEnabled('owner'), true)
     fixture.db.setQuickShulkerExtractionEnabled('owner', false)
     assert.equal(fixture.db.isQuickShulkerExtractionEnabled('owner'), false)
@@ -1304,7 +1306,7 @@ test('shulker extraction returns the changed box without an unconditional settle
   assert.equal(result.missing.length, 0)
   assert.equal(returnedTo.chest.chestId, '1,2,3')
   assert.equal(returnedTo.item, newBox)
-  assert.equal(balanceUpdate[0], 'nankinz1')
+  assert.equal(balanceUpdate[0], 'bot')
   assert.equal(balanceUpdate[1].itemKey, newBoxInfo.itemKey)
   assert.equal(balanceUpdate[2][0].amount, 2)
   assert.deepEqual(preparedDetails.reservationContext, { reservationId: 'craft:test' })

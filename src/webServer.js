@@ -12,6 +12,14 @@ const { logLocalError } = require('./localErrorLog')
 const { compactInventory, detailVersion } = require('./inventorySummary')
 const { snapshotConsoleLogs, pushPanelLog, isConsoleLogBufferInstalled } = require('./consoleLogBuffer')
 
+function publicBotAccount (account) {
+  const row = { ...account }
+  delete row.username
+  delete row.profilesFolder
+  if (row.botName?.includes('@')) row.botName = row.minecraftName || 'WarehouseBot'
+  return row
+}
+
 function webStorageOptions (body) {
   const { requestId, maxBots } = body
   if (maxBots !== undefined && (!Number.isSafeInteger(maxBots) || maxBots < 1)) {
@@ -44,6 +52,10 @@ class CloudStoreWebServer {
     this.serviceProvider = serviceProvider
     this.botManagerProvider = botManagerProvider
     this.subscriptions = subscriptions
+    const features = config.features || {}
+    this.features = Object.fromEntries(['subscriptions', 'referrals', 'mods', 'botPlatform', 'dailyTasks']
+      .map(key => [key, features[key] === true]))
+    this.setup = null
     this.sessions = new Map()
     this.loginFailures = new Map()
     this.loginChallenges = new Map()
@@ -65,6 +77,11 @@ class CloudStoreWebServer {
     })
     this.server.listen(port, host, () => {
       const actualPort = this.server.address()?.port || port
+      if (this.botManagerProvider?.()?.list?.().length === 0) {
+        this.setup = { code: crypto.randomBytes(12).toString('hex'), expiresAt: Date.now() + 15 * 60 * 1000 }
+        // Keep the bootstrap code out of the dashboard log buffer.
+        process.stdout.write(`[setup] 首次添加 Bot 的一次性设置码（15 分钟内有效）：${this.setup.code}\n`)
+      }
       console.log(`[web] cloud store panel listening on ${this.publicUrl(actualPort)}`)
     })
   }
@@ -103,6 +120,15 @@ class CloudStoreWebServer {
       return this.sendText(res, 400, 'Bad request')
     }
     try {
+      if ((!this.features.mods && url.pathname.startsWith('/api/mods')) ||
+          (!this.features.botPlatform && url.pathname === '/bot-platform') ||
+          (!this.features.subscriptions && /^\/api\/(?:subscriptions|admin\/subscription)(?:\/|$)/.test(url.pathname)) ||
+          (!this.features.referrals && /^\/api\/(?:admin\/)?referrals(?:\/|$)/.test(url.pathname))) {
+        return this.sendJson(res, { ok: false, error: '此服务器未启用该功能。' }, 404)
+      }
+      if (req.method === 'POST' && url.pathname === '/api/setup/bot') {
+        return this.sendJson(res, this.setupFirstBot(await this.readBody(req), this.clientIp(req)))
+      }
       const session = this.getSession(req, res)
       if (req.method === 'GET' && url.pathname === '/bot-platform') return await this.openBotPlatform(res, session)
       if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/admin')) return this.sendHtml(res, HTML)
@@ -425,21 +451,59 @@ class CloudStoreWebServer {
     }
   }
 
+  setupFirstBot (body, ip) {
+    this.assertLoginAllowed(ip)
+    const manager = this.requireBotManager()
+    if (!this.setup || manager.list().length) throw Object.assign(new Error('首次设置已关闭。'), { status: 409 })
+    if (Date.now() >= this.setup.expiresAt) throw new Error('设置码已过期，请重启服务或在终端运行 npm run bots。')
+    const code = Buffer.from(String(body.code || '').trim())
+    const expected = Buffer.from(this.setup.code)
+    if (code.length !== expected.length || !crypto.timingSafeEqual(code, expected)) {
+      this.recordLoginFailure(ip)
+      throw Object.assign(new Error('设置码错误，请检查服务终端。'), { status: 401 })
+    }
+    // Only create the first account. No web session, token or admin role is issued.
+    const account = manager.add({ auth: body.auth, botName: body.botName })
+    this.setup = null
+    this.clearLoginFailure(ip)
+    return { ok: true, message: account.auth === 'offline'
+      ? '离线 Bot 正在连接，进服后即可在游戏中私聊它。'
+      : '请查看服务终端，使用 Microsoft 设备码完成授权。' }
+  }
+
+  whisperCommand (message) {
+    const template = this.config.commands?.msg || '/msg {player} {message}'
+    return template.replaceAll('{player}', () => this.botDisplayName()).replaceAll('{message}', () => message)
+  }
+
+  get localDelivery () {
+    return this.config?.commands?.home === '' && this.config?.commands?.tpa === ''
+  }
+
   apiMe (session) {
+    const site = {
+      siteTitle: this.config.web?.title || '云仓库',
+      whisperTemplate: this.whisperCommand('{message}'),
+      localDelivery: this.localDelivery,
+      features: this.features,
+      needsSetup: Boolean(this.setup && !this.botManagerProvider?.()?.list?.().length)
+    }
     if (!session.user) {
       return {
         ok: true,
+        ...site,
         loggedIn: false,
         botName: this.botDisplayName(),
         bots: this.cloudStoreBots(),
-        hint: `请先在游戏内输入：/msg ${this.botDisplayName()} 设置密码 你的密码`
+        hint: '请先在游戏内输入 ' + this.whisperCommand('设置密码 你的仓库密码')
       }
     }
     const user = this.decorateUser(session.user)
     const autoRegistrationMessage = this.tryAutoRegisterOnWebLogin(user)
-    const subscriptionData = this.subscriptions ? this.subscriptions.mySubscriptionData(user) : null
+    const subscriptionData = this.features.subscriptions && this.subscriptions ? this.subscriptions.mySubscriptionData(user) : null
     return {
       ok: true,
+      ...site,
       loggedIn: true,
       user,
       botName: this.botDisplayName(),
@@ -472,35 +536,12 @@ class CloudStoreWebServer {
     }
   }
 
-  // 玩家自研云仓库客户端 mod 列表：导航页展示 + 从 data/mods/ 目录直接下载。
-  // 玩家在游戏内 GUI 里点存/取，等价于私聊机器人发对应命令，服务器不需要装任何 mod。
   modCatalog () {
-    return [
-      {
-        id: 'tslhub',
-        name: 'TSL Hub',
-        author: 'Muuoa',
-        version: '0.10.30',
-        fileName: 'TSLHub-0.10.30-MC1.21.x-26.3-Universal.jar',
-        description: 'Muuoa 写的云仓库客户端 mod：游戏内 GUI 直接存取云仓库，附带取货与合成、传送 / 修装备等日常助手功能，支持自动更新。',
-        tagline: '功能更全的日常助手',
-        features: ['游戏内 GUI 存取云仓库', '取货与合成快捷面板', '传送 / 修装备 / 自动飞行等助手功能', '支持自动更新'],
-        environment: 'Fabric 客户端 mod',
-        versions: 'MC 1.21.x ~ 26.3（一份 Universal jar 自动适配）'
-      },
-      {
-        id: 'cloud-store',
-        name: 'Cloud Store',
-        author: 'Momorits1917',
-        version: '0.3.0',
-        fileName: 'Cloud-Store-0.3.0-26.3fix.jar',
-        description: 'Momorits1917 写的云仓库客户端 mod：专注云仓库本体的轻量 GUI，界面简洁直观，只保留存取查询常用操作。',
-        tagline: '专注云仓库的轻量选择',
-        features: ['游戏内 GUI 存取云仓库', '个人 / 组织仓库快捷操作', '多物品一次取出', '界面轻量，操作直观'],
-        environment: 'Fabric 客户端 mod',
-        versions: 'MC 26.1 ~ 26.3'
-      }
-    ]
+    // Explicit allowlist only. Never serve arbitrary paths from the data folder.
+    return (this.config.web?.mods || []).filter(mod =>
+      typeof mod?.id === 'string' && /^[a-zA-Z0-9_-]+$/.test(mod.id) &&
+      typeof mod.fileName === 'string' && /^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.jar$/i.test(mod.fileName)
+    ).map(mod => ({ ...mod, name: mod.name || mod.id, features: Array.isArray(mod.features) ? mod.features : [] }))
   }
 
   modFileName (id) {
@@ -566,12 +607,12 @@ class CloudStoreWebServer {
     if (this.subscriptions) return this.subscriptions.getOwnerEntitlement(ownerUuid)
     const isCustom = ownerUuid.startsWith('vault:')
     const defaultSlots = isCustom
-      ? (this.config.storage?.defaultCustomWarehouseQuotaSlots || this.config.storage?.defaultQuotaSlots || 270)
-      : (this.config.storage?.defaultQuotaSlots || 270)
+      ? (this.config.storage?.defaultCustomWarehouseQuotaSlots ?? this.config.storage?.defaultQuotaSlots ?? 270)
+      : (this.config.storage?.defaultQuotaSlots ?? 270)
     return {
       quotaSlots: this.db.getQuotaSlots(ownerUuid, defaultSlots),
       quotaMode: this.db.getQuotaOverride?.(ownerUuid) ? 'custom' : 'plan',
-      referralBonusSlots: this.db.hasPersonalWarehouse?.(ownerUuid) ? this.db.referrals?.bonusSlots(ownerUuid) || 0 : 0
+      referralBonusSlots: this.features.referrals && this.db.hasPersonalWarehouse?.(ownerUuid) ? this.db.referrals?.bonusSlots(ownerUuid) || 0 : 0
     }
   }
 
@@ -598,7 +639,7 @@ class CloudStoreWebServer {
     return {
       ok: true,
       ...result,
-      message: `订阅成功，已扣除 ${this.requireSubscriptions().formatCents(result.priceCents)} TSLC，到期时间 ${this.formatTimestampMs(result.newExpiresAtMs)}。`
+      message: `订阅成功，已扣除 ${this.requireSubscriptions().formatCents(result.priceCents)} 游戏币，到期时间 ${this.formatTimestampMs(result.newExpiresAtMs)}。`
     }
   }
 
@@ -619,7 +660,7 @@ class CloudStoreWebServer {
   }
 
   botPlatformUrl () {
-    return String(this.config.web?.botPlatformUrl || 'http://127.0.0.1:8788').replace(/\/+$/, '')
+    return String(this.config.web?.botPlatformUrl || '').replace(/\/+$/, '')
   }
 
   botPlatformHealthUrl () {
@@ -1250,7 +1291,7 @@ class CloudStoreWebServer {
     const user = this.db.getWebUserByToken(token)
     if (!user) {
       this.recordLoginFailure(ip)
-      const error = new Error(`登录密码错误。请在游戏内输入：/msg ${this.botDisplayName()} 设置密码 你的密码`)
+      const error = new Error('登录密码错误。请在游戏内输入 ' + this.whisperCommand('设置密码 你的仓库密码'))
       error.status = 401
       throw error
     }
@@ -1294,7 +1335,7 @@ class CloudStoreWebServer {
       ok: true,
       id: challenge.id,
       code,
-      command: `/msg ${this.botDisplayName()} 登录 ${code}`,
+      command: this.whisperCommand('登录 ' + code),
       expiresAt: challenge.expiresAt,
       ttlMs
     }
@@ -1322,7 +1363,7 @@ class CloudStoreWebServer {
       ok: true,
       status,
       code: challenge.code,
-      command: `/msg ${this.botDisplayName()} 登录 ${challenge.code}`,
+      command: this.whisperCommand('登录 ' + challenge.code),
       expiresAt: challenge.expiresAt,
       remainingMs: Math.max(0, challenge.expiresAt - Date.now())
     }
@@ -1516,7 +1557,7 @@ class CloudStoreWebServer {
   apiAdminBots (session) {
     this.requireAdmin(session)
     const manager = this.requireBotManager()
-    return { ok: true, rows: manager.list(), auth: 'microsoft_oauth2_device_code' }
+    return { ok: true, rows: manager.list().map(publicBotAccount), authModes: ['offline', 'microsoft'] }
   }
 
   apiAdminUsers (session) {
@@ -2050,7 +2091,7 @@ GET /api/admin/inventory/slots?ownerUuid=归属UUID&itemKey=物品key
     else if (operation === 'add') wallet = subscriptions.adjustBalance(player.uuid, player.username, cents, { ...meta, type: 'admin_balance_add' })
     else if (operation === 'subtract') wallet = subscriptions.adjustBalance(player.uuid, player.username, -cents, { ...meta, type: 'admin_balance_subtract' })
     else throw new Error('余额操作无效。')
-    return { ok: true, wallet, message: `已把 ${player.username} 的余额调整为 ${wallet.balance} TSLC。` }
+    return { ok: true, wallet, message: `已把 ${player.username} 的余额调整为 ${wallet.balance} 游戏币。` }
   }
 
   apiAdminSubscriptionCancel (session, body) {
@@ -2086,7 +2127,7 @@ GET /api/admin/inventory/slots?ownerUuid=归属UUID&itemKey=物品key
 
   parseTsclCents (value) {
     const cents = parseTslcCents(value)
-    if (cents === null) throw new Error('TSLC 金额必须是安全范围内的非负数，最多两位小数。')
+    if (cents === null) throw new Error('游戏币金额必须是安全范围内的非负数，最多两位小数。')
     return cents
   }
 
@@ -2117,10 +2158,10 @@ GET /api/admin/inventory/slots?ownerUuid=归属UUID&itemKey=物品key
   apiAdminBotAdd (session, body) {
     this.requireAdmin(session)
     const account = this.requireBotManager().add({
-      username: body.username,
+      auth: body.auth,
       botName: body.botName
     })
-    return { ok: true, account, message: '账号已添加，正在请求微软 OAuth2 登录。' }
+    return { ok: true, account: publicBotAccount(account), message: account.auth === 'offline' ? '离线 Bot 已添加，正在连接。' : '账号已添加，请按设备码提示授权。' }
   }
 
   apiAdminBotEnabled (session, body) {
@@ -2129,7 +2170,7 @@ GET /api/admin/inventory/slots?ownerUuid=归属UUID&itemKey=物品key
     const account = this.requireBotManager().setEnabled(String(body.id || ''), enabled)
     return {
       ok: true,
-      account,
+      account: publicBotAccount(account),
       message: enabled ? '账号正在启动。' : '账号已停止领取新任务，当前任务完成后下线。'
     }
   }
@@ -2137,7 +2178,7 @@ GET /api/admin/inventory/slots?ownerUuid=归属UUID&itemKey=物品key
   apiAdminBotDelete (session, body) {
     this.requireAdmin(session)
     const account = this.requireBotManager().remove(String(body.id || ''))
-    return { ok: true, account, message: '账号已删除，当前任务完成后下线。' }
+    return { ok: true, account: publicBotAccount(account), message: '账号已删除，当前任务完成后下线。' }
   }
 
   apiAdminForceRestart (session, body = {}) {
@@ -2303,7 +2344,7 @@ GET /api/admin/inventory/slots?ownerUuid=归属UUID&itemKey=物品key
     if (!ownerUuid || String(body.confirmOwnerUuid || '') !== ownerUuid) throw new Error('删除确认信息不正确。')
     this.ensureWarehouseDeletionSafe(ownerUuid)
     const result = this.db.deletePersonalWarehouseToMomo(ownerUuid, admin.username)
-    return { ok: true, message: `已删除 ${result.ownerUsername} 的个人仓库，${result.itemTypes} 种、共 ${result.totalAmount} 件物品已转入 momo。` }
+    return { ok: true, message: `已删除 ${result.ownerUsername} 的个人仓库，${result.itemTypes} 种、共 ${result.totalAmount} 件物品已转入暂存仓。` }
   }
 
   apiAdminDeleteOrganizationWarehouse (session, body) {
@@ -2314,7 +2355,7 @@ GET /api/admin/inventory/slots?ownerUuid=归属UUID&itemKey=物品key
     const ownerUuid = `vault:${warehouse.nameLower}`
     this.ensureWarehouseDeletionSafe(ownerUuid)
     const result = this.db.deleteCustomWarehouseToMomo(warehouse.name, admin.username)
-    return { ok: true, message: `已删除组织仓库 ${warehouse.name}，${result.itemTypes} 种、共 ${result.totalAmount} 件物品已转入 momo。` }
+    return { ok: true, message: `已删除组织仓库 ${warehouse.name}，${result.itemTypes} 种、共 ${result.totalAmount} 件物品已转入暂存仓。` }
   }
 
   apiAdminInventory (session, url) {
@@ -3475,7 +3516,7 @@ GET /api/admin/inventory/slots?ownerUuid=归属UUID&itemKey=物品key
     if (!ownerUuid) throw new Error('缺少仓库。')
     const entitlement = this.requireSubscriptions().restorePlanQuota(ownerUuid)
     this.db.addTransaction('web_admin_quota_restore', 'ok', ownerUuid, this.db.ownerLabel(ownerUuid), [], `admin=${user.username}; quota_slots=${entitlement.quotaSlots}`)
-    return { ok: true, entitlement, message: `已恢复 ${this.db.ownerLabel(ownerUuid)} 的套餐额度。` }
+    return { ok: true, entitlement, message: `已恢复 ${this.db.ownerLabel(ownerUuid)} 的默认额度。` }
   }
 
   apiAdminQuickShulkerExtractionSave (session, body) {
@@ -3646,7 +3687,7 @@ GET /api/admin/inventory/slots?ownerUuid=归属UUID&itemKey=物品key
       deposit: '存货',
       deposit_session: '存货记录',
       sync: '同步仓库',
-      residual_to_momo: '残留记入 momo',
+      residual_to_momo: '残留记入暂存仓',
       momo_residual_physical_store: '残留实物入库',
       withdraw_failed_return: '取货失败回收入库',
       withdraw_tpa_timeout: '取货超时回收入库',
@@ -3667,10 +3708,10 @@ GET /api/admin/inventory/slots?ownerUuid=归属UUID&itemKey=物品key
       web_transfer_in: '仓库转入',
       item_identity_update: '同格物品更新',
       web_admin_mismatch_deduct: '异常扣除',
-      web_admin_mismatch_transfer_out: '多余物品从 momo 转出',
+      web_admin_mismatch_transfer_out: '多余物品从暂存仓转出',
       web_admin_mismatch_transfer: '多余物品转入库存',
       warehouse_delete_transfer_out: '删除仓库转出',
-      warehouse_delete_transfer_in: '删除仓库转入 momo',
+      warehouse_delete_transfer_in: '删除仓库转入暂存仓',
       web_admin_organization_member_add: '管理员添加组织成员',
       web_admin_organization_member_remove: '管理员删除组织成员',
       web_admin_organization_member_role: '管理员设置组织身份',
@@ -3710,7 +3751,7 @@ GET /api/admin/inventory/slots?ownerUuid=归属UUID&itemKey=物品key
     const text = String(message || '').trim()
     if (!text) return ''
     const fixed = {
-      already_accounted_as_momo: '已提前记入 momo',
+      already_accounted_as_momo: '已提前记入暂存仓',
       'flush residual before task': '任务前清理残留'
     }
     if (fixed[text]) return fixed[text]
@@ -3769,16 +3810,16 @@ GET /api/admin/inventory/slots?ownerUuid=归属UUID&itemKey=物品key
       player_left: '玩家离开超过距离',
       timeout: '等待时间结束',
       deposit_storing: '入库中',
-      deposit_teleport_to_player: '等待玩家接受传送',
+      deposit_teleport_to_player: this.localDelivery ? '核对存货玩家的位置' : '等待玩家接受传送',
       deposit_collecting: '收集物品中',
-      deposit_return_home: '返回仓库中',
+      deposit_return_home: this.localDelivery ? '准备入库' : '返回仓库中',
       prepare_deposit: '准备存货',
       prepare_withdraw: '准备取货',
       withdraw_from_chests: '从木桶取货',
-      withdraw_teleport_to_player: '等待玩家接受传送',
-      withdraw_tpa_timeout_return_home: '传送超时返回仓库',
-      withdraw_dropping: '交付物品',
-      withdraw_return_home: '返回仓库',
+      withdraw_teleport_to_player: this.localDelivery ? '核对取货玩家的位置' : '等待玩家接受传送',
+      withdraw_tpa_timeout_return_home: this.localDelivery ? '无法确认收货人，正在回存物品' : '传送超时返回仓库',
+      withdraw_dropping: this.localDelivery ? '正在现场交付物品' : '交付物品',
+      withdraw_return_home: this.localDelivery ? '正在结束取货' : '返回仓库',
       disconnect: '断线重连',
       quota_check: '检查额度',
       death: '机器人死亡',
@@ -3882,17 +3923,17 @@ GET /api/admin/inventory/slots?ownerUuid=归属UUID&itemKey=物品key
       start: '任务启动中',
       queued: '任务排队中',
       prepare_deposit: '准备存货',
-      deposit_teleport_to_player: '发送 tpa 中',
+      deposit_teleport_to_player: this.localDelivery ? '核对存货玩家的位置' : '发送 tpa 中',
       deposit_collecting: '收集物品中',
-      deposit_return_home: '返回仓库中',
+      deposit_return_home: this.localDelivery ? '准备入库' : '返回仓库中',
       deposit_storing: '入库中',
       prepare_withdraw: '准备取货',
       withdraw_from_chests: '正在从木桶取货',
       withdraw_wait_handoff: '等待同一玩家的上一批交付结束',
-      withdraw_teleport_to_player: `已发送 tpa，等待 ${target} 接受`,
-      withdraw_tpa_timeout_return_home: '对方未接受，正在回仓库',
-      withdraw_dropping: `${target} 已接受，正在丢物品`,
-      withdraw_return_home: '取货完成，正在回仓库',
+      withdraw_teleport_to_player: this.localDelivery ? '核对取货玩家的位置' : `已发送 tpa，等待 ${target} 接受`,
+      withdraw_tpa_timeout_return_home: this.localDelivery ? '无法确认收货人，正在回存物品' : '对方未接受，正在回仓库',
+      withdraw_dropping: this.localDelivery ? '正在现场交付物品' : `${target} 已接受，正在丢物品`,
+      withdraw_return_home: this.localDelivery ? '正在结束取货' : '取货完成，正在回仓库',
       quota_check: '检查额度中'
     }
     const message = labels[active.phase] || '任务进行中'
@@ -3903,8 +3944,8 @@ GET /api/admin/inventory/slots?ownerUuid=归属UUID&itemKey=物品key
   }
 
   botDisplayName () {
-    const value = String(this.serviceProvider()?.bot?.username || this.config.server?.botName || this.config.server?.username || '').trim()
-    return value && !value.includes('@') ? value : 'NanKinz1'
+    const value = String(this.serviceProvider()?.bot?.username || this.cloudStoreBots()[0]?.name || this.config.server?.botName || '').trim()
+    return value && !value.includes('@') ? value : 'WarehouseBot'
   }
 
   // 全部云仓库 bot（无论是否在线）：客户端私聊发货时从名单里挑在线的用。
@@ -4126,6 +4167,7 @@ function parseCookies (header) {
 
 const adminUI = require('./webAdmin')
 const accountUI = require('./webAccounts')
+const shellUI = require('./webShell')
 const HTML = `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -4141,7 +4183,7 @@ const HTML = `<!doctype html>
       --panel2: #202022;
       --line: #2a2a2f;
       --text: #f1efe8;
-      --muted: #8c8b91;
+      --muted: #aaa9af;
       --gold: #f4c15d;
       --orange: #f0a96a;
       --danger: #ff6b6b;
@@ -4154,10 +4196,10 @@ const HTML = `<!doctype html>
       overflow: hidden;
       background: var(--bg);
       color: var(--text);
-      font: 15px/1.5 "Microsoft YaHei", system-ui, sans-serif;
+      font: 15px/1.5 system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
       letter-spacing: 0;
     }
-    .app { height: 100vh; min-height: 0; display: grid; grid-template-columns: 250px minmax(0, 1fr); overflow: hidden; }
+    .app { height: 100vh; min-height: 0; display: grid; grid-template-columns: 222px minmax(0, 1fr); overflow: hidden; }
     aside {
       background: var(--side);
       border-right: 1px solid var(--line);
@@ -4169,8 +4211,6 @@ const HTML = `<!doctype html>
       min-height: 0;
       overflow: hidden;
     }
-    .brand { font-size: 30px; font-weight: 800; color: var(--text); }
-    .brand span { color: var(--orange); }
     nav { flex: 1 1 auto; border-top: 1px solid var(--line); padding-top: 14px; display: grid; gap: 8px; overflow-y: auto; min-height: 0; align-content: start; }
     .navbtn {
       width: 100%;
@@ -4185,7 +4225,6 @@ const HTML = `<!doctype html>
       font-size: 16px;
       text-decoration: none;
     }
-    .navbtn.active { background: #2a251e; color: var(--gold); }
     .userbox { margin-top: auto; flex: 0 0 auto; border-top: 1px solid var(--line); padding-top: 20px; color: var(--gold); background: var(--side); }
     .dot { display: inline-block; width: 8px; height: 8px; border-radius: 99px; background: var(--green); margin-right: 9px; }
     button, input, select {
@@ -4202,17 +4241,7 @@ const HTML = `<!doctype html>
     button.solid { background: var(--gold); color: #1a1510; border-color: var(--gold); font-weight: 700; }
     button.ghost { color: var(--muted); }
     button.danger { color: #ffb1b1; border-color: #763f3f; background: #2a1717; }
-    main { min-width: 0; height: 100vh; overflow-y: auto; padding: 40px; }
-    .hero {
-      border: 1px solid var(--line);
-      background: var(--panel);
-      border-radius: 9px;
-      padding: 24px 30px;
-      font-size: 23px;
-      margin-bottom: 26px;
-    }
-    .hero strong { color: #fff; font-weight: 800; }
-    .quota-inline { margin-left: 14px; color: var(--gold); font-size: 15px; white-space: nowrap; }
+    main { min-width: 0; height: 100vh; overflow-y: auto; padding: clamp(20px, 3vw, 48px); }
     .toolbar { display: flex; gap: 10px; align-items: center; margin-bottom: 18px; flex-wrap: wrap; }
     .toolbar input { min-width: 260px; }
     .toolbar select { min-width: 210px; }
@@ -4360,7 +4389,6 @@ const HTML = `<!doctype html>
     .player-option > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .player-option .ping { flex: 0 0 auto; color: var(--muted); font-size: 12px; white-space: nowrap; }
     .player-empty { padding: 9px; color: var(--muted); font-size: 13px; }
-    .litematicbar { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px; align-items: start; margin: -6px 0 14px; }
     .litematic-result {
       border: 1px solid var(--line);
       border-radius: 8px;
@@ -4770,38 +4798,6 @@ const HTML = `<!doctype html>
       color: #e7e2d8;
     }
     .nbt-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--line); }
-    .login {
-      max-width: 560px;
-      margin: 11vh auto;
-      background: var(--panel);
-      border: 1px solid var(--line);
-      border-radius: 10px;
-      padding: 32px;
-    }
-    .codebox {
-      font-size: 44px;
-      font-weight: 800;
-      color: var(--gold);
-      letter-spacing: 6px;
-      background: #111;
-      border: 1px solid #2c2c33;
-      border-radius: 8px;
-      padding: 16px;
-      text-align: center;
-      margin: 18px 0;
-    }
-    .login-tabs { display: flex; gap: 8px; margin: 18px 0 10px; }
-    .login-tabs button { flex: 1; }
-    .login-tabs button.active { color: var(--gold); border-color: #4a3921; background: #1b1712; }
-    .login-wait {
-      border: 1px solid var(--line);
-      background: #121214;
-      border-radius: 8px;
-      padding: 14px;
-      margin-top: 14px;
-    }
-    .login-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
-    .toast { min-height: 24px; color: var(--gold); }
     .statusbar { min-height: 24px; color: var(--green); margin: -8px 0 14px; }
     .alias-mode .item { outline: 1px solid #5d492a; }
     .alias-mode .item:hover { border-color: var(--gold); background: #211b12; }
@@ -4827,95 +4823,79 @@ const HTML = `<!doctype html>
       .mods-grid { grid-template-columns: minmax(0, 1fr); }
       .subscription-grid { grid-template-columns: minmax(0, 1fr); }
       .admin-subscription-layout, .settings-grid { grid-template-columns: 1fr; }
-      .litematicbar { grid-template-columns: 1fr; }
       .command-row { grid-template-columns: 1fr; }
     }
     ${adminUI.styles}
     ${accountUI.styles}
+    ${shellUI.styles}
   </style>
 </head>
 <body>
-  <div id="login" class="login hidden">
-    <div class="brand"><span>云</span>仓库</div>
-    <div class="login-tabs">
-      <button id="loginCodeTab" class="active" type="button">临时验证码</button>
-      <button id="loginTokenTab" type="button">密码登录</button>
-    </div>
-    <section id="loginCodePanel">
-      <p class="muted">点击获取验证码，然后复制命令到游戏内发送。</p>
-      <button id="loginCodeStart" class="solid" style="width:100%">获取验证码</button>
-      <div id="loginCodeWait" class="login-wait hidden">
-        <div class="muted">请在游戏内发送：</div>
-        <div class="codebox" id="loginCodeCommand" style="font-size:20px;letter-spacing:0;text-align:left;word-break:break-all">/msg bot 登录 000000</div>
-        <div id="loginCodeStatus" class="muted">等待验证...</div>
-        <div class="login-actions">
-          <button id="loginCodeCopy" class="primary" type="button">复制命令</button>
-          <button id="loginCodeCancel" class="ghost" type="button">取消</button>
-        </div>
-      </div>
-    </section>
-    <section id="loginTokenPanel" class="hidden">
-      <p class="muted">首次使用请在游戏内输入：</p>
-      <div class="codebox" id="loginCommand" style="font-size:22px;letter-spacing:0">/msg bot 设置密码 xxx</div>
-      <div class="withdrawbar" style="grid-template-columns:1fr auto;margin:18px 0 8px">
-        <input id="tokenInput" type="password" placeholder="输入你设置的登录密码">
-        <button id="loginBtn" class="solid">登录</button>
-      </div>
-      <p class="muted">例如：<code id="loginExample">/msg bot 设置密码 1234</code>。每次设置都会覆盖旧密码。</p>
-    </section>
-  </div>
+  ${shellUI.login}
 
   <div id="app" class="app hidden">
     <aside>
-      <div class="brand"><span>云</span>仓库</div>
-      <nav id="playerNav">
+      ${shellUI.brand}
+      <button id="playerMenuToggle" aria-controls="playerNav" aria-expanded="false">菜单</button>
+      <nav id="playerNav" aria-label="仓库菜单">
         <button class="navbtn active" data-view="inventory">▦　库存</button>
         <button class="navbtn" data-view="transactions">▤　交易记录</button>
-        <button class="navbtn" data-view="subscriptions">◇　订阅</button>
-        <button class="navbtn" data-view="referrals">✉　邀请码</button>
-        <button class="navbtn" data-view="my">☺　我的</button>
-        <button id="warehouseAdminLink" class="navbtn hidden" data-view="warehouseAdmin">♜　组织管理</button>
-        <button class="navbtn" data-view="mods">๑　Mod 下载</button>
-        <button class="navbtn" data-view="help">？　帮助</button>
-        <button id="botPlatformLink" class="navbtn" type="button">⌘　Bot 自托管平台</button>
-        <button id="adminLink" class="navbtn hidden" data-view="admin">▣　管理</button>
+        <button class="navbtn hidden" data-feature="subscriptions" data-view="subscriptions">◇　订阅</button>
+        <button class="navbtn hidden" data-feature="referrals" data-view="referrals">✉　邀请码</button>
+        <button class="navbtn" data-view="my">◎　我的仓库</button>
+        <button id="warehouseAdminLink" class="navbtn hidden" data-view="warehouseAdmin">◫　组织管理</button>
+        <button class="navbtn hidden" data-feature="mods" data-view="mods">↓　Mod 下载</button>
+        <button class="navbtn" data-view="help">ⓘ　使用帮助</button>
+        <button id="botPlatformLink" class="navbtn hidden" data-feature="botPlatform" type="button">↗　Bot 自托管平台</button>
+        <button id="adminLink" class="navbtn hidden" data-view="admin">⚙　管理面板</button>
       </nav>
       ${adminUI.navigation}
       <div class="userbox">
         <div><span class="dot"></span><span id="username">-</span></div>
-        <div id="sidebarSubscription" class="user-subscription"><strong>0.00 TSLC</strong><span>套餐信息加载中</span></div>
-        <button id="logout" class="ghost" style="width:100%;margin-top:18px">登出</button>
+        <div id="sidebarSubscription" class="user-subscription hidden" data-feature="subscriptions"><span>套餐信息加载中</span></div>
+        <button id="logout" class="ghost">退出登录</button>
       </div>
     </aside>
     <main>
-      <div id="inventoryHero" class="hero">欢迎回来，<strong id="heroName">-</strong>。 共 <strong id="heroTypes">0</strong> 种物品，<strong id="heroAmount">0</strong> 件。 <span id="heroReserved" class="quota-inline"></span><span id="inventoryQuota" class="quota-inline">仓库额度 0/0格</span></div>
-      <section id="inventoryView">
-        <div class="toolbar">
-          <div class="title">远程存储 <span id="loaded" class="muted">0/0 种已加载</span></div>
-          <select id="owner"></select>
-          <button id="setDefaultOwner" class="primary">设为默认</button>
-          <label class="toolbar-check" title="勾选：显示潜影盒；不勾选：潜影盒内容与散装物品合并显示"><input id="shulkerBoxView" type="checkbox">显示潜影盒</label>
-          <input id="search" placeholder="搜索物品、ID、6位码...">
-          <button id="aliasMode" class="primary">物品别名</button>
-          <button id="deposit" class="primary">远程存储</button>
-          <button id="inventoryTransferOpen" type="button" class="primary" disabled>转账</button>
-          <button id="refresh" class="primary">刷新</button>
+      <header id="inventoryHero">
+        <div class="warehouse-title">
+          <div><span id="heroName" class="muted"></span><h1>库存总览</h1></div>
+          <select id="owner" aria-label="选择仓库"></select>
+          <button id="setDefaultOwner">设为默认</button>
         </div>
+        <div class="inventory-summary">
+          <div><span>物品种类</span><strong id="heroTypes">0</strong></div>
+          <div><span>物品总数</span><strong id="heroAmount">0</strong></div>
+          <div class="capacity"><span>仓库容量</span><strong id="inventoryQuota">0 / 0 格</strong>
+            <progress id="capacityMeter" aria-label="已用容量" value="0" max="1"></progress>
+          </div>
+        </div>
+        <span id="heroReserved"></span>
+      </header>
+      <section id="inventoryView">
+        <p id="deliveryHint" class="delivery-hint"></p>
+        <div class="toolbar">
+          <input id="search" type="search" aria-label="搜索物品" placeholder="搜索物品、ID 或 6 位码">
+          <label class="toolbar-check" title="勾选：显示潜影盒；不勾选：潜影盒内容与散装物品合并显示"><input id="shulkerBoxView" type="checkbox">显示潜影盒</label>
+          <button id="aliasMode">物品别名</button>
+          <button id="litematicPick">上传投影</button>
+          <input id="litematicFile" class="hidden" type="file" accept=".litematic">
+          <button id="inventoryTransferOpen" type="button" disabled>转账</button>
+          <button id="refresh">刷新</button>
+          <button id="deposit" class="primary">远程存储</button>
+        </div>
+        <div id="litematicResult" class="litematic-result hidden"></div>
         <p id="inventoryTransferNotice" class="statusbar hidden" role="status"></p>
         <div class="withdrawbar">
           <div id="selectedList" class="selected-list"><span class="selected-empty">点击物品加入待取列表</span></div>
           <div class="target-player-box">
-            <input id="targetPlayer" autocomplete="off" placeholder="目标玩家，默认自己">
+            <input id="targetPlayer" aria-label="目标玩家" autocomplete="off" placeholder="目标玩家，默认自己">
             <div id="onlinePlayers" class="player-menu hidden"></div>
           </div>
           <button id="withdraw" class="solid">取货</button>
         </div>
-        <div class="litematicbar">
-          <button id="litematicPick" class="primary">上传投影</button>
-          <input id="litematicFile" class="hidden" type="file" accept=".litematic">
-          <div id="litematicResult" class="litematic-result hidden"></div>
-        </div>
         <div id="activeStatus" class="statusbar hidden"></div>
+        <div class="inventory-heading"><h2>库存物品</h2><span id="loaded" class="muted">正在加载…</span></div>
         <div id="inventory" class="panel"></div>
         <dialog id="inventoryTransferDialog" aria-labelledby="inventoryTransferTitle">
           <h2 id="inventoryTransferTitle">库存转账</h2>
@@ -4965,7 +4945,7 @@ const HTML = `<!doctype html>
       <section id="subscriptionsView" class="hidden">
         <div class="toolbar"><div class="title">订阅中心</div><button id="subscriptionRefresh" class="primary">刷新</button></div>
         <div class="subscription-hero">
-          <div><div class="muted">TSLC 可用余额</div><div id="subscriptionBalance" class="subscription-balance">0.00 TSLC</div><div id="subscriptionTimeStatus" class="muted"></div></div>
+          <div><div class="muted">游戏币 可用余额</div><div id="subscriptionBalance" class="subscription-balance">0.00 游戏币</div><div id="subscriptionTimeStatus" class="muted"></div></div>
           <div><strong>游戏内充值</strong><div id="subscriptionTopupBots" class="muted">正在获取在线 Bot...</div><div class="muted">使用服务器命令 /pay Bot名称 金额</div></div>
         </div>
         <p class="plan-guide">升级立即生效，原套餐未用部分可抵扣。剩余不足 30 天，按新套餐从今天起买满 30 天。剩余超过 30 天，按原到期日补差价。到期后可换低档套餐。</p>
@@ -5056,6 +5036,7 @@ const HTML = `<!doctype html>
         <div class="toolbar">
           <div class="title">帮助</div>
         </div>
+        <p id="helpDelivery" class="delivery-hint"></p>
         <div class="help-layout">
           <section class="help-section">
             <div class="help-head">
@@ -5068,7 +5049,7 @@ const HTML = `<!doctype html>
                   <div class="command-name">设置网页密码</div>
                   <div class="command-desc">每次设置都会覆盖旧密码。</div>
                 </div>
-                <code class="cmd">/msg <span class="help-bot">bot</span> 设置密码 1234</code>
+                <code class="cmd" data-whisper="设置密码 你的仓库密码"></code>
               </div>
             </div>
           </section>
@@ -5084,42 +5065,42 @@ const HTML = `<!doctype html>
                   <div class="command-name">设置默认仓库</div>
                   <div class="command-desc">直接“存/取/查”会使用这个仓库。</div>
                 </div>
-                <code class="cmd">/msg <span class="help-bot">bot</span> 设置默认仓库 椰汁橙</code>
+                <code class="cmd" data-whisper="设置默认仓库 建筑组"></code>
               </div>
               <div class="command-row">
                 <div>
                   <div class="command-name">存物品</div>
                   <div class="command-desc">存入当前默认仓库。</div>
                 </div>
-                <code class="cmd">/msg <span class="help-bot">bot</span> 存</code>
+                <code class="cmd" data-whisper="存"></code>
               </div>
               <div class="command-row">
                 <div>
                   <div class="command-name">取物品</div>
                   <div class="command-desc">从当前默认仓库取出，可以一次填写多种物品。</div>
                 </div>
-                <code class="cmd">/msg <span class="help-bot">bot</span> 取 石头64 红石块3</code>
+                <code class="cmd" data-whisper="取 石头64 红石块3"></code>
               </div>
               <div class="command-row">
                 <div>
                   <div class="command-name">代取给别人</div>
                   <div class="command-desc">扣自己的默认仓库，交给目标玩家。</div>
                 </div>
-                <code class="cmd">/msg <span class="help-bot">bot</span> 取 石头5 玩家ID</code>
+                <code class="cmd" data-whisper="取 石头5 玩家ID"></code>
               </div>
               <div class="command-row">
                 <div>
                   <div class="command-name">精确取货格式</div>
                   <div class="command-desc">名字或短码用 * 包住数量，多段用 - 连接，尾部 -@玩家 代取。数量不会误判成玩家名，推荐多物品时使用。</div>
                 </div>
-                <code class="cmd">/msg <span class="help-bot">bot</span> 取*石头*64*-*红石块*3*-@玩家ID</code>
+                <code class="cmd" data-whisper="取*石头*64*-*红石块*3*-@玩家ID"></code>
               </div>
               <div class="command-row">
                 <div>
                   <div class="command-name">查询物品</div>
                   <div class="command-desc">查询当前默认仓库，一次只查询一种物品。</div>
                 </div>
-                <code class="cmd">/msg <span class="help-bot">bot</span> 查 石头</code>
+                <code class="cmd" data-whisper="查 石头"></code>
               </div>
             </div>
           </section>
@@ -5135,35 +5116,35 @@ const HTML = `<!doctype html>
                   <div class="command-name">个人取物品</div>
                   <div class="command-desc">只从个人仓库取，不自动补组织仓库。</div>
                 </div>
-                <code class="cmd">/msg <span class="help-bot">bot</span> 个人 取 石头64</code>
+                <code class="cmd" data-whisper="个人 取 石头64"></code>
               </div>
               <div class="command-row">
                 <div>
                   <div class="command-name">个人存物品</div>
                   <div class="command-desc">强制存入个人仓库。</div>
                 </div>
-                <code class="cmd">/msg <span class="help-bot">bot</span> 个人 存</code>
+                <code class="cmd" data-whisper="个人 存"></code>
               </div>
               <div class="command-row">
                 <div>
                   <div class="command-name">默认改回个人</div>
                   <div class="command-desc">以后直接“存/取/查”会使用个人仓库。</div>
                 </div>
-                <code class="cmd">/msg <span class="help-bot">bot</span> 设置默认仓库 个人</code>
+                <code class="cmd" data-whisper="设置默认仓库 个人"></code>
               </div>
               <div class="command-row">
                 <div>
                   <div class="command-name">个人查询</div>
                   <div class="command-desc">只查询个人仓库。</div>
                 </div>
-                <code class="cmd">/msg <span class="help-bot">bot</span> 个人 查 石头</code>
+                <code class="cmd" data-whisper="个人 查 石头"></code>
               </div>
               <div class="command-row">
                 <div>
                   <div class="command-name">查看额度</div>
                   <div class="command-desc">查看当前仓库已占用格数。</div>
                 </div>
-                <code class="cmd">/msg <span class="help-bot">bot</span> 额度</code>
+                <code class="cmd" data-whisper="额度"></code>
               </div>
             </div>
           </section>
@@ -5179,56 +5160,56 @@ const HTML = `<!doctype html>
                   <div class="command-name">创建仓库</div>
                   <div class="command-desc">仅云仓库系统管理员可用；普通玩家需要由管理员分配仓库。</div>
                 </div>
-                <code class="cmd">/msg <span class="help-bot">bot</span> 创建仓库 椰汁橙</code>
+                <code class="cmd" data-whisper="创建仓库 建筑组"></code>
               </div>
               <div class="command-row">
                 <div>
                   <div class="command-name">我的仓库</div>
                   <div class="command-desc">查看自己关联的组织仓库。</div>
                 </div>
-                <code class="cmd">/msg <span class="help-bot">bot</span> 我的仓库</code>
+                <code class="cmd" data-whisper="我的仓库"></code>
               </div>
               <div class="command-row">
                 <div>
                   <div class="command-name">组织存物品</div>
                   <div class="command-desc">物品会进入指定组织仓库。</div>
                 </div>
-                <code class="cmd">/msg <span class="help-bot">bot</span> 椰汁橙 存</code>
+                <code class="cmd" data-whisper="建筑组 存"></code>
               </div>
               <div class="command-row">
                 <div>
                   <div class="command-name">组织取物品</div>
                   <div class="command-desc">从指定组织仓库取出物品。</div>
                 </div>
-                <code class="cmd">/msg <span class="help-bot">bot</span> 椰汁橙 取 石头64</code>
+                <code class="cmd" data-whisper="建筑组 取 石头64"></code>
               </div>
               <div class="command-row">
                 <div>
                   <div class="command-name">组织查询</div>
                   <div class="command-desc">查询指定组织仓库的单种物品。</div>
                 </div>
-                <code class="cmd">/msg <span class="help-bot">bot</span> 椰汁橙 查 石头</code>
+                <code class="cmd" data-whisper="建筑组 查 石头"></code>
               </div>
               <div class="command-row">
                 <div>
                   <div class="command-name">查看成员</div>
                   <div class="command-desc">查看组织仓库成员列表。</div>
                 </div>
-                <code class="cmd">/msg <span class="help-bot">bot</span> 椰汁橙 仓库成员</code>
+                <code class="cmd" data-whisper="建筑组 仓库成员"></code>
               </div>
               <div class="command-row">
                 <div>
                   <div class="command-name">添加成员</div>
                   <div class="command-desc">组织仓库管理员可用。</div>
                 </div>
-                <code class="cmd">/msg <span class="help-bot">bot</span> 椰汁橙 添加成员 玩家ID</code>
+                <code class="cmd" data-whisper="建筑组 添加成员 玩家ID"></code>
               </div>
               <div class="command-row">
                 <div>
                   <div class="command-name">删除成员</div>
                   <div class="command-desc">组织仓库管理员可用。</div>
                 </div>
-                <code class="cmd">/msg <span class="help-bot">bot</span> 椰汁橙 删除成员 玩家ID</code>
+                <code class="cmd" data-whisper="建筑组 删除成员 玩家ID"></code>
               </div>
             </div>
           </section>
@@ -5239,8 +5220,7 @@ const HTML = `<!doctype html>
         <div class="mods-hero">
           <div>
             <h2>在游戏里直接用云仓库</h2>
-            <p>不想背私聊命令？装一个云仓库 mod，在游戏内打开 GUI 就能存取物品，体验和网页面板一样顺。</p>
-            <p class="muted">两个都是玩家自行开发的客户端 mod，只装在你自己的游戏里，服务器不用装任何东西。可以都下载装上试一试，好用留哪个就留哪个。</p>
+            <p class="muted">以下文件由本服管理员提供。安装前请核对客户端版本和加载器。</p>
           </div>
         </div>
         <div id="modsGrid" class="mods-grid"></div>
@@ -5268,9 +5248,8 @@ const HTML = `<!doctype html>
         ${adminUI.referrals}
         <section id="adminBots" class="hidden">
           <div class="panel" style="padding:14px;margin-bottom:14px">
-            <h3>添加微软机器人账号</h3>
-            <div class="alias-add"><input id="adminBotEmail" type="email" placeholder="Microsoft 账号邮箱"><input id="adminBotName" placeholder="Bot 标识"><button id="adminBotAdd" class="solid">添加并登录</button></div>
-            <p class="muted">仅支持 Microsoft OAuth2 设备码登录，不保存密码。添加后请按表格中的链接和验证码完成登录。</p>
+            <h3>添加机器人</h3>
+            ${shellUI.botForm('admin')}
           </div>
           <div id="adminBotsTable" class="panel tablewrap"></div>
         </section>
@@ -5293,10 +5272,10 @@ const HTML = `<!doctype html>
                 <div class="alias-add" style="margin-top:12px"><button id="adminSubscriptionSettingsSave" class="solid">保存并热更新</button><button id="adminSubscriptionTimeSync" class="primary">同步网络时间</button></div>
                 <div id="adminSubscriptionTime" class="muted" style="margin-top:10px"></div>
               </div>
-              <div class="panel"><h3>套餐配置</h3><p class="muted">付费套餐设为 999 TSLC 时暂停购买、续费和升级。改为正式售价并保存后开放。升级要求两档均已定价，且新档价格和容量更高。</p><div id="adminSubscriptionPlans"></div></div>
+              <div class="panel"><h3>套餐配置</h3><p class="muted">付费套餐设为 999 游戏币 时暂停购买、续费和升级。改为正式售价并保存后开放。升级要求两档均已定价，且新档价格和容量更高。</p><div id="adminSubscriptionPlans"></div></div>
             </div>
             <h3 class="section-title">充值正则测试</h3>
-            <div class="panel"><div class="settings-grid"><label class="wide">测试日志<textarea id="adminPaymentRegexSample">✔ 收到「AMU471」转来的 5.00 TSLC，当前余额 29.00</textarea></label></div><div class="alias-add"><button id="adminPaymentRegexTest" class="primary">测试当前正则</button><span id="adminPaymentRegexResult" class="muted"></span></div></div>
+            <div class="panel"><div class="settings-grid"><label class="wide">测试日志<textarea id="adminPaymentRegexSample">✔ 收到「Player01」转来的 5.00 游戏币，当前余额 29.00</textarea></label></div><div class="alias-add"><button id="adminPaymentRegexTest" class="primary">测试当前正则</button><span id="adminPaymentRegexResult" class="muted"></span></div></div>
           </div>
           <div id="adminPaymentsPane" class="hidden">
             <h3 class="section-title">全部充值记录</h3>
@@ -5460,7 +5439,7 @@ const HTML = `<!doctype html>
               <h3>AI 排查提示词</h3>
               <p class="muted">生成一段可直接粘给 AI 的排查提示词：包含全部日志/数据库查询接口的用法、默认条件优先的取数原则，以及一个 1 天有效期的临时管理员 Cookie（只读查询用）。</p>
               <div class="alias-add">
-                <input id="adminAiPromptIssue" placeholder="要排查的问题（可留空，例如：momo 取货失败 / 某玩家库存不对）">
+                <input id="adminAiPromptIssue" placeholder="要排查的问题（可留空，例如：玩家取货失败 / 某玩家库存不对）">
                 <button id="adminAiPromptGenerate" class="primary">生成提示词</button>
               </div>
               <div class="alias-add">
@@ -5473,7 +5452,7 @@ const HTML = `<!doctype html>
           </div>
         </section>
       </section>
-      <p id="toast" class="toast"></p>
+      <p id="toast" class="toast" role="status"></p>
     </main>
   </div>
   <div id="nbtModal" class="nbt-modal-backdrop hidden">
@@ -5542,7 +5521,15 @@ const HTML = `<!doctype html>
     const num = value => Number(value || 0).toLocaleString('zh-CN');
     const money = cents => (Number(cents || 0) / 100).toFixed(2);
     const dateTime = value => Number(value || 0) > 0 ? new Date(Number(value)).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) : '';
-    const toast = text => { $('toast').textContent = text || ''; };
+    let toastTimer;
+    function toast(text) {
+      if (toastTimer) clearTimeout(toastTimer);
+      const signedIn = !$('app').classList.contains('hidden');
+      $('loginError').textContent = signedIn ? '' : text || '';
+      $('toast').textContent = signedIn ? text || '' : '';
+      if (signedIn && text) toastTimer = setTimeout(() => { $('toast').textContent = ''; }, 6500);
+    }
+    ${shellUI.client}
 
     async function readApiResponse(res, path) {
       const data = await res.json().catch(() => null);
@@ -5746,17 +5733,18 @@ const HTML = `<!doctype html>
     }
     document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshOwnTask(); });
 
-    function updateBotNameLabels(botName) {
-      for (const el of document.querySelectorAll('.help-bot')) {
-        el.textContent = botName || 'bot';
-      }
-    }
-
     async function loadMe() {
       const data = await api('/api/me');
+      showSiteSettings(data);
+      const whisper = data.whisperTemplate || '/msg ' + (data.botName || 'bot') + ' {message}';
+      for (const el of document.querySelectorAll('[data-whisper]')) {
+        el.textContent = whisper.replaceAll('{message}', () => el.dataset.whisper);
+      }
       if (!data.loggedIn) {
         $('inventoryTransferDialog').close();
-        if (state.view === 'admin') setView('inventory');
+        if (state.view !== 'inventory') setView('inventory');
+        state.inventoryCache.clear();
+        state.subscriptionData = null;
         accounts.request++;
         accounts.detail = null;
         accounts.lists = {};
@@ -5768,10 +5756,7 @@ const HTML = `<!doctype html>
         $('adminForceRestart')?.classList.add('hidden');
         $('app').classList.add('hidden');
         $('login').classList.remove('hidden');
-        const botName = data.botName || 'bot';
-        $('loginCommand').textContent = '/msg ' + botName + ' 设置密码 xxx';
-        $('loginExample').textContent = '/msg ' + botName + ' 设置密码 1234';
-        updateBotNameLabels(botName);
+        $('loginCommand').textContent = whisper.replaceAll('{message}', '设置密码 你的仓库密码');
         resetLoginChallengeUi(true);
         return;
       }
@@ -5783,7 +5768,6 @@ const HTML = `<!doctype html>
       state.owners = data.owners || [];
       state.defaultOwnerUuid = data.defaultOwnerUuid || '';
       state.subscriptionData = data.subscriptions || state.subscriptionData;
-      updateBotNameLabels(data.botName || 'bot');
       $('username').textContent = state.user.username;
       $('heroName').textContent = state.user.username;
       $('adminLink').classList.toggle('hidden', !state.user.isAdmin);
@@ -5813,6 +5797,9 @@ const HTML = `<!doctype html>
 
     function setLoginMode(mode) {
       const codeMode = mode === 'code';
+      toast('');
+      $('loginCodeTab').setAttribute('aria-pressed', String(codeMode));
+      $('loginTokenTab').setAttribute('aria-pressed', String(!codeMode));
       $('loginCodeTab').classList.toggle('active', codeMode);
       $('loginTokenTab').classList.toggle('active', !codeMode);
       $('loginCodePanel').classList.toggle('hidden', !codeMode);
@@ -5927,7 +5914,7 @@ const HTML = `<!doctype html>
         return;
       }
       $('owner').innerHTML = state.owners.map(owner => {
-        const label = owner.label + (owner.isDefault ? '（默认）' : '');
+        const label = owner.label + (owner.isDefault ? ' ★' : '');
         return '<option value="' + esc(owner.ownerUuid) + '">' + esc(label) + '</option>';
       }).join('');
       const fallbackOwner = state.owners.find(owner => owner.ownerUuid === state.defaultOwnerUuid)?.ownerUuid || state.owners[0]?.ownerUuid || '';
@@ -5970,7 +5957,7 @@ const HTML = `<!doctype html>
       const data = state.subscriptionData;
       if (!data) return;
       const entitlement = data.ownerEntitlements?.[state.owner] || (state.owner === state.user?.uuid ? data.personal : null);
-      $('sidebarSubscription').innerHTML = '<strong>' + money(data.wallet?.balanceCents) + ' TSLC</strong><span>' + esc(subscriptionStatusText(entitlement)) + '</span>';
+      $('sidebarSubscription').innerHTML = '<strong>' + money(data.wallet?.balanceCents) + ' 游戏币</strong><span>' + esc(subscriptionStatusText(entitlement)) + '</span>';
     }
 
     function subscriptionPlanCard(plan, ownerUuid, entitlement) {
@@ -5986,7 +5973,7 @@ const HTML = `<!doctype html>
       return '<article class="plan-card' + (!isFreeBase ? ' featured' : '') + '">' +
         '<div class="muted">' + esc(plan.scope === 'personal' ? '个人仓库' : '组织仓库') + '</div>' +
         '<h3>' + esc(plan.name) + '</h3><div class="muted">' + esc(plan.description) + '</div>' +
-        '<div class="plan-price">' + (!isFreeBase ? money(plan.priceCents) + ' TSLC <small>/ 30天</small>' : '免费 <small>/ 长期</small>') + '</div>' +
+        '<div class="plan-price">' + (!isFreeBase ? money(plan.priceCents) + ' 游戏币 <small>/ 30天</small>' : '免费 <small>/ 长期</small>') + '</div>' +
         '<div class="plan-quota">' + num(plan.quotaSlots) + ' 格</div>' +
         '<ul class="plan-features">' + (plan.features || []).filter(feature => !/^\\d+ 格(个人|组织)仓库$/.test(feature)).map(feature => '<li>' + esc(feature) + '</li>').join('') + '</ul>' +
         '<button class="' + (!isFreeBase ? 'solid' : 'ghost') + '" data-subscription-purchase data-owner="' + esc(ownerUuid || '') + '" data-plan="' + esc(plan.id) + '"' + (unavailable ? ' disabled' : '') + '>' + buttonText + '</button>' +
@@ -6015,7 +6002,7 @@ const HTML = `<!doctype html>
     async function loadSubscriptions() {
       const data = await api('/api/subscriptions');
       state.subscriptionData = data;
-      $('subscriptionBalance').textContent = money(data.wallet?.balanceCents) + ' TSLC';
+      $('subscriptionBalance').textContent = money(data.wallet?.balanceCents) + ' 游戏币';
       $('subscriptionTimeStatus').textContent = data.time?.trusted ? (data.time.sampleState === 'cached' ? '使用上次校时 · ' : '网络时间已同步 · ') + dateTime(data.time.now) : '网络时间未同步，购买与自动注册暂停';
       $('subscriptionTopupBots').textContent = data.onlineBots?.length ? '在线收款 Bot：' + data.onlineBots.join('、') : '当前没有在线收款 Bot';
       $('personalSubscriptionStatus').textContent = subscriptionStatusText(data.personal);
@@ -6038,7 +6025,7 @@ const HTML = `<!doctype html>
       $('bespokePlan').innerHTML = bespoke ? '<h2>' + esc(bespoke.name) + '</h2><p>' + esc(bespoke.description) +
         '</p><ul class="plan-features">' + bespoke.features.map(text => '<li>' + esc(text) + '</li>').join('') + '</ul>' : '';
       renderTable('subscriptionOrders', ['时间', '仓库', '套餐', '实付', '到期日'], (data.orders || []).map(row =>
-        '<tr><td>' + esc(dateTime(row.createdAtMs)) + '</td><td>' + esc(state.owners.find(owner => owner.ownerUuid === row.ownerUuid)?.label || row.ownerUuid) + '</td><td>' + esc(row.planName) + (row.creditCents != null ? ' · 升级抵扣 ' + money(row.creditCents) : '') + '</td><td>' + money(row.priceCents) + ' TSLC</td><td>' + esc(dateTime(row.newExpiresAtMs)) + '</td></tr>'
+        '<tr><td>' + esc(dateTime(row.createdAtMs)) + '</td><td>' + esc(state.owners.find(owner => owner.ownerUuid === row.ownerUuid)?.label || row.ownerUuid) + '</td><td>' + esc(row.planName) + (row.creditCents != null ? ' · 升级抵扣 ' + money(row.creditCents) : '') + '</td><td>' + money(row.priceCents) + ' 游戏币</td><td>' + esc(dateTime(row.newExpiresAtMs)) + '</td></tr>'
       ), '还没有订购记录。');
       renderSidebarSubscription();
     }
@@ -6166,9 +6153,9 @@ const HTML = `<!doctype html>
       $('planQuoteTitle').textContent = action + ' · ' + quote.plan.name;
       $('planQuoteBody').innerHTML = line('仓库', owner) + line('套餐容量', num(quote.plan.quotaSlots) + ' 格') +
         (quote.kind === 'upgrade' ? line('原到期时间', dateTime(quote.previousExpiresAtMs)) +
-          line('新套餐费用', money(quote.grossCents) + ' TSLC') + line('剩余价值抵扣', '−' + money(quote.creditCents) + ' TSLC') : '') +
-        line('新到期时间', dateTime(quote.newExpiresAtMs)) + '<p>本次应付<strong>' + money(quote.priceCents) + ' TSLC</strong></p>' +
-        line(after < 0 ? '还需充值' : '扣款后余额', money(Math.abs(after)) + ' TSLC');
+          line('新套餐费用', money(quote.grossCents) + ' 游戏币') + line('剩余价值抵扣', '−' + money(quote.creditCents) + ' 游戏币') : '') +
+        line('新到期时间', dateTime(quote.newExpiresAtMs)) + '<p>本次应付<strong>' + money(quote.priceCents) + ' 游戏币</strong></p>' +
+        line(after < 0 ? '还需充值' : '扣款后余额', money(Math.abs(after)) + ' 游戏币');
       message.textContent = after < 0 ? '余额不足，请充值后再试。' : quote.overrideQuotaSlots != null ?
         '当前自定义额度仍优先于套餐额度。' : quote.kind === 'upgrade' ? '升级立即生效，至少 30 天。按原订单剩余实付价值抵扣，最高抵扣原套餐现价对应的剩余价值。' : '';
       pay.disabled = after < 0;
@@ -6215,7 +6202,10 @@ const HTML = `<!doctype html>
       // 任务占用中的数量（预留已挂起、账还没扣）：提示玩家这部分暂时不可取。
       const reservedAmount = Number(data.stats?.reservedAmount || 0);
       $('heroReserved').textContent = reservedAmount > 0 ? '任务占用中 ' + num(reservedAmount) + ' 件' : '';
-      $('inventoryQuota').textContent = '仓库额度 ' + num(data.quota?.usedSlots || 0) + '/' + num(data.quota?.quotaSlots || 0) + '格';
+      const { usedSlots = 0, quotaSlots = 0 } = data.quota || {};
+      $('inventoryQuota').textContent = num(usedSlots) + ' / ' + num(quotaSlots) + ' 格';
+      $('capacityMeter').max = Math.max(1, quotaSlots);
+      $('capacityMeter').value = usedSlots;
       renderSelected();
       renderInventory();
     }
@@ -6239,6 +6229,8 @@ const HTML = `<!doctype html>
         $('heroTypes').textContent = '0';
         $('heroAmount').textContent = '0';
         $('inventoryQuota').textContent = '当前没有可用仓库';
+        $('capacityMeter').value = 0;
+        $('heroReserved').textContent = '';
         $('loaded').textContent = '0/0 种已加载';
         $('inventory').innerHTML = '<div class="empty-state"><div class="empty-icon">▦</div><h3>没有可用仓库</h3><p>请联系云仓库管理员创建个人仓库，或让组织仓库管理员把你加入组织仓库。</p></div>';
         renderSelected();
@@ -6824,9 +6816,11 @@ const HTML = `<!doctype html>
 
     function renderInventory() {
       const rows = currentInventoryRows();
-      $('loaded').textContent = rows.length + '/' + displayRows().length + ' 种已加载';
+      $('loaded').textContent = num(rows.length) + ' / ' + num(displayRows().length) + ' 种';
       if (!rows.length) {
-        $('inventory').innerHTML = '<p class="muted" style="text-align:center;margin:46px 0">账户为空，暂无物品存储。</p>';
+        $('inventory').innerHTML = $('search').value.trim()
+          ? '<div class="empty-state"><h3>没有找到匹配的物品</h3><p>试试物品名、别名或 6 位码。</p></div>'
+          : '<div class="empty-state"><h3>仓库还是空的</h3><p>在游戏中准备好物品，点击「' + $('deposit').dataset.defaultText + '」开始存入。</p></div>';
         return;
       }
       $('inventory').innerHTML = '<div class="grid">' + rows.map(item => {
@@ -6834,18 +6828,19 @@ const HTML = `<!doctype html>
         const aliasTitle = item.personalAliases?.length ? '个人别名：' + item.personalAliases.join('、') : (item.adminDisplayName && item.adminDisplayName !== item.displayName ? '默认名：' + item.adminDisplayName : '');
         const boxedBadge = !state.shulkerBoxView && Number(item.boxedAmount || 0) > 0 ? '<span class="boxed-badge">盒</span>' : '';
         const reservedBadge = Number(item.reserved || 0) > 0 ? '<span class="boxed-badge" title="任务占用中 ' + esc(num(item.reserved)) + '，可取 ' + esc(num(item.available)) + '">占' + esc(shortCount(item.reserved)) + '</span>' : '';
-        return '<div class="item' + selected + '" data-key="' + esc(item.itemKey) + '">' +
-          '<div class="icon"><img data-key="' + esc(item.itemKey) + '" alt="" loading="lazy" decoding="async"><span class="fallback">' + esc((item.displayName || item.itemId).slice(0, 4)) + '</span><span class="count">' + esc(shortCount(item.available ?? item.amount)) + '</span>' + boxedBadge + reservedBadge + '</div>' +
-          '<div class="name" title="' + esc(aliasTitle) + '">' + esc(item.displayName || item.itemId) + '</div>' +
-          '</div>';
+        return '<button type="button" class="item' + selected + '" data-key="' + esc(item.itemKey) + '" aria-pressed="' + Boolean(selected) + '">' +
+          '<span class="icon"><img data-key="' + esc(item.itemKey) + '" alt="" loading="lazy" decoding="async"><span class="fallback" aria-hidden="true">' + esc(Array.from(item.displayName || item.itemId.replace(/^minecraft:/, ''))[0]) + '</span><span class="count">' + esc(shortCount(item.available ?? item.amount)) + '</span>' + boxedBadge + reservedBadge + '</span>' +
+          '<span class="name" title="' + esc(aliasTitle || item.displayName || item.itemId) + '">' + esc(item.displayName || item.itemId) + '</span>' +
+          '</button>';
       }).join('') + '</div>';
       $('inventory').classList.toggle('alias-mode', state.aliasMode);
       scheduleIconLoading(rows);
       for (const el of document.querySelectorAll('.item[data-key]')) {
         const item = rows.find(row => row.itemKey === el.dataset.key);
         if (!item) continue;
-        el.addEventListener('click', () => {
+        el.addEventListener('click', event => {
           toggleSelected(item);
+          if (!event.detail) document.querySelector('#inventory .item[data-key="' + CSS.escape(item.itemKey) + '"]')?.focus();
         });
         if (canHoverTooltip()) {
           el.addEventListener('mouseenter', event => showTip(event, item));
@@ -8229,13 +8224,16 @@ const HTML = `<!doctype html>
     async function loadAdminBots() {
       const data = await api('/api/admin/bots');
       const rows = data.rows || [];
-      $('adminBotsTable').innerHTML = rows.length ? '<table><thead><tr><th>账号</th><th>状态</th><th>OAuth2 登录</th><th>当前任务</th><th>操作</th></tr></thead><tbody>' + rows.map(row => {
+      $('adminBotsTable').innerHTML = rows.length ? '<table><thead><tr><th>机器人</th><th>状态</th><th>登录方式</th><th>当前任务</th><th>操作</th></tr></thead><tbody>' + rows.map(row => {
         const oauthStatus = row.status === 'online' || row.status === 'logging_in'
           ? '已完成'
           : (row.status === 'auth_required' ? '等待验证码' : (row.status === 'connecting' || row.status === 'starting' ? '正在登录' : '无需操作'));
-        const device = row.deviceCode ? '<a href="' + esc(row.deviceCode.verificationUri) + '" target="_blank" rel="noreferrer">打开微软登录</a><div class="codebox" style="margin-top:6px">' + esc(row.deviceCode.userCode) + '</div>' : '<span class="muted">' + oauthStatus + '</span>';
+        const device = row.auth === 'offline' ? '离线服务器'
+          : row.deviceCode ? '<a href="' + esc(row.deviceCode.verificationUri) + '" target="_blank" rel="noreferrer">打开 Microsoft 登录</a><code class="codebox">' + esc(row.deviceCode.userCode) + '</code>'
+          : 'Microsoft<div class="muted">' + oauthStatus + '</div>';
         const action = row.enabled ? '<button data-bot-toggle="' + esc(row.id) + '">停用</button>' : '<button data-bot-toggle="' + esc(row.id) + '">启用</button>';
-        return '<tr><td>' + esc(row.botName) + '<div class="muted">' + esc(row.username) + '</div><div class="muted">' + esc(row.minecraftName || '') + '</div></td><td>' + esc(botStatusLabel(row.status)) + (row.lastError ? '<div class="muted wrap">' + esc(row.lastError) + '</div>' : '') + '</td><td>' + device + '</td><td>' + (row.activeTask ? esc(row.activeTask.type + ' / ' + row.activeTask.username + ' / ' + row.activeTask.phase) : '<span class="muted">空闲</span>') + '</td><td>' + action + ' <button data-bot-delete="' + esc(row.id) + '">删除</button></td></tr>';
+        const gameName = row.minecraftName && row.minecraftName !== row.botName ? '<div class="muted">' + esc(row.minecraftName) + '</div>' : '';
+        return '<tr><td>' + esc(row.botName) + gameName + '</td><td>' + esc(botStatusLabel(row.status)) + (row.lastError ? '<div class="muted wrap">' + esc(row.lastError) + '</div>' : '') + '</td><td>' + device + '</td><td>' + (row.activeTask ? esc(row.activeTask.type + ' / ' + row.activeTask.username + ' / ' + row.activeTask.phase) : '<span class="muted">空闲</span>') + '</td><td>' + action + ' <button class="danger" data-bot-delete="' + esc(row.id) + '">删除</button></td></tr>';
       }).join('') + '</tbody></table>' : '<p class="muted">暂无机器人账号。</p>';
       document.querySelectorAll('[data-bot-toggle]').forEach(button => button.addEventListener('click', async () => {
         try { await post('/api/admin/bots/enabled', { id: button.dataset.botToggle, enabled: button.textContent === '启用' }); await loadAdminBots(); } catch (error) { toast(error.message); }
@@ -8269,7 +8267,7 @@ const HTML = `<!doctype html>
       if (data.overall?.overAllocated) quotaStats['超出容量格数'] = (data.overall.allocatedSlots || 0) - (data.overall.totalSlots || 0);
       renderStats('adminQuotaOverall', quotaStats);
       renderTable('adminQuotaTable', ['仓库', '使用情况', '额度模式', '额度', '操作'], (data.rows || []).map(row =>
-        '<tr data-owner="' + esc(row.ownerUuid) + '"><td>' + esc(row.label) + '<div class="muted">' + esc(row.ownerUuid) + '</div></td><td>' + num(row.usedSlots) + ' / ' + num(row.quotaSlots) + ' 格<div class="usage-track"><div class="usage-fill" style="width:' + Math.min(100, Number(row.usagePercent || 0)) + '%"></div></div><div class="muted">' + esc(row.usagePercent) + '%</div></td><td>' + (row.quotaMode === 'custom' ? '自定义额度' : '套餐额度') + (row.referralBonusSlots ? ' · 邀请 +' + num(row.referralBonusSlots) + ' 格' : '') + '</td><td><input class="compact-input" type="number" min="0" value="' + esc(row.quotaSlots - (row.referralBonusSlots || 0)) + '" data-quota-value aria-label="基础额度"></td><td><button data-quota-save>设为自定义</button>' + (row.quotaMode === 'custom' ? '<button data-admin-quota-restore="' + esc(row.ownerUuid) + '">恢复套餐</button>' : '') + '</td></tr>'
+        '<tr data-owner="' + esc(row.ownerUuid) + '"><td>' + esc(row.label) + '<div class="muted">' + esc(row.ownerUuid) + '</div></td><td>' + num(row.usedSlots) + ' / ' + num(row.quotaSlots) + ' 格<div class="usage-track"><div class="usage-fill" style="width:' + Math.min(100, Number(row.usagePercent || 0)) + '%"></div></div><div class="muted">' + esc(row.usagePercent) + '%</div></td><td>' + (row.quotaMode === 'custom' ? '自定义额度' : state.features.subscriptions ? '套餐额度' : '默认额度') + (state.features.referrals && row.referralBonusSlots ? ' · 邀请 +' + num(row.referralBonusSlots) + ' 格' : '') + '</td><td><input class="compact-input" type="number" min="0" value="' + esc(row.quotaSlots - (row.referralBonusSlots || 0)) + '" data-quota-value aria-label="基础额度"></td><td><button data-quota-save>设为自定义</button>' + (row.quotaMode === 'custom' ? '<button data-admin-quota-restore="' + esc(row.ownerUuid) + '">恢复' + (state.features.subscriptions ? '套餐' : '默认') + '</button>' : '') + '</td></tr>'
       ), '没有仓库额度。');
     }
 
@@ -8297,7 +8295,7 @@ const HTML = `<!doctype html>
           '<label>简介<input data-plan-description value="' + esc(plan.description) + '"></label>' +
           '<label>权益与说明（每行一条，最多 5 条）<textarea data-plan-features>' + esc(plan.features.join('\\n')) + '</textarea></label>' +
           (plan.inquiryOnly ? '' : '<div class="alias-add"><label>容量（格）<input type="number" min="0" data-plan-quota value="' + Number(plan.quotaSlots) + '"></label>' +
-            '<label>每 30 天价格（TSLC）<input type="number" min="0" step="0.01" data-plan-price value="' + money(plan.priceCents) + '"' + (plan.id === 'personal_free' ? ' disabled' : '') + '></label></div>') +
+            '<label>每 30 天价格（游戏币）<input type="number" min="0" step="0.01" data-plan-price value="' + money(plan.priceCents) + '"' + (plan.id === 'personal_free' ? ' disabled' : '') + '></label></div>') +
           '<div class="alias-add"><label class="check-label"><input type="checkbox" data-plan-visible' + (plan.visible ? ' checked' : '') +
           (plan.id === 'personal_free' ? ' disabled' : '') + '> 展示</label><button class="primary" data-plan-save>保存此套餐</button><span role="status"></span></div></div></details>';
       }).join('');
@@ -8396,6 +8394,7 @@ const HTML = `<!doctype html>
 
     function setAdminTab(tab) {
       if (!state.user?.isAdmin || state.view !== 'admin') return;
+      if (['subscriptions', 'referrals'].includes(tab) && !state.features[tab]) return;
       if (tab !== 'inventory' && state.adminAliasMode) setAdminAliasMode(false);
       state.adminTab = tab;
       toggleAdminMenu(false);
@@ -8416,10 +8415,18 @@ const HTML = `<!doctype html>
     }
 
     function setView(view) {
+      if (['subscriptions', 'referrals', 'mods'].includes(view) && !state.features[view]) return;
       if (view === 'admin' && !state.user?.isAdmin) return toast('只有管理员可以打开管理界面。');
       if (view === 'warehouseAdmin' && !state.user?.isWarehouseAdmin) return toast('你不是任何组织仓库的仓库管理员。');
       state.view = view;
-      document.querySelectorAll('.navbtn').forEach(btn => btn.classList.toggle('active', btn.dataset.view === view));
+      togglePlayerMenu(false);
+      document.querySelector('main').scrollTop = 0;
+      if (window.matchMedia('(max-width: 860px)').matches) window.scrollTo(0, 0);
+      document.querySelectorAll('.navbtn').forEach(btn => {
+        const selected = btn.dataset.view === view;
+        btn.classList.toggle('active', selected);
+        btn.setAttribute('aria-current', selected ? 'page' : 'false');
+      });
       $('inventoryView').classList.toggle('hidden', view !== 'inventory');
       $('inventoryHero').classList.toggle('hidden', view !== 'inventory');
       $('transactionsView').classList.toggle('hidden', view !== 'transactions');
@@ -8552,12 +8559,6 @@ const HTML = `<!doctype html>
         toast(error.message);
       }
     });
-    $('adminBotAdd').addEventListener('click', async event => {
-      try {
-        await runButtonTask(event.currentTarget, '添加中...', '账号已添加', () => post('/api/admin/bots/add', { username: $('adminBotEmail').value.trim(), botName: $('adminBotName').value.trim() }));
-        $('adminBotEmail').value = ''; $('adminBotName').value = ''; await loadAdminBots();
-      } catch (error) { toast(error.message); }
-    });
     $('adminUserAdd').addEventListener('click', async event => {
       try {
         await runButtonTask(event.currentTarget, '添加中...', '管理员已添加', () => post('/api/admin/users/add', { username: $('adminUserName').value.trim() }));
@@ -8683,7 +8684,7 @@ const HTML = `<!doctype html>
     $('subscriptionOrganizationCreateButton').addEventListener('click', () => createSubscriptionOrganization().catch(error => toast(error.message)));
     $('adminSubscriptionSettingsSave').addEventListener('click', () => saveAdminSubscriptionSettings().catch(error => toast(error.message)));
     $('adminSubscriptionTimeSync').addEventListener('click', async () => { try { const data = await post('/api/admin/subscription/time/sync'); toast(data.message); await loadAdminSubscriptionConfig(); } catch (error) { toast(error.message); } });
-      $('adminPaymentRegexTest').addEventListener('click', async () => { try { const settings = collectAdminSubscriptionSettings(); const data = await post('/api/admin/subscription/regex/test', { paymentRegex: settings.paymentRegex, sample: $('adminPaymentRegexSample').value }); if (!data.matched) { $('adminPaymentRegexResult').textContent = '未匹配（含内置与关键词兜底）'; } else { const via = data.lineIndex > 0 ? '第 ' + data.lineIndex + ' 行正则' : (data.lineIndex === 0 ? '内置格式' : '关键词识别'); $('adminPaymentRegexResult').textContent = '匹配成功（' + via + '）：' + data.player + ' / ' + data.amount + ' TSLC（' + (data.amountCents / 100).toFixed(2) + '）'; } } catch (error) { toast(error.message); } });
+      $('adminPaymentRegexTest').addEventListener('click', async () => { try { const settings = collectAdminSubscriptionSettings(); const data = await post('/api/admin/subscription/regex/test', { paymentRegex: settings.paymentRegex, sample: $('adminPaymentRegexSample').value }); if (!data.matched) { $('adminPaymentRegexResult').textContent = '未匹配（含内置与关键词兜底）'; } else { const via = data.lineIndex > 0 ? '第 ' + data.lineIndex + ' 行正则' : (data.lineIndex === 0 ? '内置格式' : '关键词识别'); $('adminPaymentRegexResult').textContent = '匹配成功（' + via + '）：' + data.player + ' / ' + data.amount + ' 游戏币（' + (data.amountCents / 100).toFixed(2) + '）'; } } catch (error) { toast(error.message); } });
     $('myRefresh').addEventListener('click', () => loadMyCurrent().catch(error => toast(error.message)));
     $('warehouseAdminRefresh').addEventListener('click', () => loadWarehouseAdminOrganizations().catch(error => toast(error.message)));
     $('myAliasLoad').addEventListener('click', () => loadMyAliases().catch(error => toast(error.message)));
@@ -8801,6 +8802,12 @@ const HTML = `<!doctype html>
       window.scrollTo(0, 0);
     });
     $('adminMenuToggle').addEventListener('click', () => toggleAdminMenu(!$('app').classList.contains('menu-open')));
+    function togglePlayerMenu(open) {
+      $('app').classList.toggle('player-menu-open', open);
+      $('playerMenuToggle').setAttribute('aria-expanded', String(open));
+      $('playerMenuToggle').textContent = open ? '收起菜单' : '菜单';
+    }
+    $('playerMenuToggle').addEventListener('click', () => togglePlayerMenu(!$('app').classList.contains('player-menu-open')));
     document.querySelectorAll('[data-admin-tab]').forEach(btn => btn.addEventListener('click', () => {
       if (btn.dataset.adminTab === 'players') accounts.detail = null;
       if (btn.dataset.adminTab === 'referrals') adminRef.uuid = '';
@@ -8822,9 +8829,9 @@ const HTML = `<!doctype html>
     $('loginCodeStart').addEventListener('click', startLoginChallenge);
     $('loginCodeCancel').addEventListener('click', () => cancelLoginChallenge().catch(error => toast(error.message)));
     $('loginCodeCopy').addEventListener('click', () => copyLoginChallengeCommand().catch(error => toast(error.message)));
-    $('loginBtn').addEventListener('click', loginWithToken);
-    $('tokenInput').addEventListener('keydown', event => {
-      if (event.key === 'Enter') loginWithToken();
+    $('loginTokenPanel').addEventListener('submit', event => {
+      event.preventDefault();
+      loginWithToken();
     });
     window.addEventListener('beforeunload', () => {
       if (!state.loginChallengeTimer) return;
@@ -8903,12 +8910,12 @@ const HTML = `<!doctype html>
         if (subscriptionPurchase) {
           await purchaseSubscription(subscriptionPurchase);
         } else if (adminSubscriptionUser) {
-          openAccountView(accounts.list.view === 'orders' ? 'orders' : 'payments', adminSubscriptionUser.dataset.adminSubUser);
+          openAccountView(state.features.subscriptions ? (accounts.list.view === 'orders' ? 'orders' : 'payments') : 'storage', adminSubscriptionUser.dataset.adminSubUser);
         } else if (adminWalletSave) {
           const detail = adminWalletSave.closest('#adminPlayerDetail');
           const operation = detail.querySelector('[data-admin-wallet-operation]').value;
           const amount = detail.querySelector('[data-admin-wallet-amount]').value;
-          if (!confirm('确认对该玩家执行余额“' + operation + '”操作，金额 ' + amount + ' TSLC？')) return;
+          if (!confirm('确认对该玩家执行余额“' + operation + '”操作，金额 ' + amount + ' 游戏币？')) return;
           const data = await post('/api/admin/subscription/balance', { playerUuid: adminWalletSave.dataset.adminWalletSave, operation, amount });
           toast(data.message); if (state.adminTab === 'players') await loadAccounts();
         } else if (adminSubscriptionCancel) {
@@ -8916,7 +8923,7 @@ const HTML = `<!doctype html>
           const data = await post('/api/admin/subscription/cancel', { ownerUuid: adminSubscriptionCancel.dataset.adminSubCancel });
           toast(data.message); if (state.adminTab === 'players') await loadAccounts();
         } else if (adminQuotaRestore) {
-          if (!confirm('确认清除自定义额度并恢复当前套餐额度？')) return;
+          if (!confirm('确认清除自定义额度并恢复' + (state.features.subscriptions ? '当前套餐' : '默认') + '额度？')) return;
           const data = await post('/api/admin/quota/restore', { ownerUuid: adminQuotaRestore.dataset.adminQuotaRestore });
           toast(data.message);
           if (state.adminTab === 'players') await loadAccounts();
@@ -8992,7 +8999,7 @@ const HTML = `<!doctype html>
         } else if (adminPersonalDelete) {
           const ownerUuid = adminPersonalDelete.dataset.adminPersonalDelete;
           const ownerName = adminPersonalDelete.dataset.ownerName;
-          if (!confirm('确认删除 ' + ownerName + ' 的个人仓库吗？该仓库全部库存会转入 momo，此操作不可撤销。')) return;
+          if (!confirm('确认删除 ' + ownerName + ' 的个人仓库吗？该仓库全部库存会转入暂存仓，此操作不可撤销。')) return;
           const data = await post('/api/admin/personal-warehouse/delete', { ownerUuid, confirmOwnerUuid: ownerUuid });
           toast(data.message); state.adminOwners = []; state.owners = []; state.inventoryCache.clear();
           const me = await api('/api/me'); state.owners = me.owners || []; state.defaultOwnerUuid = me.defaultOwnerUuid; renderOwners();
@@ -9000,7 +9007,7 @@ const HTML = `<!doctype html>
         } else if (adminOrgDelete) {
           const card = adminOrgDelete.closest('[data-admin-org-detail]');
           const warehouse = card.dataset.adminOrgDetail;
-          const confirmation = prompt('删除组织仓库会把全部库存转入 momo。请输入仓库名 “' + warehouse + '” 确认删除：');
+          const confirmation = prompt('删除组织仓库会把全部库存转入暂存仓。请输入仓库名 “' + warehouse + '” 确认删除：');
           if (confirmation === null) return;
           const data = await post('/api/admin/organization-warehouse/delete', { warehouse, confirmName: confirmation });
           toast(data.message); state.adminOrganizationName = ''; state.adminOwners = []; state.owners = []; state.inventoryCache.clear();
@@ -9140,7 +9147,10 @@ const HTML = `<!doctype html>
       }
     });
 
-    loadMe().catch(error => toast(error.message));
+    loadMe().catch(error => {
+      if (!state.user) $('login').classList.remove('hidden');
+      toast(error.message);
+    });
   </script>
 </body>
 </html>`

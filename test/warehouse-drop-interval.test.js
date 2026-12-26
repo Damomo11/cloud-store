@@ -14,17 +14,20 @@ function createWarehouse () {
   return new Warehouse(bot, {}, { fromPrismarineItem: item => item }, config)
 }
 
-test('inventory decrease confirmation polling is faster than the old 100ms step', async () => {
+test('inventory decrease confirmation polling is faster than the old 100ms step', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })
   const warehouse = createWarehouse()
   let calls = 0
   warehouse.inventoryCountByItemKey = () => (++calls >= 2 ? 0 : 1)
 
-  const startedAt = Date.now()
-  const moved = await warehouse.waitForInventoryDecrease('xp', 1, { intervalMs: 25 })
-  const elapsed = Date.now() - startedAt
-
-  assert.equal(moved, 1)
-  assert.ok(elapsed < 90, `expected confirmation faster than 100ms polling, got ${elapsed}ms`)
+  const pending = warehouse.waitForInventoryDecrease('xp', 1, { intervalMs: 25 })
+  t.mock.timers.tick(24)
+  await Promise.resolve()
+  assert.equal(calls, 1)
+  t.mock.timers.tick(1)
+  await Promise.resolve()
+  assert.equal(calls, 2)
+  assert.equal(await pending, 1)
 })
 
 test('drop cooldown respects configured dropIntervalMs', async () => {

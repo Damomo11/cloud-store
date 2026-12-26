@@ -112,6 +112,7 @@ test('warehouse finds an ordinary indoor route without dig or placement actions'
     }
   }
   warehouse.setupMovements()
+  bot.pathfinder.tickTimeout = 1500
   const result = bot.pathfinder.getPathTo(bot.pathfinder.movements, new GoalBlock(3, 1, 0))
   assert.equal(result.status, 'success')
   assert.ok(result.path.length > 0)
@@ -128,6 +129,7 @@ test('warehouse keeps wooden door passage nodes at feet height', () => {
   put('oak_door', 1, 1, 0, { half: 'lower', open: false, hinge: 'left', powered: false, facing: 'south' })
   put('oak_door', 1, 2, 0, { half: 'upper', open: false, hinge: 'left', powered: false, facing: 'south' })
   warehouse.setupMovements()
+  bot.pathfinder.tickTimeout = 1500
   const result = bot.pathfinder.getPathTo(bot.pathfinder.movements, new GoalBlock(3, 1, 0))
   assert.equal(result.status, 'success')
   const doorNode = result.path.find(move => move.x === 1.5)

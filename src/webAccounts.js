@@ -66,10 +66,11 @@ const client = `
     function accountQuota(warehouse) {
       if (!warehouse) return '—';
       const ratio = warehouse.quotaSlots ? Math.min(100, 100 * warehouse.used / warehouse.quotaSlots) : (warehouse.used ? 100 : 0);
-      const bonus = warehouse.bonus ? ' · 邀请 +' + num(warehouse.bonus) : '';
+      const bonus = state.features.referrals && warehouse.bonus ? ' · 邀请 +' + num(warehouse.bonus) : '';
       return '<span>' + num(warehouse.used) + ' / ' + num(warehouse.quotaSlots) + ' 格</span>' +
         '<div class="account-meter"><div style="width:' + ratio + '%"></div></div>' +
-        accountNote((warehouse.quotaMode === 'custom' ? '自定义 ' : '套餐 ') + num(warehouse.quotaSlots - warehouse.bonus) + bonus);
+        (state.features.subscriptions ? accountNote((warehouse.quotaMode === 'custom' ? '自定义 ' : '套餐 ') + num(warehouse.quotaSlots - warehouse.bonus) + bonus)
+          : (bonus ? accountNote('邀请奖励 +' + num(warehouse.bonus)) : ''));
     }
 
     function accountActions(owner, warehouse) {
@@ -81,17 +82,23 @@ const client = `
     function renderAccountProfile(p) {
       const id = esc(p.uuid);
       const metric = (name, value) => '<div><span>' + name + '</span><strong>' + value + '</strong></div>';
-      $('adminPlayerDetail').innerHTML =
-        '<div class="account-identity"><div><h2>' + esc(p.username) + '</h2>' + accountNote(p.uuid) + '</div>' +
-        '<button data-ref-player="' + id + '">邀请明细</button></div>' +
+      const identity = '<div class="account-identity"><div><h2>' + esc(p.username) + '</h2>' + accountNote(p.uuid) + '</div>' +
+        (state.features.referrals ? '<button data-ref-player="' + id + '">邀请明细</button>' : '') + '</div>';
+      if (!state.features.subscriptions) {
+        $('adminPlayerDetail').innerHTML = identity + '<div class="account-metrics">' +
+          metric('最近存取', accountTime(p.lastUse)) + metric('个人仓库', accountQuota(p.warehouse)) +
+          p.organizations.map(org => metric('组织 · ' + esc(org.name), accountQuota(org.warehouse))).join('') + '</div>';
+        return;
+      }
+      $('adminPlayerDetail').innerHTML = identity +
         '<div class="account-metrics">' +
-        metric('当前余额 · TSLC', money(p.balanceCents)) + metric('累计充值 · TSLC', money(p.totalCents)) +
+        metric('当前余额 · 游戏币', money(p.balanceCents)) + metric('累计充值 · 游戏币', money(p.totalCents)) +
         metric('个人套餐', accountPlan(p.warehouse, p.planState)) + metric('已用 / 总额度', accountQuota(p.warehouse)) +
         '</div><div class="account-times"><span>最近存取　' + accountTime(p.lastUse) +
         '</span><span>最近充值　' + accountTime(p.lastPayment) + '</span><span>累计订购　' + num(p.orderCount) + ' 笔</span></div>' +
         '<details class="account-tools"><summary>余额调整与订阅管理</summary><div class="alias-add">' +
         '<select data-admin-wallet-operation aria-label="调整方式"><option value="add">增加</option><option value="subtract">扣除</option><option value="set">设置为</option></select>' +
-        '<input data-admin-wallet-amount placeholder="TSLC 金额，例如 1.00"><button data-admin-wallet-save="' + id + '">调整余额</button></div>' +
+        '<input data-admin-wallet-amount placeholder="游戏币 金额，例如 1.00"><button data-admin-wallet-save="' + id + '">调整余额</button></div>' +
         '<div class="account-actions">个人仓库　' + accountPlan(p.warehouse) + accountActions(id, p.warehouse) + '</div>' +
         p.organizations.map(org => '<div class="account-actions">组织仓库 · ' + esc(org.name) + '　' +
           accountPlan(org.warehouse) + accountQuota(org.warehouse) + accountActions(esc(org.owner), org.warehouse) + '</div>').join('') + '</details>';
@@ -108,17 +115,20 @@ const client = `
       const summaryText = view === 'storage'
         ? '个人仓库存取流水　存入 ' + num(summary.deposits) + ' 笔　取出 ' + num(data.total - summary.deposits) + ' 笔'
         : players
-        ? '共 ' + num(data.total) + ' 人　个人付费 ' + num(summary.paid) + ' 人　有充值 ' + num(summary.recharged) + ' 人　近 30 天有存取 ' + num(summary.recent) + ' 人'
+        ? '共 ' + num(data.total) + ' 人' +
+          (state.features.subscriptions ? '　个人付费 ' + num(summary.paid) + ' 人　有充值 ' + num(summary.recharged) + ' 人' : '') +
+          '　近 30 天有存取 ' + num(summary.recent) + ' 人'
         : '共 ' + num(data.total) + ' 笔　' + (uuid ? '' : num(summary.people) + ' 人　') +
-          (orders ? '实付合计 ' : ledger ? '余额净变动 ' : '充值合计 ') + money(summary.amountCents) + ' TSLC';
+          (orders ? '实付合计 ' : ledger ? '余额净变动 ' : '充值合计 ') + money(summary.amountCents) + ' 游戏币';
       $('accountsSummary').textContent = summaryText + '　·　北京时间' +
-        (!data.trusted ? '　·　网络时间未同步，套餐按系统保护策略显示' : '');
+        (state.features.subscriptions && !data.trusted ? '　·　网络时间未同步，套餐按系统保护策略显示' : '');
       let headers;
       let rows;
       if (players) {
-        headers = ['玩家', '余额 · TSLC', '个人套餐', '已用 / 总额度', '最近存取', '最近充值', '操作'];
-        rows = data.rows.map(row => [accountName(row), money(row.balanceCents), accountPlan(row.warehouse, row.planState),
-          accountQuota(row.warehouse), accountTime(row.lastUse), accountTime(row.lastPayment),
+        const billing = state.features.subscriptions;
+        headers = ['玩家', ...(billing ? ['余额 · 游戏币', '个人套餐'] : []), '已用 / 总额度', '最近存取', ...(billing ? ['最近充值'] : []), '操作'];
+        rows = data.rows.map(row => [accountName(row), ...(billing ? [money(row.balanceCents), accountPlan(row.warehouse, row.planState)] : []),
+          accountQuota(row.warehouse), accountTime(row.lastUse), ...(billing ? [accountTime(row.lastPayment)] : []),
           '<button data-admin-sub-user="' + esc(row.uuid) + '">详情</button>']);
       } else {
         const who = uuid ? [] : ['玩家'];
@@ -131,17 +141,17 @@ const client = `
               items.length > 2 ? '<details><summary>' + items.length + ' 种物品</summary>' + items.join('<br>') + '</details>' : items.join('<br>') || '—', esc(row.bot || '—')];
           });
         } else if (orders) {
-          headers = ['订购时间', ...who, '目标仓库', '订购套餐', '实付 · TSLC', '该单到期日', '仓库当前状态'];
+          headers = ['订购时间', ...who, '目标仓库', '订购套餐', '实付 · 游戏币', '该单到期日', '仓库当前状态'];
           rows = data.rows.map(row => [...common(row), esc(row.owner.startsWith('vault:') ? '组织 · ' + row.owner.slice(6) : '个人仓库'),
             esc(row.plan) + accountNote(num(row.slots) + ' 格'), money(row.amountCents) + (row.creditCents != null ? accountNote('升级抵扣 ' + money(row.creditCents)) : ''), accountTime(row.newExpiry),
             accountPlan(row.warehouse) + accountQuota(row.warehouse)]);
         } else if (ledger) {
           const types = { server_payment: '充值', subscription_purchase: '订购套餐', admin_set_balance: '设置余额', admin_balance_add: '管理员增加', admin_balance_subtract: '管理员扣除' };
-          headers = ['时间', '类型', '变动 · TSLC', '变动后余额', '管理员'];
+          headers = ['时间', '类型', '变动 · 游戏币', '变动后余额', '管理员'];
           rows = data.rows.map(row => [...common(row), esc(types[row.type] || row.type),
             (row.amountCents > 0 ? '+' : '') + money(row.amountCents), money(row.balanceAfterCents), esc(row.admin || '—')]);
         } else {
-          headers = ['到账时间', ...who, '充值 · TSLC', '到账后余额', '收款机器人', '凭据'];
+          headers = ['到账时间', ...who, '充值 · 游戏币', '到账后余额', '收款机器人', '凭据'];
           rows = data.rows.map(row => [...common(row), '<b>+' + money(row.amountCents) + '</b>', money(row.balanceAfterCents),
             esc(row.reference || '—'), row.message ? '<details><summary>原始消息</summary>' + esc(row.message) + '</details>' : '—']);
         }
@@ -163,17 +173,21 @@ const controls = `
       const roster = query.view === 'players';
       $('accountsTabs').querySelectorAll('button').forEach(button => {
         const view = button.dataset.accountView;
-        button.classList.toggle('hidden', (personal && view === 'players') || (!personal && ['ledger', 'storage'].includes(view)));
+        const billing = ['payments', 'orders', 'ledger'].includes(view);
+        button.classList.toggle('hidden', (billing && !state.features.subscriptions) || (personal && view === 'players') || (!personal && ['ledger', 'storage'].includes(view)));
         button.setAttribute('aria-pressed', String(query.view === view));
       });
       $('accountsPeriod').classList.toggle('hidden', roster);
       $('accountsPeriod').value = '';
       $('accountsBack').classList.toggle('hidden', !personal);
       $('adminPlayerDetail').classList.toggle('hidden', !personal);
+      for (const option of accountFilters.elements.namedItem('sort').options) {
+        option.hidden = option.disabled = !state.features.subscriptions && ['payment', 'expiry', 'balance'].includes(option.value);
+      }
       for (const name of ['q', 'plan', 'usage', 'sort', 'from', 'to']) {
         const field = accountFilters.elements.namedItem(name);
         const date = name === 'from' || name === 'to';
-        field.disabled = name === 'q' ? personal : (date ? roster : !roster);
+        field.disabled = (name === 'plan' && !state.features.subscriptions) || (name === 'q' ? personal : (date ? roster : !roster));
         (date ? field.parentElement : field).classList.toggle('hidden', field.disabled);
         field.value = query[name] || (name === 'sort' ? 'use' : '');
       }

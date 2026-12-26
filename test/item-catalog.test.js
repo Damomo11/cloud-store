@@ -100,7 +100,7 @@ test('modern durable container entries match inventory identities after real pac
   }
 })
 
-test('shit hat ignores CraftEngine network data without changing stored metadata', () => {
+test('custom CraftEngine item ignores CraftEngine network data without changing stored metadata', () => {
   const catalog = createCatalog()
   const saddle = catalog.mcData.itemsByName.saddle
   const createItem = networkData => ({
@@ -110,11 +110,11 @@ test('shit hat ignores CraftEngine network data without changing stored metadata
     metadata: 0,
     components: [
       customData({
-        'craftengine:id': typedString('tsl:shit_hat'),
+        'craftengine:id': typedString('example:hat'),
         'craftengine:network_data': typedByteArray(networkData)
       }),
       { type: 'custom_name', data: '      ' },
-      { type: 'item_model', data: 'tsl:shit_hat' }
+      { type: 'item_model', data: 'example:hat' }
     ]
   })
 
@@ -127,16 +127,16 @@ test('shit hat ignores CraftEngine network data without changing stored metadata
 
   const changedId = catalog.fromPrismarineItem({
     ...createItem([1, 2, 3]),
-    components: [customData({ 'craftengine:id': typedString('tsl:other_hat') })]
+    components: [customData({ 'craftengine:id': typedString('example:other_hat') })]
   })
   assert.notEqual(first.itemKey, changedId.itemKey)
 })
 
-test('shit hat uses the same fingerprint inside a shulker and in an open window', () => {
+test('custom CraftEngine item uses the same fingerprint inside a shulker and in an open window', () => {
   const catalog = createCatalog()
   const saddle = catalog.mcData.itemsByName.saddle
   const components = [customData({
-    'craftengine:id': typedString('tsl:shit_hat'),
+    'craftengine:id': typedString('example:hat'),
     'craftengine:network_data': typedByteArray([9, 8, 7])
   })]
 

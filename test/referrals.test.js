@@ -21,6 +21,7 @@ const content = { itemKey: 'minecraft:stone|stone', itemId: 'minecraft:stone', a
 
 test('invite page and binding use the logged-in player and allow accounts without a warehouse', async t => {
   const config = structuredClone(DEFAULT_CONFIG)
+  config.features.referrals = true
   const db = new StoreDb(':memory:', config)
   for (const player of [inviter, invitee, other]) {
     db.upsertPlayer(player.uuid, player.username)
@@ -97,6 +98,7 @@ test('invite page and binding use the logged-in player and allow accounts withou
 
 test('admin ranking includes all players, keeps global ranks and separates bindings, completions and live rewards', async t => {
   const config = structuredClone(DEFAULT_CONFIG)
+  config.features.referrals = true
   const db = new StoreDb(':memory:', config)
   const web = new Web(db, config, () => null)
   const server = http.createServer((req, res) => web.handle(req, res))
@@ -160,6 +162,7 @@ test('admin ranking includes all players, keeps global ranks and separates bindi
 
 test('admin navigation maps each tab to a unique panel and ignores stale referral responses', async t => {
   const config = structuredClone(DEFAULT_CONFIG)
+  config.features.referrals = true
   const db = new StoreDb(':memory:', config)
   t.after(() => db.close())
   const web = new Web(db, config, () => null)
@@ -202,6 +205,7 @@ test('admin navigation maps each tab to a unique panel and ignores stale referra
 
 test('the page reports incomplete API responses and reloads a binding whose response was lost', async t => {
   const config = structuredClone(DEFAULT_CONFIG)
+  config.features.referrals = true
   const db = new StoreDb(':memory:', config)
   t.after(() => db.close())
   const web = new Web(db, config, () => null)
@@ -246,7 +250,9 @@ test('the page reports incomplete API responses and reloads a binding whose resp
 
 test('confirmed deposits and self deliveries grant permanent bonuses on top of the plan', async t => {
   const config = structuredClone(DEFAULT_CONFIG)
+  config.features.referrals = true
   const db = new StoreDb(':memory:', config)
+  config.features.subscriptions = true
   const subscriptions = new SubscriptionManager(db, config, { disableNetworkTime: true })
   t.after(() => { subscriptions.close(); db.close() })
   for (const player of [inviter, invitee, other]) {
@@ -337,6 +343,7 @@ test('invite codes, binding and progress survive a database restart and identity
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'cloud-store-referrals-'))
   const databasePath = path.join(directory, 'store.sqlite')
   const config = structuredClone(DEFAULT_CONFIG)
+  config.features.referrals = true
   let db = new StoreDb(databasePath, config)
   t.after(() => {
     db.close()

@@ -472,7 +472,9 @@ test('real offline-owner identity merge waits across restart and runs after safe
     const plan = planPacking({ ownerUuid: offline, items: [f.stone], availableItems: [f.stone, f.box], emptyBoxes: [f.box], catalog })
     f.ledger.begin(f.input({ owner: { uuid: offline, username: 'Sam', scope: 'personal' }, plan }))
     f.db.close()
-    restarted = new StoreDb(f.dbPath, structuredClone(DEFAULT_CONFIG))
+    const config = structuredClone(DEFAULT_CONFIG)
+    config.server.mergeOfflineIdentities = true
+    restarted = new StoreDb(f.dbPath, config)
     assert.equal(restarted.getBalance(offline, f.stone.itemKey), 20)
     assert.equal(restarted.getBalance(online, f.stone.itemKey), 0)
     assert.equal(restarted.offlineIdentityMergeDeferred, true)

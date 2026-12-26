@@ -857,12 +857,12 @@ class ItemCatalog {
   }
 
   stripVolatileMetaForFingerprint (itemId, meta) {
-    const isShitHat = this.isShitHatMeta(meta)
+    const isCraftEngine = this.hasObjectKeyDeep(meta, 'craftengine:id')
     const isBreweryX = this.isBreweryXMeta(meta)
-    if (!this.shouldIgnoreCraftEngineNetworkData(itemId) && !isShitHat && !isBreweryX) return meta
+    if (!this.shouldIgnoreCraftEngineNetworkData(itemId) && !isCraftEngine && !isBreweryX) return meta
 
     let stripped = meta
-    if (this.shouldIgnoreCraftEngineNetworkData(itemId) || isShitHat) {
+    if (this.shouldIgnoreCraftEngineNetworkData(itemId) || isCraftEngine) {
       stripped = this.omitObjectKeyDeep(stripped, 'craftengine:network_data')
       stripped = this.omitObjectKeyDeep(stripped, 'craftengine:network_modifiers')
       stripped = this.sortBlockStatePropertiesDeep(stripped)
@@ -983,10 +983,6 @@ class ItemCatalog {
     return result
   }
 
-  isShitHatMeta (meta) {
-    return this.hasObjectKeyWithValueDeep(meta, 'craftengine:id', 'tsl:shit_hat')
-  }
-
   isBreweryXMeta (meta) {
     return this.hasObjectKeyDeep(meta, 'breweryx:brewdata')
   }
@@ -995,22 +991,6 @@ class ItemCatalog {
     if (Array.isArray(value)) return value.some(item => this.hasObjectKeyDeep(item, targetKey))
     if (!value || typeof value !== 'object') return false
     return Object.entries(value).some(([key, child]) => key === targetKey || this.hasObjectKeyDeep(child, targetKey))
-  }
-
-  hasObjectKeyWithValueDeep (value, targetKey, expected) {
-    if (Array.isArray(value)) return value.some(item => this.hasObjectKeyWithValueDeep(item, targetKey, expected))
-    if (!value || typeof value !== 'object') return false
-    return Object.entries(value).some(([key, child]) => {
-      if (key === targetKey) return this.unwrapTypedValue(child) === expected
-      return this.hasObjectKeyWithValueDeep(child, targetKey, expected)
-    })
-  }
-
-  unwrapTypedValue (value) {
-    if (value && typeof value === 'object' && !Array.isArray(value) && Object.prototype.hasOwnProperty.call(value, 'value')) {
-      return this.unwrapTypedValue(value.value)
-    }
-    return value
   }
 
   omitObjectKeyDeep (value, keyToOmit) {

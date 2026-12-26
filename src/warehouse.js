@@ -51,7 +51,7 @@ class Warehouse {
     this.cushionLeaseRegistry = cushionLeaseRegistry || new CushionLeaseRegistry({
       ttlMs: config.travel?.cushion?.leaseTtlMs
     })
-    this.cushionMovementEnabled = config.travel?.cushion?.enabled !== false
+    this.cushionMovementEnabled = config.travel?.cushion?.enabled === true
     this.cushionTravelDebugEnabled = false
     this.cushionTravel = null
     this.cushionLogWriter = typeof cushionLogWriter === 'function' ? cushionLogWriter : line => console.log(line)
@@ -68,6 +68,8 @@ class Warehouse {
     this.withdrawSourceReservations = this.warehouseState.withdrawSourceReservations ||= new WithdrawSourceReservations()
     this.botId = String(config.server?.botName || config.server?.username || bot.username || 'bot').toLowerCase()
     this.chestNames = new Set(config.warehouse.chestBlockNames || ['barrel'])
+    this.localDelivery = config.commands?.home === '' && config.commands?.tpa === ''
+    this.localDeliveryRadius = 3
     this.homePosition = null
     this.openingChest = null
     this.connectionAbortController = new AbortController()
@@ -153,6 +155,15 @@ class Warehouse {
   async goHome (options = {}) {
     const command = this.config.commands.home
     const requireWarehouse = Boolean(options.requireWarehouse && this.db.listChests().length)
+    if (this.localDelivery) {
+      // Before the first sync the current position is the scan origin. Once
+      // registered, only a loaded warehouse can be used as a handoff site.
+      if (requireWarehouse && !this.isNearKnownWarehouse()) {
+        throw new Error('现场存取模式下，机器人需要留在已同步的仓库附近。')
+      }
+      this.captureHomePosition()
+      return
+    }
     this.bot.chat(command)
 
     if (requireWarehouse) {
@@ -214,9 +225,20 @@ class Warehouse {
       const dx = pos.x - chest.x
       const dy = pos.y - chest.y
       const dz = pos.z - chest.z
-      if ((dx * dx) + (dy * dy) + (dz * dz) <= radiusSq) return true
+      if ((dx * dx) + (dy * dy) + (dz * dz) > radiusSq) continue
+      if (!this.localDelivery) return true
+      const block = this.bot.blockAt(new Vec3(chest.x, chest.y, chest.z))
+      if (block && this.chestNames.has(block.name)) return true
     }
     return false
+  }
+
+  isLocalPlayerNearby (username) {
+    const player = this.resolvePlayerEntity(username)
+    const position = this.bot.entity?.position
+    if (!player?.uuid || !position || !(player.position.distanceTo(position) <= this.localDeliveryRadius)) return false
+    const name = Object.keys(this.bot.players).find(name => name.toLowerCase() === username.toLowerCase())
+    return Boolean(name && this.bot.players[name].uuid === player.uuid && this.isNearKnownWarehouse())
   }
 
   async settleResidualToMomo () {
@@ -5445,7 +5467,7 @@ class Warehouse {
     // !同步-n（options.servuxDisabled）明确要老路时，回退球形搜索。
     let blocks = null
     if (options?.servuxDisabled !== true &&
-        this.config.timing?.servux?.enabled !== false &&
+        this.config.timing?.servux?.enabled === true &&
         this.db.listChests().length > 0) {
       blocks = this.findContainerBlocksByUnion(radius)
     }
@@ -5473,7 +5495,7 @@ class Warehouse {
     // servuxScan 需提升到 if 外：函数末尾的 return 用它统计 servuxRead，
     // 块内 const 会在 servux 未启用/空列表时于 return 行抛 ReferenceError
     let servuxScan = null
-    if (options?.servuxDisabled !== true && blocks.length && this.config.timing?.servux?.enabled !== false) {
+    if (options?.servuxDisabled !== true && blocks.length && this.config.timing?.servux?.enabled === true) {
       servuxScan = await this.tryServuxScan(blocks)
       if (servuxScan) {
         snapshots.push(...servuxScan.snapshots)
@@ -7117,8 +7139,14 @@ class Warehouse {
   async collectNearbyDropsUntil (deadlineMs, shouldStop) {
     const radius = this.config.warehouse.pickupRadius || 2
     this.debug(`collect drops start radius=${radius} until=${new Date(deadlineMs).toISOString()}`)
-    this.setupMovements()
+    if (!this.localDelivery) this.setupMovements()
     while (Date.now() < deadlineMs && !shouldStop()) {
+      // In local mode players drop directly at the bot. Do not chase stray
+      // items down an aisle or follow someone out of the warehouse.
+      if (this.localDelivery) {
+        await sleep(250)
+        continue
+      }
       const entity = this.nearestDroppedItem()
       if (entity) {
         try {
@@ -7207,6 +7235,7 @@ class Warehouse {
       const startedAt = Date.now()
       this.debug(`drop start ${normalized.displayName} x${item.count} slot=${item.slot} to ${username}`)
       await this.lookAtPlayer(username)
+      if (this.localDelivery && !this.isLocalPlayerNearby(username)) break
       await this.dropStackFast(item)
       const moved = await this.waitForInventoryDecrease(normalized.itemKey, before)
       if (moved <= 0) {
@@ -7233,7 +7262,7 @@ class Warehouse {
 
     // 整批丢出、末端一次确认：全部丢完后统一对账背包减少量，
     // 没有离开背包的部分在下一轮补丢，而不是逐组等待确认。
-    for (let round = 0; round < maxRounds; round++) {
+    rounds: for (let round = 0; round < maxRounds; round++) {
       const pending = requested
         .map(request => ({
           request,
@@ -7242,6 +7271,7 @@ class Warehouse {
         .filter(entry => entry.amount > 0)
       if (!pending.length) break
 
+      if (this.localDelivery && !this.isLocalPlayerNearby(username)) break
       await this.lookAtPlayer(username)
       let plannedThisRound = 0
       for (const entry of pending) {
@@ -7264,7 +7294,10 @@ class Warehouse {
             this.trace('delivery', 'drop_first_action', { target: username, amount })
             firstAction = false
           }
-          await this.dropSlotAmountFast(item, amount)
+          if (await this.dropSlotAmountFast(item, amount, username) === false) {
+            await this.waitForInventoryIdle(beforeByKey.keys())
+            break rounds
+          }
           droppedSlots.add(item.slot)
           remaining -= amount
           plannedThisRound += amount
@@ -7336,6 +7369,7 @@ class Warehouse {
       const startedAt = Date.now()
       await this.equipItemInHand(item)
       await this.lookAtPlayer(username, 0.35)
+      if (this.localDelivery && !this.isLocalPlayerNearby(username)) break
       await this.useHeldItemOnce()
       const moved = await this.waitForInventoryDecrease(normalized.itemKey, before, { intervalMs: this.inventoryConfirmPollMs() })
       if (moved <= 0) throw new Error(`repair item use timed out: ${normalized.displayName}`)
@@ -7347,16 +7381,18 @@ class Warehouse {
     return this.mergeItems(used)
   }
 
-  async dropSlotAmountFast (item, amount) {
+  async dropSlotAmountFast (item, amount, username) {
     const count = Math.max(0, Math.min(Number(amount || 0), Number(item.count || 0)))
     if (count <= 0) return
     if (count >= item.count) {
+      if (this.localDelivery && !this.isLocalPlayerNearby(username)) return false
       await this.dropStackFast(item)
       return
     }
 
     const timeoutMs = Number(this.config.timing.dropConfirmTimeoutMs || 5000)
     for (let index = 0; index < count; index++) {
+      if (this.localDelivery && !this.isLocalPlayerNearby(username)) return false
       await this.withTimeout(
         this.bot.clickWindow(item.slot, 0, 4),
         timeoutMs,
@@ -7375,6 +7411,7 @@ class Warehouse {
         `丢出物品点击超时 slot=${item.slot}`
       )
     } catch (error) {
+      if (this.localDelivery) throw error
       this.debug(`fast drop failed for ${item.name}@${item.slot}: ${error.message}; fallback tossStack`)
       await this.withTimeout(
         this.bot.tossStack(item),
